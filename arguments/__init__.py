@@ -59,6 +59,7 @@ class ModelParams(ParamGroup):
         self.frame_ratio = 1
         self.Ntime = 300
         self.dataloader = False
+        self.loader_workers = 16
 
         self.lpips_spatial = True
         self.lpips_net = "alex"

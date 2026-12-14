@@ -1,18 +1,11 @@
 """Stage 4: Convert SfM results to 4DGS JSON format and extend across all timestamps."""
 import os
-import sys
 import json
 import copy
+from typing import Optional
 import numpy as np
 from tqdm import tqdm
 from loguru import logger
-
-from utils import load_submodule  # noqa: E402
-
-_SUBMODULES = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "submodules")
-_rwm = load_submodule("read_write_model", os.path.join(_SUBMODULES, "ViewCrafter", "utils", "read_write_model.py"))
-read_model = _rwm.read_model
-qvec2rotmat = _rwm.qvec2rotmat
 
 
 def colmap2blender(
@@ -27,8 +20,12 @@ def colmap2blender(
 
     Returns path to the saved JSON file.
     """
+    from . import load_submodule
+
+    submodules = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "submodules")
+    rwm = load_submodule("read_write_model", os.path.join(submodules, "ViewCrafter", "utils", "read_write_model.py"))
     sfm_space = os.path.join(workspace, sparse_folder, "0")
-    cameras, images, _ = read_model(sfm_space)
+    cameras, images, _ = rwm.read_model(sfm_space)
     N_interp = len(images)
     images = dict(sorted(images.items(), key=lambda item: item[0]))
 
@@ -42,7 +39,7 @@ def colmap2blender(
         file_path = os.path.join(diffusion_dir, name_split[0] + "_" + name_split[1] + ".png")
         frame_id = int(name_split[1])
 
-        R = qvec2rotmat(qvec)
+        R = rwm.qvec2rotmat(qvec)
         T = np.array(tvec)
         w2c = np.eye(4)
         w2c[:3, 3] = T
@@ -88,11 +85,11 @@ def extend_anchor_to_all_timestamps(
     cam_filelists: dict,
     Nframes: int = -1,
     diffusion_dir: str = "diffusion",
-    depth_folder: str = "depth",
+    depth_folder: Optional[str] = "depth",
 ) -> None:
     """Extend time-0 SfM camera poses to all timestamps and write final JSON.
 
-    Real images get a depth_path field; pseudo images do not.
+    Real images get a depth_path field unless depth_folder is None.
 
     Args:
         anchor_transforms_path: path to time-0 JSON (output of colmap2blender).
@@ -119,15 +116,16 @@ def extend_anchor_to_all_timestamps(
 
     # ── Real cameras: one entry per (cam × timestamp) ─────────────────────────
     for cam_i, cam in enumerate(input_cams):
-        filelist = sorted(cam_filelists[cam])
+        filelist = cam_filelists[cam]
         for ts, fpath in enumerate(filelist):
             frame = os.path.basename(fpath)
             cam_info = copy.deepcopy(anchor_real[cam_i])
             cam_info["id"] = N_cam
             cam_info["file_path"] = os.path.join("images", frame)
-            cam_info["depth_path"] = os.path.join(
-                depth_folder, cam, frame.replace(".png", "_depth.npy")
-            )
+            if depth_folder is not None:
+                cam_info["depth_path"] = os.path.join(
+                    depth_folder, cam, frame.replace(".png", "_depth.npy")
+                )
             cam_info["time_pseudo"] = 0.0
             cam_info["time"] = ts / total_ts
             extend_cam_infos.append(cam_info)

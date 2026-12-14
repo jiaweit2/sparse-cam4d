@@ -14,3 +14,6 @@
 	path = preprocess/submodules/VideoDepthAnything
 	url = https://github.com/DepthAnything/Video-Depth-Anything.git
 	ignore = untracked
+[submodule "preprocess/submodules/FrameCrafter"]
+	path = preprocess/submodules/FrameCrafter
+	url = https://github.com/szqwu/FrameCrafter.git

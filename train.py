@@ -11,6 +11,7 @@
 
 import os
 import random
+import shutil
 from copy import deepcopy
 import torch
 from torch import nn
@@ -104,7 +105,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     tb_writer = prepare_output_and_logger(dataset)
     #! Backup Config File
     cfg_bkp_path = os.path.join(args.model_path, 'configs.yaml')
-    os.system(f'cp {args.config} {cfg_bkp_path}')
+    if os.path.realpath(args.config) != os.path.realpath(cfg_bkp_path):
+        shutil.copyfile(args.config, cfg_bkp_path)
 
     #! Initialize Scene
     min_timestep = 1.0/dataset.Ntime/dataset.frame_ratio
@@ -730,27 +732,19 @@ if __name__ == "__main__":
     setup_seed(args.seed)
 
     logger.info("Optimizing " + args.model_path)
-    log_filename = prepare_logger(args.model_path)
+    prepare_logger(args.model_path)
 
     # Initialize system state (RNG)
     safe_state(args.quiet)
     TENSORBOARD_FOUND = False
 
     torch.autograd.set_detect_anomaly(args.detect_anomaly)
-    interrupted_by_keyboard = False
     try:
         logger.info("Training started.")
         training(lp.extract(args), op.extract(args), pp.extract(args), args.test_iterations, args.save_iterations, args.start_checkpoint, args.resume_training, args.debug_from,
                 args.gaussian_dim, args.time_duration, args.num_pts, args.num_pts_ratio, args.rot_4d, args.force_sh_3d, args.batch_size,
                 args.target_cam, args.target_ts_train, args.target_ts_test, hyper=hp.extract(args))
     except KeyboardInterrupt:
-        interrupted_by_keyboard = True
         logger.warning("Program interrupted by user (Ctrl+C).")
-
-    finally:
-        if interrupted_by_keyboard:
-            if os.path.exists(log_filename):
-                logger.info(f"Deleting log file {log_filename} due to user interrupt.")
-                os.remove(log_filename)
-        else:
-            logger.info("Training complete; log file retained.")
+        raise
+    logger.info("Training complete; log file retained.")
