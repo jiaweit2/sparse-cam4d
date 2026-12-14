@@ -20,7 +20,7 @@ Put **one synchronized video per fixed camera** directly in a folder, for exampl
 benchmark data or YAML edits are needed.
 
 ```bash
-git clone --branch jiaweit2-sparsecam4d-with-framecrafter https://github.com/jiaweit2/sparse-cam4d.git
+git clone https://github.com/jiaweit2/sparse-cam4d.git
 cd sparse-cam4d
 python3 run.py /data/take01
 ```
