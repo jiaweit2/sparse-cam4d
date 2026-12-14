@@ -9,42 +9,50 @@
 
 This fork of [SparseCam4D](https://github.com/inspatio/sparse-cam4d) uses
 [FrameCrafter](https://github.com/szqwu/FrameCrafter) for novel views from your own videos.
-It trains **one native 4D Gaussian scene with SparseCam4D's distortion fields**, not separate splats per frame.
+It trains **one native 4D Gaussian scene per recording folder** with SparseCam4D's
+distortion fields, not separate splats per frame.
 
 ## Train from videos (Ubuntu, one RTX 4090)
 
-Put **one synchronized video per fixed camera** directly in a folder, for example
-`/data/take01/00-left.mp4`, `01-center.mp4`, `02-right.mp4`. Use 3–6 views
-(start with 3–4), with substantial overlap, ordered along the rig by **filename**
-(lexicographic, so zero-pad numbers). No camera files, masks, frames, point clouds,
-benchmark data or YAML edits are needed.
+Upload your videos to `~/4DGS` and run **one command** in Bash on the GPU host:
 
 ```bash
-git clone https://github.com/jiaweit2/sparse-cam4d.git
-cd sparse-cam4d
-python3 run.py /data/take01
+(f=$(mktemp) && trap 'rm -f "$f"' EXIT && curl -fsSL https://raw.githubusercontent.com/jiaweit2/sparse-cam4d/main/launch.sh -o "$f" && bash "$f" ~/4DGS)
 ```
 
-The final trained checkpoint is **`output/take01/model/chkpnt30000.pth`**.
-The wrapper never edits the recordings. It requires a **new** output directory
-outside the input; use `--output /data/runs/take01-v2` to choose another.
-Run from a writable Git clone (not a ZIP), with no spaces in the *checkout*
-path. Video and output paths may contain spaces; quote them.
+**Results:** `~/4DGS-results/<scene>/model/chkpnt30000.pth` for each scene.
+No manual clone, Conda activation, separate validation command or trial training run is needed.
+
+* **Multiple scenes:** `~/4DGS/take01/01.mp4` through `05.mp4`, then the same
+  layout for `take02`, `take03`, etc. Five folders give five independent models,
+  not one 25-camera scene. Each immediate non-hidden folder must be a scene.
+* **One scene:** put the videos directly in `~/4DGS` (scene name `4DGS`), or
+  replace `~/4DGS` in the command with a single scene folder. Don't mix layouts.
+
+Use **3–6 synchronized videos per scene**, one per fixed camera, with substantial
+overlap. Number files in physical rig order (lexicographic, so zero-pad numbers).
+The launcher checks and extracts **all frames of all scenes** before loading
+the models, then calibrates, generates views and trains each scene in folder
+name order for **30,000 iterations**. It shares the environment and pretrained
+weights, not the trained scenes. It stops on the first error, never edits the
+recordings and refuses existing scene outputs, including partial runs. To use
+a fresh results parent, append a second path after `~/4DGS` inside the parentheses.
 
 **Host requirements.** Use x86-64 Ubuntu 22.04 or 24.04 with a working
-NVIDIA driver for CUDA 12.4 (550.54.15 or newer recommended; check `nvidia-smi`),
+NVIDIA driver for CUDA 12.4 (550.54.15 or newer recommended), Bash, curl and HTTPS access,
 a free 24 GB GPU, and enough system RAM for Wan CPU offload (plan for 96 GB or
 more). Budget **at least 130 GB free** for the environment, caches and about
-88 GB of model files, plus space for the images and checkpoints. On a minimal
-host, an administrator may need to run:
+88 GB of model files, **plus space for all scenes' images and checkpoints**.
 
-```bash
-sudo apt-get update
-sudo apt-get install git python3 python3-venv build-essential ca-certificates
-```
+The command runs [launch.sh](launch.sh) only after a successful download.
+It uses apt as root or via sudo **only for missing** `git`, `python3`,
+`python3-venv`, `build-essential` and `ca-certificates`. It starts with
+`/usr/bin/python3` even if Conda is active. It maintains a dedicated clone of
+this fork's `main` at `~/.sparsecam4d-launcher` (no spaces in the home path),
+only fast-forwards a clean managed clone and leaves other checkouts alone.
 
 No preinstalled CUDA toolkit, Conda, FFmpeg CLI or COLMAP is required. The
-wrapper does not run `sudo` or change the driver. First run needs internet
+launcher does not install or change the driver. First run needs internet
 access to GitHub, PyPI, NVIDIA, Hugging Face and PyTorch's download host.
 The selected repositories are public; if your network requires authenticated
 Hub access, configure it externally, not in the repo. Review the original
@@ -59,19 +67,20 @@ timing and dimensions, **not** whether the action is in sync. Trim or
 synchronize recordings before running. It will not guess offsets, drop
 frames to match the shortest clip, or switch generators on failure.
 
-```bash
-# Optional: CPU decode/timing check only. No scene, CUDA or weights.
-python3 run.py /data/take01 --check-input
+### Optional: run from an existing clone
 
-# Try a shorter sequence first; this still trains for 30,000 iterations.
-python3 run.py /data/take01 --frames 12 --steps 15 --output output/short-take
-```
+From a writable Git clone with the host prerequisites already installed,
+`python3 run.py /data/take01` still writes to `output/take01`; `--output`
+sets the **exact** new scene path. Add `--batch` to accept either layout
+and treat `--output` as the **parent** of the scene directories instead.
+`--check-input` performs only the CPU decode/timing check. Quote paths with spaces;
+the CUDA build requires a checkout path without spaces.
 
 By default the wrapper processes **all frames**, with `--views-per-gap 1`
 and `--steps 50`. FrameCrafter runs once per virtual camera per timestamp:
 three cameras and 222 frames require 444 generations. This can be very slow
 on one card. `--frames` selects an exact prefix, not a sampling interval.
-Use short takes first: more frames also increase training memory and disk use.
+More frames also increase training memory and disk use.
 
 ### What runs automatically
 
@@ -99,9 +108,9 @@ Use short takes first: more frames also increase training memory and disk use.
    optional depth/flow losses, RoMa and held-out benchmark evaluation.
    Training logs and optimized poses are under `model/log/` and `model/pose/`.
 
-On failure, fix the reported host, input or model error. If the scene directory
-already exists, inspect the partial results and choose a new `--output` to
-start over. The environment and model cache are independent of the scene.
+On failure, fix the reported host, input or model error. To retry just one
+scene, pass its folder and a new results parent to the launcher. The environment
+and model cache are independent of the scene.
 
 ## Original benchmark workflow (legacy ViewCrafter data)
 

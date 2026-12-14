@@ -14,10 +14,28 @@ from preprocess.runtime import MODEL_SIZE, ROOT, RUNTIME, TRAIN_ITERATIONS, ensu
 VIDEO_TYPES = {".mp4", ".mov", ".mkv", ".avi", ".m4v", ".webm"}
 
 
+def video_files(directory):
+    return sorted(p for p in directory.iterdir() if p.is_file() and p.suffix.lower() in VIDEO_TYPES)
+
+
+def scene_directories(directory):
+    children = sorted(p for p in directory.iterdir() if p.is_dir() and not p.name.startswith("."))
+    if video_files(directory):
+        if any(video_files(child) for child in children):
+            raise ValueError(f"Mixed videos and scene folders in {directory}; use one layout at a time")
+        return [directory]
+    if not children:
+        raise ValueError(f"No videos or scene folders in {directory}")
+    for child in children:
+        if child.is_symlink():
+            raise ValueError(f"Use a real scene directory, not a symlink: {child}")
+    return children
+
+
 def discover(directory):
     if not directory.is_dir():
         raise ValueError(f"Not a video directory: {directory}")
-    videos = sorted(p for p in directory.iterdir() if p.is_file() and p.suffix.lower() in VIDEO_TYPES)
+    videos = video_files(directory)
     if not 3 <= len(videos) <= 6:
         raise ValueError(f"Expected 3-6 overlapping camera videos in {directory}, found {len(videos)}")
     if len({(p.stat().st_dev, p.stat().st_ino) for p in videos}) != len(videos):
@@ -30,6 +48,9 @@ def decode(videos, limit, destination=None):
     import av
     from PIL import Image, ImageOps
 
+    print(f"Checking {videos[0].parent}", flush=True)
+    for i, video in enumerate(videos):
+        print(f"cam{i:02d}: {video.name}")
     with ExitStack() as stack:
         files = [stack.enter_context(av.open(str(p), mode="r")) for p in videos]
         streams = []
@@ -87,40 +108,59 @@ def decode(videos, limit, destination=None):
 
 def run(args):
     directory = args.videos.resolve()
-    output = (args.output or ROOT / "output" / directory.name).resolve()
     if RUNTIME == directory or directory in RUNTIME.parents or RUNTIME in directory.parents:
         raise ValueError(f"Keep recordings separate from the runtime at {RUNTIME}")
-    if not args.check_input:
-        if directory == output or directory in output.parents or output in directory.parents:
-            raise ValueError("Use a separate output directory outside the recordings")
-        if output.exists():
-            raise ValueError(f"{output} already exists; choose a fresh --output path")
-        if output == RUNTIME or RUNTIME in output.parents:
-            raise ValueError(f"Keep outputs separate from the runtime at {RUNTIME}")
-        if "${" in str(output):
-            raise ValueError("Choose an output path without OmegaConf interpolation syntax (${)")
-    videos = discover(directory)
+    if args.batch:
+        parent = (args.output or ROOT / "output").resolve()
+        targets = [(folder, parent / folder.name) for folder in scene_directories(directory)]
+    else:
+        output = (args.output or ROOT / "output" / directory.name).resolve()
+        parent = output.parent
+        targets = [(directory, output)]
+
+    scenes = []
+    for folder, output in targets:
+        if not args.check_input:
+            if directory == output or directory in output.parents or output in directory.parents:
+                raise ValueError("Use a separate output directory outside the recordings")
+            if output.exists() or output.is_symlink():
+                raise ValueError(f"{output} already exists; choose a fresh --output path")
+            if output == RUNTIME or RUNTIME in output.parents:
+                raise ValueError(f"Keep outputs separate from the runtime at {RUNTIME}")
+            if "${" in str(output):
+                raise ValueError("Choose an output path without OmegaConf interpolation syntax (${)")
+        scenes.append((output, discover(folder)))
+
     ensure_python(args.check_input)
-    for i, video in enumerate(videos):
-        print(f"cam{i:02d}: {video.name}")
     if args.check_input:
-        decode(videos, args.frames)
+        for _, videos in scenes:
+            decode(videos, args.frames)
         print("Timing checks passed. Confirm physical camera order and content sync yourself.")
         return
 
-    output.parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=output.parent, prefix=".extract-") as tmp:
-        images = Path(tmp) / "images"
-        images.mkdir()
-        manifest = decode(videos, args.frames, images)
-        manifest.update(views_per_gap=args.views_per_gap, steps=args.steps)
-        calls = (len(videos) - 1) * args.views_per_gap * manifest["frames"]
-        print(f"Generating {calls} novel images ({args.steps} denoising steps each).", flush=True)
-        prepare_runtime()
-        output.mkdir()
-        images.rename(output / "images")
-    (output / "capture.json").write_text(json.dumps(manifest, indent=2))
+    # Validate all cameras before model downloads or GPU work, decoding each video only once.
+    parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=parent, prefix=".extract-") as tmp:
+        staged = []
+        for i, (output, videos) in enumerate(scenes):
+            images = Path(tmp) / str(i)
+            images.mkdir()
+            manifest = decode(videos, args.frames, images)
+            manifest.update(views_per_gap=args.views_per_gap, steps=args.steps)
+            staged.append((output, images, manifest))
 
+        prepare_runtime()
+        for i, (output, images, manifest) in enumerate(staged, 1):
+            calls = (len(manifest["videos"]) - 1) * args.views_per_gap * manifest["frames"]
+            print(f"[{i}/{len(staged)}] {output}: generating {calls} novel images "
+                  f"({args.steps} denoising steps each).", flush=True)
+            output.mkdir()
+            images.rename(output / "images")
+            (output / "capture.json").write_text(json.dumps(manifest, indent=2))
+            train_scene(output)
+
+
+def train_scene(output):
     # Independent CUDA processes release all model allocations between stages.
     for stage in ("calibrate", "generate"):
         subprocess.run([sys.executable, "-m", "preprocess.framecrafter", stage, output],
@@ -136,7 +176,9 @@ def run(args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("videos", type=Path, help="Directory of 3-6 synchronized videos in filename order")
-    parser.add_argument("--output", type=Path, help="New scene directory (default: output/<video directory>)")
+    parser.add_argument("--batch", action="store_true", help="Accept one scene or a parent of scene folders")
+    parser.add_argument("--output", type=Path, help="New scene directory, or results parent with --batch "
+                        "(default: output/<video directory> per scene)")
     parser.add_argument("--check-input", action="store_true", help="CPU-only decode and timing check; no scene or models")
     parser.add_argument("--frames", type=int, help="Use this many frames from the start (default: all)")
     parser.add_argument("--views-per-gap", type=int, default=1, help="Virtual cameras between adjacent cameras")

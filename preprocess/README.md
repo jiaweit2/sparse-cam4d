@@ -1,7 +1,7 @@
 # SparseCam4D — Preprocessing
 
-**For your own videos, run `python3 run.py /path/to/videos` from the repository
-root.** See the [FrameCrafter quick start](../README.md#train-from-videos-ubuntu-one-rtx-4090).
+**For your own videos, use the [one-command FrameCrafter quick start](../README.md#train-from-videos-ubuntu-one-rtx-4090)**
+for a single scene or a folder of scenes.
 That workflow uses `framecrafter.py`, VGGT poses and a VGGT-derived point cloud
 directly. Do not install the legacy dependencies or run the stages below first.
 

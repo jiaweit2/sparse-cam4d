@@ -67,6 +67,75 @@ class VideoTests(unittest.TestCase):
                 with self.assertRaisesRegex(SystemExit, "separate output|already exists"):
                     run.main()
 
+    def test_batch_accepts_a_single_scene_and_rejects_mixed_inputs(self):
+        args = ["run.py", str(self.videos), "--batch", "--output", str(self.scene)]
+        with (patch.object(sys, "argv", args), patch.object(run, "ensure_python"),
+              patch.object(run, "prepare_runtime"), patch.object(run, "train_scene") as train):
+            run.main()
+            train.assert_called_once_with(self.scene / self.videos.name)
+            child = self.videos / "another"
+            child.mkdir()
+            record(child / "01.mp4", 0)
+            with self.assertRaisesRegex(SystemExit, "Mixed videos"):
+                run.main()
+
+    def test_batch_preflights_later_scenes_before_training(self):
+        root = self.videos.parent / "4DGS"
+        root.mkdir()
+        self.videos.rename(root / "first")
+        last = root / "last"
+        last.mkdir()
+        for i in range(3):
+            record(last / f"{i}.mp4", i, length=2 if i == 2 else 3)
+        args = ["run.py", str(root), "--batch", "--output", str(self.scene)]
+        with (patch.object(sys, "argv", args), patch.object(run, "ensure_python") as ensure,
+              patch.object(run, "prepare_runtime") as prepare):
+            with self.assertRaisesRegex(SystemExit, "lengths differ"):
+                run.main()
+            self.assertEqual(list(self.scene.iterdir()), [])
+            existing = self.scene / "last"
+            existing.mkdir()
+            with self.assertRaisesRegex(SystemExit, "already exists"):
+                run.main()
+            self.assertEqual(list(self.scene.iterdir()), [existing])
+            ensure.assert_called_once_with(False)
+            prepare.assert_not_called()
+
+    def test_five_independent_scenes_share_one_runtime(self):
+        root = self.videos.parent.resolve() / "4DGS"
+        root.mkdir()
+        (root / ".ipynb_checkpoints").mkdir()
+        folders = [root / f"take {i}" for i in range(5)]
+        for folder in reversed(folders):
+            folder.mkdir()
+            for camera in range(5):
+                record(folder / f"{camera + 1:02}.mp4", camera)
+
+        stages = []
+
+        def launch(cmd, *, cwd, check):
+            if cmd[1] == "train.py":
+                output = cmd[-1].parent
+                stages.append((output, "train"))
+                (output / "model").mkdir()
+                (output / "model/chkpnt30000.pth").write_bytes(b"fixture")
+            else:
+                stages.append((cmd[-1], cmd[3]))
+
+        args = ["run.py", str(root), "--batch", "--output", str(self.scene)]
+        with (patch.object(sys, "argv", args), patch.object(run, "ensure_python"),
+              patch.object(run, "prepare_runtime") as prepare, patch.object(run.subprocess, "run", launch)):
+            run.main()
+        prepare.assert_called_once_with()
+        self.assertEqual(stages, [(self.scene / f.name, stage) for f in folders
+                                  for stage in ("calibrate", "generate", "train")])
+        for folder in folders:
+            output = self.scene / folder.name
+            capture = json.loads((output / "capture.json").read_text())
+            self.assertEqual(capture["videos"], [str(p) for p in sorted(folder.iterdir())])
+            self.assertEqual((capture["frames"], capture["steps"], capture["views_per_gap"]), (3, 50, 1))
+            self.assertEqual(len(list((output / "images").glob("*.png"))), 15)
+
     def test_missing_generated_target_is_not_replaced_by_a_context(self):
         files = {}
         for i in range(3):
