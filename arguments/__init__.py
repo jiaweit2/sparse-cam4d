@@ -214,6 +214,7 @@ class ModelHiddenParams(ParamGroup):
         self.apply_rotation=False
 
         self.train_distortion = False
+        self.distortion_chunk_size = 0
         self.distortion_optim_from_iter = 5_000
         self.distortion_optim_until_iter = -1
 

@@ -11,7 +11,7 @@ from transformers import T5TokenizerFast, UMT5EncoderModel
 import yaml
 
 from download_models import LORA_DIR, WAN_DIR
-from .runtime import CLIP_FRAMES
+from .runtime import CLIP_FRAMES, turing_attention
 
 
 LORA_TARGETS = {
@@ -68,7 +68,7 @@ def merge_lora(transformer):
 
 
 def load_component(cls, folder, device, dtype):
-    # Meta initialization + explicit placement: never assemble a full CPU model before transfer.
+    # Meta initialization + explicit placement avoid a second copy of the checkpoint.
     model, info = cls.from_pretrained(
         WAN_DIR / folder, torch_dtype=dtype, device_map={"": device}, low_cpu_mem_usage=True,
         local_files_only=True, use_safetensors=True, output_loading_info=True,
@@ -82,13 +82,74 @@ def load_component(cls, folder, device, dtype):
 
 def encode_prompt(device, scheduler):
     tokenizer = T5TokenizerFast.from_pretrained(WAN_DIR / "tokenizer", local_files_only=True)
-    encoder = load_component(UMT5EncoderModel, "text_encoder", device, torch.bfloat16)
+    # Keep the original BF16 safetensors mapped on CPU. UMT5 can overflow FP16,
+    # and materializing the whole encoder in FP32 would require over 21 GiB.
+    encoder = load_component(UMT5EncoderModel, "text_encoder", torch.device("cpu"), torch.bfloat16)
+
+    def stage(module, inputs):
+        if isinstance(module, torch.nn.Embedding):
+            # Gather only the requested rows instead of expanding a 4 GiB vocabulary.
+            return (inputs[0].cpu(),)
+        module.to(device=device, dtype=torch.float32)
+
+    def release(module, inputs, output):
+        module.to("meta")
+        if isinstance(module, torch.nn.Embedding):
+            return output.to(device=device, dtype=torch.float32)
+
+    for layer in (encoder.shared, *encoder.encoder.block, encoder.encoder.final_layer_norm):
+        layer.register_forward_pre_hook(stage)
+        layer.register_forward_hook(release)
     pipe = WanPipeline(tokenizer=tokenizer, text_encoder=encoder, vae=None, scheduler=scheduler)
     prompt, _ = pipe.encode_prompt(
         prompt="Continuous real footage from a fixed camera, natural detail and consistent motion.",
-        do_classifier_free_guidance=False, max_sequence_length=512, device=device, dtype=torch.bfloat16,
+        do_classifier_free_guidance=False, max_sequence_length=512, device=device, dtype=torch.float32,
     )
+    if not torch.isfinite(prompt).all():
+        raise RuntimeError("Non-finite Wan2.2 UMT5 prompt embeddings")
     return prompt
+
+
+def compact_weights(model):
+    # Only storage is FP16. Upcast each projection/convolution for the duration
+    # of its forward so attention, residuals and causal caches stay in FP32.
+    if isinstance(model, WanTransformer3DModel):
+        # Diffusers excludes these modules and norms from layerwise casting.
+        model.patch_embedding.float()
+        model.condition_embedder.float()
+        model.proj_out.float()
+        for module in model.modules():
+            if isinstance(module, torch.nn.RMSNorm):
+                module.float()
+    model.enable_layerwise_casting(storage_dtype=torch.float16, compute_dtype=torch.float32)
+    for name, parameter in model.named_parameters():
+        if not torch.isfinite(parameter).all():
+            raise RuntimeError(f"Non-finite Wan2.2 weights after T4 conversion: {name}")
+
+
+def tiled_vae(x, transform, *, decode=False):
+    # Diffusers 0.35.1's built-in tiled path skips Wan2.2 patchify/unpatchify
+    # and first_chunk. Run the regular causal VAE on overlapping spatial tiles.
+    tile, overlap, blend = (16, 4, 64) if decode else (256, 64, 4)
+    stride = tile - overlap
+
+    def join(parts, axis):
+        result = next(parts)
+        for part in parts:
+            size = result.size(axis) - blend
+            ramp = torch.linspace(0, 1, blend, device=x.device, dtype=x.dtype)
+            if axis == -2:
+                ramp = ramp[:, None]
+            seam = torch.lerp(result.narrow(axis, size, blend), part.narrow(axis, 0, blend), ramp)
+            result = torch.cat((result.narrow(axis, 0, size), seam,
+                                part.narrow(axis, blend, part.size(axis) - blend)), dim=axis)
+        return result
+
+    def row(y):
+        return join((transform(x[..., y:y + tile, i:i + tile])
+                     for i in range(0, max(1, x.size(-1) - overlap), stride)), -1)
+
+    return join((row(y) for y in range(0, max(1, x.size(-2) - overlap), stride)), -2)
 
 
 class WanRefiner:
@@ -111,9 +172,11 @@ class WanRefiner:
         gc.collect()
         if self.device.type == "cuda":
             torch.cuda.empty_cache()
-        self.transformer = load_component(WanTransformer3DModel, "transformer", self.device, torch.bfloat16)
+        self.transformer = load_component(WanTransformer3DModel, "transformer", self.device, torch.float16)
         merge_lora(self.transformer)
+        compact_weights(self.transformer)
         self.vae = load_component(AutoencoderKLWan, "vae", self.device, torch.float32)
+        compact_weights(self.vae)
         vae = self.vae.config
         dit = self.transformer.config
         if (not vae.is_residual or vae.patch_size != 2 or vae.z_dim != 48
@@ -127,6 +190,7 @@ class WanRefiner:
         self.mean, self.std = stats.view(2, 1, 48, 1, 1, 1)
 
     @torch.inference_mode()
+    @turing_attention()
     def __call__(self, video, observed):
         frames, height, width = observed.shape
         if (video.shape != (frames, height, width, 3) or video.dtype != np.uint8 or observed.dtype != bool
@@ -134,7 +198,7 @@ class WanRefiner:
             raise ValueError(f"Wan2.2 requires aligned RGB/masks, 4k+1 frames (5-{CLIP_FRAMES}) "
                              "and multiples of 32 pixels")
         pixels = torch.from_numpy(video).to(self.device, torch.float32).permute(3, 0, 1, 2).unsqueeze(0)
-        encoded = self.vae.encode(pixels.div_(127.5).sub_(1)).latent_dist.mode()
+        encoded = tiled_vae(pixels.div_(127.5).sub_(1), lambda tile: self.vae.encode(tile).latent_dist.mode())
         del pixels
         if encoded.shape != (1, 48, 1 + frames // 4, height // 16, width // 16) or not torch.isfinite(encoded).all():
             raise RuntimeError(f"Invalid Wan2.2 encoded latents: {encoded.shape}")
@@ -156,14 +220,16 @@ class WanRefiner:
         for t in timesteps:
             latents = torch.lerp(clean, latents, missing)
             velocity = self.transformer(
-                hidden_states=latents.to(self.transformer.dtype), timestep=tokens * t,
+                hidden_states=latents, timestep=tokens * t,
                 encoder_hidden_states=self.prompt, return_dict=False,
             )[0]
+            if not torch.isfinite(velocity).all():
+                raise RuntimeError(f"Non-finite Wan2.2 transformer velocity at timestep {t.item()}")
             latents = self.scheduler.step(velocity.float(), t, latents, return_dict=False)[0]
         latents = torch.lerp(clean, latents, missing)
         if not torch.isfinite(latents).all():
             raise RuntimeError("Non-finite Wan2.2 denoising result")
-        decoded = self.vae.decode(latents * self.std + self.mean).sample
+        decoded = tiled_vae(latents * self.std + self.mean, lambda tile: self.vae.decode(tile).sample, decode=True)
         if decoded.shape != (1, 3, frames, height, width) or not torch.isfinite(decoded).all():
             raise RuntimeError(f"Invalid Wan2.2 decoded video: {decoded.shape}")
         rgb = decoded[0].permute(1, 2, 3, 0).clamp(-1, 1)

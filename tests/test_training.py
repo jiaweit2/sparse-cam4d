@@ -16,6 +16,34 @@ from utils.data_utils import SharedCameraDataset
 
 
 class TrainingTests(unittest.TestCase):
+    def test_chunked_distortion_matches_full_cloud_outputs_and_gradients(self):
+        with patch.dict(sys.modules, {"simple_knn._C": Mock()}):
+            from scene.deformation import deform_network
+
+        parser = ArgumentParser()
+        ModelHiddenParams(parser)
+        args = parser.parse_args([])
+        args.net_width, args.multires, args.apply_film_modulate = 8, [1], True
+        args.kplanes_config.update(input_coordinate_dim=5, output_coordinate_dim=2, resolution=[4, 4, 4, 4, 3])
+        args.distortion_chunk_size = 3
+        model = deform_network(args)
+        inputs = [torch.rand(7, channels, requires_grad=True) for channels in (3, 3, 4, 1)]
+        times = torch.rand(7, 2)
+        params = [p for p in model.parameters() if p.requires_grad]
+
+        def run(forward):
+            outputs = forward(*inputs, None, times)
+            loss = sum(x.square().sum() for x in outputs if x is not None)
+            return outputs, torch.autograd.grad(loss, inputs + params, allow_unused=True)
+
+        expected = run(model.forward_dynamic)
+        with patch.object(model, "forward_dynamic", wraps=model.forward_dynamic) as forward:
+            actual = run(model)
+        sizes = [len(call.args[0]) for call in forward.call_args_list]
+        self.assertEqual(sizes[:3], [3, 3, 1])
+        self.assertEqual(sorted(sizes[3:]), [1, 3, 3])  # backward recomputes one chunk at a time
+        torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+
     def test_compact_cache_covers_both_kinds_of_views_with_a_hard_byte_limit(self):
         with TemporaryDirectory() as tmp:
             cameras = []

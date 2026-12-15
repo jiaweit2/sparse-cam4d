@@ -1,6 +1,7 @@
 import torch
 import torch.nn as nn
 import torch.nn.init as init
+from torch.utils.checkpoint import checkpoint
 from utils.graphics_utils import batch_quaternion_multiply, axis_angle_to_quaternion
 from scene.hexplane import HexPlaneField
 from scene.grid import DenseGrid
@@ -200,6 +201,7 @@ class deform_network(nn.Module):
         times_ch = 2*timebase_pe+1
         self.timenet = nn.Sequential(nn.Linear(times_ch, timenet_width), nn.ReLU(),nn.Linear(timenet_width, timenet_output))
         self.deformation_net = Deformation(W=net_width, D=defor_depth, input_ch=(3)+(3*(posbase_pe))*2, grid_pe=grid_pe, input_ch_time=timenet_output, args=args)
+        self.chunk_size = args.distortion_chunk_size
         self.register_buffer('time_poc', torch.FloatTensor([(2**i) for i in range(timebase_pe)]))
         self.register_buffer('pos_poc', torch.FloatTensor([(2**i) for i in range(posbase_pe)]))
         self.register_buffer('rotation_scaling_poc', torch.FloatTensor([(2**i) for i in range(scale_rotation_pe)]))
@@ -208,7 +210,20 @@ class deform_network(nn.Module):
         self.apply(initialize_weights)
 
     def forward(self, point, scales=None, rotations=None, opacity=None, shs=None, times_sel=None):
-        return self.forward_dynamic(point, scales, rotations, opacity, shs, times_sel)
+        inputs = (point, scales, rotations, opacity, shs, times_sel)
+        if not self.chunk_size or len(point) <= self.chunk_size:
+            return self.forward_dynamic(*inputs)
+
+        # Recompute pointwise HexPlane/MLP activations one chunk at a time
+        # during backward. The rasterizer still sees all Gaussians together.
+        chunks = []
+        for start in range(0, len(point), self.chunk_size):
+            chunk = tuple(x[start:start + self.chunk_size] if x is not None else None for x in inputs)
+            if torch.is_grad_enabled():
+                chunks.append(checkpoint(self.forward_dynamic, *chunk, use_reentrant=False, preserve_rng_state=False))
+            else:
+                chunks.append(self.forward_dynamic(*chunk))
+        return tuple(torch.cat(parts) if parts[0] is not None else None for parts in zip(*chunks))
     @property
     def get_aabb(self):
         return self.deformation_net.get_aabb

@@ -17,7 +17,8 @@ from download_models import TORCH_HOME, WEIGHTS, download_weights
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = ROOT / ".sparsecam4d"
-ENV = RUNTIME / "wan22-5b-env"
+ENV = RUNTIME / "wan22-5b-t4-env"
+CUDA_ARCH = "7.5"
 UV = RUNTIME / "bootstrap/bin/uv"
 SUBMODULES = ROOT / "preprocess/submodules"
 CAPTURE_SIZE = (832, 480)
@@ -94,9 +95,32 @@ def cuda_toolkit():
     # ATen also includes cuBLAS, cuSPARSE and cuSOLVER headers from Torch's wheels.
     nvidia = Path(sysconfig.get_path("purelib")) / "nvidia"
     os.environ["CPATH"] = ":".join(map(str, [target / "include", *sorted(nvidia.glob("*/include"))]))
-    os.environ["TORCH_EXTENSIONS_DIR"] = str(RUNTIME / "extensions")
+    os.environ["TORCH_EXTENSIONS_DIR"] = str(RUNTIME / "extensions-t4")
+    os.environ["TORCH_CUDA_ARCH_LIST"] = CUDA_ARCH
     os.environ.setdefault("MAX_JOBS", "1")
     command(target / "bin/nvcc", "--version")
+
+
+def check_cuda():
+    import torch
+
+    if not torch.cuda.is_available():
+        raise RuntimeError("CUDA 12.4 unavailable. Check the NVIDIA driver and CUDA_VISIBLE_DEVICES.")
+    gpu = torch.cuda.get_device_properties(0)
+    free, _ = torch.cuda.mem_get_info(0)
+    arch = f"{gpu.major}.{gpu.minor}"
+    print(f"{gpu.name}, SM {arch}: {free // 2**20} MiB free of {gpu.total_memory // 2**20} MiB", flush=True)
+    # A 16 GB T4 typically exposes 15,360 MiB, less driver reservations.
+    if arch != CUDA_ARCH or gpu.total_memory < 14.5 * 1024**3:
+        raise RuntimeError("This branch targets a 16 GB Tesla T4 (SM 7.5). Select it with CUDA_VISIBLE_DEVICES.")
+    if free < 13.5 * 1024**3:
+        raise RuntimeError("Free other GPU workloads before running on the T4 (need at least 13.5 GiB free).")
+
+
+def turing_attention():
+    from torch.nn.attention import SDPBackend, sdpa_kernel
+
+    return sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION, SDPBackend.MATH])
 
 
 def prepare_runtime(training_only=False):
@@ -105,18 +129,11 @@ def prepare_runtime(training_only=False):
     lock = ROOT / "preprocess/video.lock"
     install = [UV, "pip", "install", "--python", sys.executable]
     command(*install, "-r", lock)
-    command(sys.executable, "-c", """
-import torch
-if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
-    raise SystemExit("CUDA 12.4 / BF16 unavailable. Check the NVIDIA driver and CUDA_VISIBLE_DEVICES.")
-gpu = torch.cuda.get_device_properties(0)
-print(gpu)
-if gpu.total_memory < 23 * 1024**3:
-    raise SystemExit("The staged Wan2.2 5B and native training workflow requires a 24 GB GPU.")
-""")
+    command(sys.executable, "-c", "from preprocess.runtime import check_cuda; check_cuda()")
     cuda_toolkit()
     native = ROOT / "simple-knn"
     digest = hashlib.sha256(lock.read_bytes())
+    digest.update(CUDA_ARCH.encode())
     for path in sorted(native.iterdir()):
         if path.suffix in (".cu", ".h", ".cpp", ".py"):
             digest.update(path.read_bytes())
@@ -127,6 +144,7 @@ if gpu.total_memory < 23 * 1024**3:
     os.environ["TORCH_HOME"] = str(TORCH_HOME)
     # Diffusers reads this at import. Map one checkpoint shard at a time.
     os.environ["HF_ENABLE_PARALLEL_LOADING"] = "0"
+    os.environ["DIFFUSERS_ATTN_BACKEND"] = "native"
     # Build the JIT rasterizer before downloading the models.
     command(sys.executable, "-c", "import train")
     stamp.write_text(digest.hexdigest())

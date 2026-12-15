@@ -1,5 +1,6 @@
 """CPU integration tests: real video I/O and scene creation, no model downloads."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -18,7 +19,7 @@ import torch
 
 import download_models as models
 import run
-from preprocess import views, wan
+from preprocess import runtime, views, wan
 
 
 def record(path, camera, length=3, rate=6):
@@ -41,6 +42,42 @@ def geometry(model, rgb):
     confidence = np.ones_like(depth)
     confidence[:, :h // 8] = 0
     return poses, k, depth, confidence
+
+
+class T4RuntimeTests(unittest.TestCase):
+    def test_visible_t4_memory_and_architecture_checks(self):
+        gpu = SimpleNamespace(name="Tesla T4", major=7, minor=5, total_memory=15360 * 1024**2)
+        with (patch.object(torch.cuda, "is_available", return_value=True),
+              patch.object(torch.cuda, "get_device_properties", return_value=gpu),
+              patch.object(torch.cuda, "mem_get_info", return_value=(14 * 1024**3, gpu.total_memory)) as memory,
+              patch.object(torch.cuda, "is_bf16_supported", return_value=False)):
+            runtime.check_cuda()
+            gpu.minor = 0
+            with self.assertRaisesRegex(RuntimeError, "SM 7.5"):
+                runtime.check_cuda()
+            gpu.minor = 5
+            gpu.total_memory = 8 * 1024**3
+            with self.assertRaisesRegex(RuntimeError, "16 GB"):
+                runtime.check_cuda()
+            gpu.total_memory = 15360 * 1024**2
+            memory.return_value = (9 * 1024**3, gpu.total_memory)
+            with self.assertRaisesRegex(RuntimeError, "Free other GPU"):
+                runtime.check_cuda()
+
+    def test_build_overrides_provider_arch_for_knn_and_rasterizer(self):
+        with (tempfile.TemporaryDirectory() as tmp, patch.object(runtime, "RUNTIME", Path(tmp)),
+              patch.object(runtime, "ENV", Path(tmp)), patch.object(runtime, "download_weights"),
+              patch.dict(os.environ, TORCH_CUDA_ARCH_LIST="8.9"), patch.object(runtime, "command") as command):
+            (Path(tmp) / "cuda-12.4.1").mkdir()
+            builds = []
+
+            def record_build(*args):
+                if args[-1] in (runtime.ROOT / "simple-knn", "import train"):
+                    builds.append((args[-1], os.environ["TORCH_CUDA_ARCH_LIST"]))
+
+            command.side_effect = record_build
+            runtime.prepare_runtime(training_only=True)
+            self.assertEqual(builds, [(runtime.ROOT / "simple-knn", "7.5"), ("import train", "7.5")])
 
 
 class VideoTests(unittest.TestCase):
@@ -230,6 +267,10 @@ class VideoTests(unittest.TestCase):
         self.assertEqual(originals, {p: p.read_bytes() for p in self.videos.iterdir()})
         cfg = OmegaConf.load(self.scene / "train.yaml")
         self.assertEqual(cfg.gaussian_dim, 4)
+        self.assertEqual(cfg.batch_size, 2)
+        self.assertEqual(cfg.OptimizationParams.iterations, 30_000)
+        self.assertEqual(cfg.OptimizationParams.densify_until_num_points, 600_000)
+        self.assertGreater(cfg.ModelHiddenParams.distortion_chunk_size, 0)
         self.assertTrue(cfg.ModelParams.video_recovery)
         self.assertTrue(cfg.ModelHiddenParams.train_distortion)
         self.assertEqual(cfg.ModelParams.Ntime, 2)
@@ -340,6 +381,30 @@ class VideoTests(unittest.TestCase):
 
 
 class ProjectionTests(unittest.TestCase):
+    def test_geometry_uses_all_five_views_in_fp32_with_native_attention(self):
+        class Geometry(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.scale = torch.nn.Parameter(torch.ones(()))
+
+            def forward(self, images):
+                self.inputs = images
+                self.backends = (torch.backends.cuda.flash_sdp_enabled(), torch.backends.cuda.math_sdp_enabled())
+                depth = images[:, 0].unsqueeze(0) * self.scale
+                return {"pose_enc": torch.ones(1, len(images), 9), "depth": depth[..., None], "depth_conf": depth}
+
+        model = Geometry()
+        poses = torch.eye(4).repeat(1, 5, 1, 1)
+        poses[0, :, 0, 3] = torch.arange(5)
+        intrinsics = torch.eye(3).repeat(1, 5, 1, 1)
+        pose = SimpleNamespace(pose_encoding_to_extri_intri=lambda *args: (poses[:, :, :3], intrinsics))
+        with patch.dict(sys.modules, {"vggt.utils.pose_enc": pose}):
+            _, _, depth, confidence = views.predict_geometry(model, np.full((5, 14, 28, 3), 255, np.uint8))
+        self.assertEqual(model.backends, (False, True))
+        torch.testing.assert_close(model.inputs, torch.ones(5, 3, 14, 28))
+        np.testing.assert_array_equal(depth, np.ones((5, 14, 28)))
+        np.testing.assert_array_equal(confidence, depth)
+
     def test_mapped_vggt_load_keeps_generated_buffers_and_only_required_heads(self):
         class TinyVGGT(torch.nn.Module):
             def __init__(self):

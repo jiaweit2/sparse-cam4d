@@ -40,19 +40,30 @@ If verification fails, move the indicated file aside and rerun. A complete
 model cache needs no model downloads, though training still needs the code,
 dependencies and toolkit. An older `main` checkout cannot use this workflow.
 
-## Train from videos (Ubuntu, one RTX 4090)
+## Train from videos (Ubuntu, one Tesla T4)
 
-**Only the bundled `pp_02_back_to_mat` scene:** from the root of a fresh
-clone of this fork, run this one command in Bash on the GPU host:
+**One bundled Cookie scene:** use a separate checkout, not `main` or the
+4090 checkout. In Bash on the T4 host:
 
 ```bash
-bash launch.sh 4DGS/pp_02_back_to_mat
+git clone --single-branch --branch jiaweit2-sparsecam4d-t4 https://github.com/jiaweit2/sparse-cam4d.git "$HOME/sparsecam4d-t4"
+cd "$HOME/sparsecam4d-t4"
+bash launch.sh 4DGS/cookie_01_jumps
 ```
 
-This uses the five included videos and writes
-`~/4DGS-results/pp_02_back_to_mat/model/chkpnt30000.pth`. No other scene is
-trained. The checked-out launcher runs **that checkout**, including on a feature
-branch. It does not switch to `main`.
+This uses all 132 frames from each of five real cameras, generates four
+intermediate views and trains one native 4D Gaussian scene for 30,000 steps.
+Substitute `4DGS/cookie_02_spin` or `4DGS/cookie_03_toy` for the other Cookie
+recordings. The checked-out launcher only runs `jiaweit2-sparsecam4d-t4`;
+it does not switch branches or fetch updates.
+
+**Colab:** select a T4 runtime and start with an idle GPU. Use local Linux
+disk for the checkout, builds and memory-mapped models. Check free space
+before starting. Colab local files disappear when the VM is recycled. To
+resume on a new runtime, preserve the entire scene directory, including
+stage markers and `.sha256` files, and restore it and the checkout
+at the same absolute paths. A checkpoint alone is not enough. See
+[host requirements](#host-requirements) below.
 
 **Your own videos:** upload them to `~/4DGS` and run from the checkout:
 
@@ -60,15 +71,15 @@ branch. It does not switch to `main`.
 bash launch.sh ~/4DGS
 ```
 
-**Without a checkout:** only use the following training command **after
-the 5B + LoRA workflow is published on `main`**. It always fetches `main`,
-not the branch or the standalone model downloader:
+**Without a checkout:** for recordings already at `~/4DGS`, download the
+T4 launcher and run it. For recovery append `--resume` after `~/4DGS`.
 
 ```bash
-(f=$(mktemp) && trap 'rm -f "$f"' EXIT && curl -fsSL https://raw.githubusercontent.com/jiaweit2/sparse-cam4d/main/launch.sh -o "$f" && bash "$f" ~/4DGS)
+curl -fsSL https://raw.githubusercontent.com/jiaweit2/sparse-cam4d/jiaweit2-sparsecam4d-t4/launch.sh -o "$HOME/launch-t4.sh"
+bash "$HOME/launch-t4.sh" ~/4DGS
 ```
 
-**Results:** `~/4DGS-results/<scene>/model/chkpnt30000.pth` for each scene.
+**Results:** `~/4DGS-results-t4/<scene>/model/chkpnt30000.pth` for each scene.
 No manual clone, Conda activation, separate validation command or trial training run is needed.
 
 * **Multiple scenes:** `~/4DGS/take01/01.mp4` through `05.mp4`, then the same
@@ -95,7 +106,7 @@ pauses for this export in the same GPU process and continues toward 30k once
 the log says `Playback ready`. Open or copy the H.264 MP4 immediately:
 
 ```text
-~/4DGS-results/pp_02_back_to_mat/model/preview15000.mp4
+~/4DGS-results-t4/cookie_01_jumps/model/preview15000.mp4
 ```
 
 For other scenes substitute the folder name. The preview is a fixed-view
@@ -105,7 +116,8 @@ one pixel for player compatibility. Only the finished MP4 is published.
 To continue, rerun the same command with **`--resume` last**:
 
 ```bash
-bash launch.sh 4DGS/pp_02_back_to_mat --resume
+cd "$HOME/sparsecam4d-t4"
+bash launch.sh 4DGS/cookie_01_jumps --resume
 ```
 
 For a batch with a custom results parent, use `bash launch.sh ~/4DGS ~/new-results --resume`.
@@ -128,11 +140,16 @@ starts at step 1. If checkpoints exist but none validate, the launcher stops
 rather than silently restarting. Legacy runs without recovery metadata require
 a fresh output path; GPU kernels need not reproduce bit-identical results.
 
-**Host requirements.** Use x86-64 Ubuntu 22.04 or 24.04 with a working
+### Host requirements
+
+Use x86-64 Ubuntu 22.04 or 24.04 with a working
 NVIDIA driver for CUDA 12.4 (550.54.15 or newer recommended), Bash, curl, HTTPS access
-and a free 24 GB GPU with BF16 support. The launcher targets hosts with about
-15 GiB of system RAM by mapping checkpoints from disk and limiting the training
-image cache. **Peak RAM, VRAM and runtime have not been measured on a 4090.**
+and a **16 GB NVIDIA Tesla T4** (Turing SM 7.5; typically 15,360 MiB visible).
+Preflight checks the first visible GPU for SM 7.5, at least 14.5 GiB total
+and 13.5 GiB free. The launcher targets about 15 GiB of host RAM by mapping
+checkpoints from disk and limiting the training image cache.
+**T4 peak RAM, VRAM, runtime and output quality have not been measured.**
+The memory checks do not guarantee a scene will fit or finish in a Colab session.
 Leave headroom for CUDA builds, model activations and Gaussian growth. Store
 models and results on disk, not a RAM-backed filesystem. Budget **at least
 80 GB free** for the environment, caches and about 41 GB of model files,
@@ -141,8 +158,10 @@ models and results on disk, not a RAM-backed filesystem. Budget **at least
 The [launcher](launch.sh) uses apt as root or via sudo **only for missing** `git`, `python3`,
 `python3-venv`, `build-essential` and `ca-certificates`. It starts with
 `/usr/bin/python3` even if Conda is active. The standalone download maintains
-a dedicated clone of this fork's `main` at `~/.sparsecam4d-launcher-wan22-5b`,
-only fast-forwards a clean managed clone and leaves earlier launcher caches alone.
+a dedicated clone of `jiaweit2-sparsecam4d-t4` at `~/.sparsecam4d-launcher-t4`,
+only fast-forwards a clean managed clone and leaves other checkouts alone.
+The T4 and 4090 workflows share only the [model cache](#download-models-only-optional),
+not the build directory or default results.
 Use a writable checkout path without spaces for CUDA builds.
 
 No preinstalled CUDA toolkit, Conda, FFmpeg CLI or COLMAP is required. The
@@ -190,7 +209,7 @@ and `diffusion/` images before treating reconstructed details as observations.
 ### Optional: Python entry point
 
 From a writable Git clone with the host prerequisites already installed,
-`python3 run.py 4DGS/pp_02_back_to_mat` writes to `output/pp_02_back_to_mat`; `--output`
+`python3 run.py 4DGS/cookie_01_jumps` writes to `output/cookie_01_jumps`; `--output`
 sets the **exact** new scene path. Add `--batch` to accept either layout
 and treat `--output` as the **parent** of the scene directories instead.
 `--check-input` performs only the CPU decode/timing check, with no model downloads.
@@ -208,13 +227,13 @@ More frames also increase training memory and disk use.
    extract the videos. Install the [locked Linux dependencies](preprocess/video.lock),
    initialize only VGGT at its Git pin, verify local NVIDIA
    compiler/runtime/header archives by SHA-256, and build `simple-knn` and the
-   project's JIT rasterizer. Existing installs and downloads are reused.
-   `.sparsecam4d/` holds the `wan22-5b-env` environment, toolkit and extension
+   project's JIT rasterizer for SM 7.5. Existing installs and downloads are reused.
+   `.sparsecam4d/` holds the `wan22-5b-t4-env` environment, toolkit and extension
    cache. Model files live separately in the [shared cache](#download-models-only-optional).
 2. Verify or fetch the pinned models with the same downloader. Record the
    [5B conversion](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B-Diffusers/tree/b8fff7315c768468a5333511427288870b2e9635)
    and adapter revisions in `capture.json`. Memory-map VGGT, transfer only the
-   model parts needed for pose and depth, and build `vggt.ply` from the first
+   model parts needed for pose and depth in FP32, and build `vggt.ply` from the first
    synchronized images. Missing or incompatible assets stop the run.
 3. Project the fitted, uncropped images (up to 832×480) at their original
    frame cadence. This uses a lower resolution than Wan's native 1280×704
@@ -222,17 +241,26 @@ More frames also increase training memory and disk use.
    edge-pad to multiples of 32 and repeat the final frame to reach `4k+1`
    frames. The 48-channel VAE compresses space by 16 and time by 4.
    Clips span at most 17 frames, sharing the previous completed endpoint.
-   Drop padding and write each timestamp once. Wan loads one checkpoint shard
-   at a time onto the GPU. It encodes the prompt once per scene and releases
-   UMT5 before loading the transformer. It validates all 300 LoRA pairs and
-   fuses them one layer at a time on the GPU without changing the cached files.
-   The BF16 transformer and FP32 VAE stay on the GPU across clips and cameras.
+   Drop padding and write each timestamp once. UMT5 reads mapped BF16 weights
+   on the CPU, looks up the prompt tokens there and runs one encoder block
+   at a time in FP32 on the GPU, once per scene.
+   It is released before loading the transformer. Wan validates all 300 LoRA
+   pairs and fuses them layer by layer without changing the cached files.
+   The transformer and VAE stay on the GPU across clips and cameras, storing
+   large projections and convolutions in FP16 but computing in FP32. Attention
+   uses native PyTorch efficient or math kernels, not FlashAttention. The VAE
+   blends overlapping 256-pixel tiles with 64-pixel overlap, preserving the full
+   timeline per tile. Rounding and tiling can change generated pixels relative
+   to the 4090 workflow; trusted pixels are restored unchanged.
 4. Write `capture.json`, `images/`, `preprocess/time_*/diffusion/`,
    `sfm_transforms_extend.json` and `train.yaml` under the scene directory.
    Run `train.py` with pose optimization and real/generated supervision.
    The trainer caches up to 2.25 GiB of decoded RGB bytes in one process,
    enough for five real and four virtual views at 832×480 for 210 frames.
-   Additional images are read on demand, not dropped. Once densification
+   Additional images are read on demand, not dropped. For large point clouds,
+   the trainer recomputes distortion activations during backpropagation in
+   chunks of up to 131,072 points. Each render still uses the entire cloud,
+   with two views per optimizer step. Once densification
    stops (iteration 15,000 or the 600,000-point limit), the trainer skips its
    extra gradient pass but continues normal backpropagation.
    VGGT, Wan and training run in separate processes. This workflow skips

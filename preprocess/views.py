@@ -13,7 +13,7 @@ from tqdm import tqdm
 
 from download_models import LORA_REPO, LORA_REVISION, VGGT_DIR, WAN_REPO, WAN_REVISION
 from utils.checkpoints import PROJECTED, PREPARED, finish_stage
-from .runtime import CLIP_FRAMES, TRAIN_ITERATIONS
+from .runtime import CLIP_FRAMES, TRAIN_ITERATIONS, turing_attention
 from .utils.sfm_utils import store_ply_with_time
 from .utils.transforms_utils import extend_anchor_to_all_timestamps
 
@@ -83,17 +83,16 @@ def load_vggt(device="cuda"):
     model.load_state_dict(torch.load(VGGT_DIR / "model.pt", map_location="cpu", weights_only=True, mmap=True),
                           assign=True)
     model.point_head = model.track_head = None
-    return model.to(device).eval()
+    return model.to(device=device, dtype=torch.float32).eval()
 
 
 def predict_geometry(model, rgb):
     import torch
     from vggt.utils.pose_enc import pose_encoding_to_extri_intri
 
-    images = torch.from_numpy(rgb).permute(0, 3, 1, 2).float().cuda() / 255
-    with torch.no_grad():
-        with torch.autocast("cuda", dtype=torch.bfloat16):
-            prediction = model(images)
+    images = torch.from_numpy(rgb).permute(0, 3, 1, 2).to(next(model.parameters()).device, torch.float32) / 255
+    with torch.inference_mode(), turing_attention():
+        prediction = model(images)
         extrinsics, intrinsics = pose_encoding_to_extri_intri(prediction["pose_enc"].float(), images.shape[-2:])
     extrinsics = extrinsics[0].cpu().numpy()
     intrinsics = intrinsics[0].cpu().numpy()
@@ -272,7 +271,7 @@ def finish_scene(scene, files, frames, num_views):
             "lambda_lpips": 0.2, "lambda_depth": 0.0, "lambda_pose": 1.0, "cam_optim_from_iter": 1000,
         },
         "ModelHiddenParams": {
-            "train_distortion": True, "distortion_optim_from_iter": 1000,
+            "train_distortion": True, "distortion_optim_from_iter": 1000, "distortion_chunk_size": 131072,
             "kplanes_config": {
                 "grid_dimensions": 2, "input_coordinate_dim": 5, "output_coordinate_dim": 16,
                 "resolution": [128, 128, 128, frames + 1, num_views],
@@ -318,5 +317,5 @@ if __name__ == "__main__":
     try:
         main()
     except torch.cuda.OutOfMemoryError as error:
-        raise SystemExit(f"GPU memory exhausted during preprocessing. Free other GPU workloads and retry "
-                         f"on a dedicated 24 GB or larger GPU with a new results directory.\n{error}") from error
+        raise SystemExit(f"GPU memory exhausted during T4 preprocessing. Free other GPU workloads "
+                         f"and retry the same command with --resume.\n{error}") from error

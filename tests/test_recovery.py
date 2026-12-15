@@ -89,6 +89,7 @@ class RecoveryTests(unittest.TestCase):
         args.lambda_pose, args.cam_optim_until_iter, args.densify_until_iter = 1., 4, 5
         args.distortion_optim_from_iter, args.sh_increase_interval = 1, 2
         args.net_width, args.multires, args.apply_film_modulate = 8, [1], True
+        args.distortion_chunk_size = 2
         args.kplanes_config.update(input_coordinate_dim=5, output_coordinate_dim=2, resolution=[4, 4, 4, 4, 3])
         args.lambda_hexplane = 0
         (self.root / "capture.json").write_text(json.dumps({"frames": 3, "fps": "30000/1001"}))

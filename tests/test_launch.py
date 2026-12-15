@@ -31,7 +31,7 @@ class LauncherTests(unittest.TestCase):
         self.source.mkdir()
         self.launcher = self.home / "download"
         shutil.copyfile(LAUNCH, self.launcher)
-        self.clone = self.home / ".sparsecam4d-launcher-wan22-5b"
+        self.clone = self.home / ".sparsecam4d-launcher-t4"
         self.env = {
             "PATH": os.defpath, "HOME": str(self.home), "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_ALLOW_PROTOCOL": "file", "GIT_CONFIG_COUNT": "1",
@@ -39,6 +39,8 @@ class LauncherTests(unittest.TestCase):
             "GIT_CONFIG_VALUE_0": "https://github.com/jiaweit2/sparse-cam4d.git",
         }
         self.git("init", "-b", "main")
+        self.git("commit", "--allow-empty", "-m", "unrelated main")
+        self.git("switch", "-c", "jiaweit2-sparsecam4d-t4")
         (self.source / "preprocess").mkdir()
         (self.source / "preprocess/wan.py").touch()
         (self.source / "download_models.py").touch()
@@ -57,7 +59,6 @@ class LauncherTests(unittest.TestCase):
     def test_checkout_launcher_uses_its_own_revision_and_results_parent(self):
         self.launcher = self.source / "launch.sh"
         shutil.copyfile(LAUNCH, self.launcher)
-        self.git("switch", "-c", "feature")
         results = str(self.home / "other output")
         result = self.launch(results)
         self.assertEqual(json.loads(result.stdout.splitlines()[-1]),
@@ -66,6 +67,8 @@ class LauncherTests(unittest.TestCase):
         self.assertEqual(json.loads(resumed.stdout.splitlines()[-1]),
                          [str(self.videos), "--batch", "--output", results, "--resume"])
         self.assertFalse(self.clone.exists())
+        self.git("switch", "-c", "other")
+        self.assertIn("dedicated jiaweit2-sparsecam4d-t4", self.launch(check=False).stderr)
 
     def test_reject_obsolete_controls_and_incompatible_remote(self):
         for options in (["--preset", "turbo"], ["--steps", "4"], ["--preset"]):
@@ -78,18 +81,22 @@ class LauncherTests(unittest.TestCase):
         self.assertIn("does not contain the Wan2.2", result.stderr)
 
     def test_install_only_missing_packages_and_fast_forward_on_reuse(self):
+        other = self.home / ".sparsecam4d-launcher-wan22-5b"
+        other.mkdir()
+        (other / "run.py").write_text("do not touch")
         result = self.launch(missing="python3-venv")
         self.assertIn("mock apt-get update\nmock apt-get install -y --no-install-recommends --no-remove python3-venv\n",
                       result.stdout)
         self.assertEqual(json.loads(result.stdout.splitlines()[-1]),
-                         [str(self.videos), "--batch", "--output", str(self.home / "4DGS-results")])
+                         [str(self.videos), "--batch", "--output", str(self.home / "4DGS-results-t4")])
         self.assertEqual(json.loads(self.launch("--resume").stdout.splitlines()[-1]),
-                         [str(self.videos), "--batch", "--output", str(self.home / "4DGS-results"), "--resume"])
+                         [str(self.videos), "--batch", "--output", str(self.home / "4DGS-results-t4"), "--resume"])
         (self.source / "run.py").write_text("print('updated')\n")
         self.git("commit", "-am", "update")
         result = self.launch()
         self.assertNotIn("apt-get", result.stdout)
         self.assertEqual(result.stdout.splitlines()[-1], "updated")
+        self.assertEqual((other / "run.py").read_text(), "do not touch")
         (self.clone / "run.py").write_text("local edits")
         result = self.launch(check=False)
         self.assertNotEqual(result.returncode, 0)
@@ -101,7 +108,7 @@ class LauncherTests(unittest.TestCase):
         result = self.launch(check=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Not a launcher-managed clone", result.stderr)
-        self.assertFalse((self.home / "4DGS-results").exists())
+        self.assertFalse((self.home / "4DGS-results-t4").exists())
 
     def test_refuse_local_commits_even_when_the_tree_is_clean(self):
         self.launch()
