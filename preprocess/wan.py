@@ -14,6 +14,7 @@ from download_models import LORA_DIR, WAN_DIR
 from .runtime import CLIP_FRAMES, turing_attention
 
 
+MAX_SCORE_BYTES = 128 * 1024**2
 LORA_TARGETS = {
     "self_attn.q": "attn1.to_q", "self_attn.k": "attn1.to_k",
     "self_attn.v": "attn1.to_v", "self_attn.o": "attn1.to_out.0",
@@ -127,22 +128,61 @@ def compact_weights(model):
             raise RuntimeError(f"Non-finite Wan2.2 weights after T4 conversion: {name}")
 
 
+def _wan_attention(query, key, value, attn_mask=None, dropout_p=0.0, is_causal=False, **kwargs):
+    # A 17-frame 720p clip has 4,600 tokens. A dense FP32 score matrix
+    # across 24 heads alone would take ~2 GB, before softmax and its temporaries.
+    if attn_mask is not None or dropout_p or is_causal:
+        raise ValueError("Expected unmasked, non-causal Wan attention without dropout")
+    row_bytes = query.size(0) * query.size(1) * key.size(-2) * query.element_size()
+    rows = max(1, MAX_SCORE_BYTES // row_bytes)
+    if query.size(-2) <= rows:
+        return F.scaled_dot_product_attention(query, key, value, **kwargs)
+    if query.is_cuda and torch.backends.cuda.can_use_efficient_attention(
+            torch.backends.cuda.SDPAParams(query, key, value, None, 0., False, kwargs.get("enable_gqa", False))):
+        with torch.nn.attention.sdpa_kernel(torch.nn.attention.SDPBackend.EFFICIENT_ATTENTION):
+            return F.scaled_dot_product_attention(query, key, value, **kwargs)
+    # Only split queries. Each softmax still covers every key in the original clip.
+    return torch.cat([F.scaled_dot_product_attention(q, key, value, **kwargs)
+                      for q in query.split(rows, dim=-2)], dim=-2)
+
+
+class _BoundWanAttention(torch.overrides.TorchFunctionMode):
+    """Limit native SDPA scratch within the pinned Diffusers transformer only."""
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        if func is F.scaled_dot_product_attention:
+            func = _wan_attention
+        return func(*args, **(kwargs or {}))
+
+
 def tiled_vae(x, transform, *, decode=False):
     # Diffusers 0.35.1's built-in tiled path skips Wan2.2 patchify/unpatchify
     # and first_chunk. Run the regular causal VAE on overlapping spatial tiles.
     tile, overlap, blend = (16, 4, 64) if decode else (256, 64, 4)
     stride = tile - overlap
 
+    ramp = torch.linspace(0, 1, blend, device=x.device, dtype=x.dtype)
+
     def join(parts, axis):
-        result = next(parts)
+        first = next(parts)
+        length = x.size(axis) * 16 if decode else x.size(axis) // 16
+        end = first.size(axis)
+        if end == length:
+            return first
+        # Write each stripe once instead of repeatedly concatenating the full video.
+        shape = list(first.shape)
+        shape[axis] = length
+        result = first.new_empty(shape)
+        result.narrow(axis, 0, end).copy_(first)
+        del first
         for part in parts:
-            size = result.size(axis) - blend
-            ramp = torch.linspace(0, 1, blend, device=x.device, dtype=x.dtype)
-            if axis == -2:
-                ramp = ramp[:, None]
-            seam = torch.lerp(result.narrow(axis, size, blend), part.narrow(axis, 0, blend), ramp)
-            result = torch.cat((result.narrow(axis, 0, size), seam,
-                                part.narrow(axis, blend, part.size(axis) - blend)), dim=axis)
+            seam = result.narrow(axis, end - blend, blend)
+            seam.lerp_(part.narrow(axis, 0, blend), ramp[:, None] if axis == -2 else ramp)
+            count = part.size(axis) - blend
+            result.narrow(axis, end, count).copy_(part.narrow(axis, blend, count))
+            end += count
+        if end != length:
+            raise RuntimeError("Incomplete Wan2.2 VAE tile coverage")
         return result
 
     def row(y):
@@ -203,12 +243,14 @@ class WanRefiner:
         if encoded.shape != (1, 48, 1 + frames // 4, height // 16, width // 16) or not torch.isfinite(encoded).all():
             raise RuntimeError(f"Invalid Wan2.2 encoded latents: {encoded.shape}")
         clean = (encoded - self.mean) / self.std
+        del encoded
 
         # One timestep per transformer patch. The causal VAE encodes frame zero
         # alone, then groups of four. Fully observed patches stay clean at t=0.
         known = torch.from_numpy(observed).to(self.device, torch.float32)
         known = torch.cat((known[:1].expand(3, -1, -1), known))
         missing = F.avg_pool3d(1 - known[None, None], (4, 16, 16))
+        del known
         tokens = (F.max_pool3d(missing, (1, 2, 2)) > 0).flatten(1).float()
 
         # The DMD schedule starts near pure noise. Reinject the aligned projection
@@ -219,10 +261,11 @@ class WanRefiner:
         latents = self.scheduler.add_noise(clean, noise, timesteps[:1])
         for t in timesteps:
             latents = torch.lerp(clean, latents, missing)
-            velocity = self.transformer(
-                hidden_states=latents, timestep=tokens * t,
-                encoder_hidden_states=self.prompt, return_dict=False,
-            )[0]
+            with _BoundWanAttention():
+                velocity = self.transformer(
+                    hidden_states=latents, timestep=tokens * t,
+                    encoder_hidden_states=self.prompt, return_dict=False,
+                )[0]
             if not torch.isfinite(velocity).all():
                 raise RuntimeError(f"Non-finite Wan2.2 transformer velocity at timestep {t.item()}")
             latents = self.scheduler.step(velocity.float(), t, latents, return_dict=False)[0]
@@ -232,5 +275,5 @@ class WanRefiner:
         decoded = tiled_vae(latents * self.std + self.mean, lambda tile: self.vae.decode(tile).sample, decode=True)
         if decoded.shape != (1, 3, frames, height, width) or not torch.isfinite(decoded).all():
             raise RuntimeError(f"Invalid Wan2.2 decoded video: {decoded.shape}")
-        rgb = decoded[0].permute(1, 2, 3, 0).clamp(-1, 1)
-        return ((rgb + 1) * 127.5).round().byte().cpu().numpy()
+        rgb = decoded[0].permute(1, 2, 3, 0)
+        return rgb.clamp_(-1, 1).add_(1).mul_(127.5).round_().byte().cpu().numpy()

@@ -6,9 +6,12 @@ For the bundled `cookie_03_toy` scene, the [Kaggle cell](../README.md#kaggle-not
 calibrates the fixed rig once at timestamp 0. Two visible T4s then split
 VGGT projection by even and odd timestamps, always using all five real
 cameras together. Wan splits by virtual camera instead, keeping each
-camera's overlapping temporal windows in order.
+camera's overlapping temporal windows in order. New captures fit inside
+1280×720 without cropping. The 16:9 profile uses 1280×736 only inside Wan;
+real and refined training images remain 1280×720. Use a fresh output for
+720p rather than resuming a 480p capture.
 After refinement, the same two GPUs can train one scene concurrently, one
-view per GPU per step. `SPARSECAM4D_TRAIN_GPUS=1` limits only training.
+view per GPU per step for 30,000 steps. `SPARSECAM4D_TRAIN_GPUS=1` limits only training.
 That workflow uses `views.py` for per-timestamp VGGT projections and `wan.py`
 for experimental temporal completion with the four-step NonAR DMD LoRA.
 The [standalone downloader](../README.md#download-models-only-optional)

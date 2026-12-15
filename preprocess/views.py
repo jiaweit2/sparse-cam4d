@@ -14,7 +14,8 @@ from tqdm import tqdm
 
 from download_models import LORA_REPO, LORA_REVISION, VGGT_DIR, WAN_REPO, WAN_REVISION
 from utils.checkpoints import PROJECTED, PREPARED, finish_stage
-from .runtime import CLIP_FRAMES, TRAIN_ITERATIONS, check_cuda, refinement_workers, turing_attention
+from .runtime import (CLIP_FRAMES, TRAIN_ITERATIONS, check_cuda, refinement_workers, require_capture_size,
+                      turing_attention)
 from .utils.sfm_utils import store_ply_with_time
 from .utils.transforms_utils import extend_anchor_to_all_timestamps
 
@@ -189,13 +190,17 @@ def project_timestamp(model, scene, t, paths, size, prediction_size, views_per_g
     clouds = [unproject(cam, rgb, z * scale, conf)
               for cam, rgb, z, conf in zip(anchors, images, depth, confidence, strict=True)]
     points, colors, trusted = (np.concatenate(parts) for parts in zip(*clouds))
+    del clouds, images, inputs
     if t == 0:
         save_calibration(scene, cameras, points[trusted], colors[trusted])
     workspace = scene / "preprocess" / f"time_{t:04d}"
     (workspace / "diffusion").mkdir(parents=True, exist_ok=True)
     (workspace / "projected").mkdir(exist_ok=True)
-    for path, cam in zip(paths, anchors, strict=True):
-        shutil.copyfile(path, workspace / cam["file_path"])
+    # Keep the time-zero calibration paths valid. Training reads real views
+    # from images/, so no other timestamp needs a second set of anchor PNGs.
+    if t == 0:
+        for path, cam in zip(paths, anchors, strict=True):
+            shutil.copyfile(path, workspace / cam["file_path"])
     for target in targets:
         rgba = project(target, points, colors, trusted)
         coverage = (rgba[..., 3] > 0).mean()
@@ -277,22 +282,25 @@ def refine_views(refine, scene, targets, frames):
         previous = None
         for start in range(0, frames - 1, CLIP_FRAMES - 1):
             stop = min(start + CLIP_FRAMES, frames)
-            clip = [read_projection(scene, t, cam) for t in range(start, stop)]
+            length, height, width = stop - start, cam["height"], cam["width"]
+            rgb = np.empty((length, height, width, 3), dtype=np.uint8)
+            observed = np.empty((length, height, width), dtype=bool)
             if previous is not None:
-                clip[0] = previous, np.ones_like(clip[0][1])
-            rgb, observed = (np.stack(parts) for parts in zip(*clip))
-            length, height, width = observed.shape
+                rgb[0], observed[0] = previous, True
+            for offset in range(int(previous is not None), length):
+                rgb[offset], observed[offset] = read_projection(scene, start + offset, cam)
             pad = ((0, (1 - length) % 4), (0, -height % 32), (0, -width % 32))
             video = np.pad(rgb, (*pad, (0, 0)), mode="edge")
             mask = np.pad(observed, pad, mode="edge")
             result = refine(video, mask)
             if not isinstance(result, np.ndarray) or result.shape != video.shape or result.dtype != np.uint8:
                 raise RuntimeError(f"Invalid Wan2.2 output at time {start}, camera {cam['id']}")
-            completed = np.where(observed[..., None], rgb, result[:length, :height, :width])
+            np.copyto(rgb, result[:length, :height, :width], where=~observed[..., None])
             for offset in range(int(previous is not None), length):
                 workspace = scene / "preprocess" / f"time_{start + offset:04d}"
-                Image.fromarray(completed[offset]).save(workspace / cam["file_path"])
-            previous = completed[-1].copy()
+                Image.fromarray(rgb[offset]).save(workspace / cam["file_path"])
+            previous = rgb[-1].copy()
+            del video, mask, result
 
 
 def refine_worker(rank, scene, groups, frames, load_lock):
@@ -371,6 +379,7 @@ def main():
     args = parser.parse_args()
     scene = args.scene.resolve()
     capture = json.loads((scene / "capture.json").read_text())
+    require_capture_size(capture, scene)
     if (capture.get("model") != WAN_REPO or capture.get("revision") != WAN_REVISION
             or capture.get("lora") != LORA_REPO or capture.get("lora_revision") != LORA_REVISION):
         raise ValueError(f"Expected a fresh Wan2.2 TI2V-5B + NonAR DMD LoRA capture: {scene / 'capture.json'}")

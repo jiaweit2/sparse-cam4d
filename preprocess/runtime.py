@@ -21,10 +21,17 @@ ENV = RUNTIME / "wan22-5b-t4-env"
 CUDA_ARCH = "7.5"
 UV = RUNTIME / "bootstrap/bin/uv"
 SUBMODULES = ROOT / "preprocess/submodules"
-CAPTURE_SIZE = (832, 480)
+CAPTURE_SIZE = (1280, 720)
 CLIP_FRAMES = 17
 TRAIN_ITERATIONS = 30_000
 VIDEO_DEPS = {"av": "15.1.0", "pillow": "11.2.1"}
+
+
+def require_capture_size(capture, scene):
+    if not isinstance(capture, dict) or capture.get("capture_size") != list(CAPTURE_SIZE):
+        raise ValueError(f"Missing or incompatible 1280x720 capture profile in {scene}. "
+                         "Keep the old scene and use a fresh --output path. "
+                         "On Kaggle, save the old output and start a fresh session without --restore.")
 
 
 def command(*args):

@@ -224,8 +224,8 @@ class TrainingTests(unittest.TestCase):
 
     def test_independent_t4_budgets_account_for_pending_frees_cache_and_peak_pressure(self):
         gib = 1024**3
-        views = [SimpleNamespace(image_path=i, resolution=(832, 480), meta_only=True, is_true_image=i % 9 < 5)
-                 for i in range(9 * 204)]
+        views = [SimpleNamespace(image_path=i, resolution=(1280, 720), meta_only=True, is_true_image=i % 9 < 5)
+                 for i in range(9 * 90)]
         caches = [DeviceImageCache("cpu", views, ssim=True, lpips=True) for _ in range(2)]
         models = [SimpleNamespace(get_xyz=range(440_000), _distortion_list=[SimpleNamespace(chunk_size=131072)])
                   for _ in caches]
@@ -248,7 +248,7 @@ class TrainingTests(unittest.TestCase):
         self.assertEqual(adjust(), [1.75 * gib, 2.75 * gib])
         self.assertIsNone(left.target("SSIM", views[0], Mock(side_effect=AssertionError("RGB not covered"))))
         # Simulate the driver and allocator changes from a resident target.
-        right.target("SSIM", views[0], lambda: (torch.empty(3, 480, 832), torch.empty(3, 480, 832)))
+        right.target("SSIM", views[0], lambda: (torch.empty(3, 720, 1280), torch.empty(3, 720, 1280)))
         self.assertGreater(right.target_used, 0)
         free[1] -= right.used
         for key in stats[1]:
@@ -264,7 +264,7 @@ class TrainingTests(unittest.TestCase):
         free[0] = 11 * gib
         self.assertEqual(adjust(), [2.75 * gib, 0])
         self.assertEqual([m._distortion_list[0].chunk_size for m in models], [0, 131072])
-        left.target("SSIM", views[0], lambda: (torch.empty(3, 480, 832), torch.empty(3, 480, 832)))
+        left.target("SSIM", views[0], lambda: (torch.empty(3, 720, 1280), torch.empty(3, 720, 1280)))
         self.assertGreater(left.target_used, 0)
         stats[0]["allocated_bytes.all.peak"] = 10 * gib
         self.assertEqual(adjust(), [0, 0])

@@ -22,14 +22,15 @@ import download_models as models
 import run
 from preprocess import runtime, views, wan
 from preprocess.views import project_worker, refine_worker
+from utils.data_utils import SharedCameraDataset
 
 
-def record(path, camera, length=3, rate=6):
+def record(path, camera, length=3, rate=6, size=(72, 128)):
     with av.open(str(path), "w") as container:
         stream = container.add_stream("mpeg4", rate=rate)
-        stream.width, stream.height = 72, 128
+        stream.width, stream.height = size
         for t in range(length):
-            image = Image.new("RGB", (72, 128), (camera * 80, t * 80, 25))
+            image = Image.new("RGB", size, (camera * 80, t * 80, 25))
             container.mux(stream.encode(av.VideoFrame.from_image(image)))
         container.mux(stream.encode())
 
@@ -247,6 +248,10 @@ class VideoTests(unittest.TestCase):
             capture = json.loads((output / "capture.json").read_text())
             self.assertEqual(capture["videos"], [str(p) for p in sorted(folder.iterdir())])
             self.assertEqual((capture["frames"], capture["views_per_gap"]), (3, 1))
+            self.assertEqual(capture["size"], [72, 128])
+            self.assertEqual(capture["capture_size"], [1280, 720])
+            with Image.open(output / "images/cam00_0000.png") as portrait:
+                self.assertEqual(portrait.size, (405, 720))
             self.assertEqual(capture["model"], models.WAN_REPO)
             self.assertEqual(capture["revision"], models.WAN_REVISION)
             self.assertEqual(capture["lora"], models.LORA_REPO)
@@ -254,10 +259,15 @@ class VideoTests(unittest.TestCase):
             self.assertEqual(len(list((output / "images").glob("*.png"))), 15)
 
     def test_wrapper_to_native_trainer(self):
+        for i, path in enumerate(sorted(self.videos.iterdir())):
+            record(path, i, size=(1920, 1080))
         originals = {p: p.read_bytes() for p in self.videos.iterdir()}
 
         def complete(video, observed):
-            self.assertEqual(video.shape, (5, 480, 288, 3))
+            self.assertEqual(video.shape, (5, 736, 1280, 3))
+            self.assertEqual(observed.shape, (5, 736, 1280))
+            for array in (video, observed):
+                np.testing.assert_array_equal(array[:, 720:], np.broadcast_to(array[:, 719:720], array[:, 720:].shape))
             self.assertFalse(observed[:, 0].any())
             np.testing.assert_allclose(video[:, 200, 140, 1], [0, 80, 80, 80, 80], atol=6)
             return np.full_like(video, 255)  # Must never replace trusted RGB.
@@ -294,9 +304,14 @@ class VideoTests(unittest.TestCase):
         load.assert_called_once_with(device="cuda:0")
         self.assertEqual(predict.call_count, 2)
         for t, call in enumerate(predict.call_args_list):
+            self.assertEqual(call.args[1].shape, (3, 294, 518, 3))
             np.testing.assert_allclose(call.args[1][:, 0, 0, 1], [80 * t] * 3, atol=6)
         self.assertEqual(refiner.return_value.call_count, 2)
         self.assertEqual(originals, {p: p.read_bytes() for p in self.videos.iterdir()})
+        capture = json.loads((self.scene / "capture.json").read_text())
+        self.assertEqual(capture["capture_size"], [1280, 720])
+        self.assertEqual((capture["size"], capture["fps"], capture["frames"]), ([1920, 1080], "6", 2))
+        self.assertEqual(run.resume_scene(self.scene, capture), ("train", None))
         cfg = OmegaConf.load(self.scene / "train.yaml")
         self.assertEqual(cfg.gaussian_dim, 4)
         self.assertEqual(cfg.batch_size, 2)
@@ -307,10 +322,11 @@ class VideoTests(unittest.TestCase):
         self.assertTrue(cfg.ModelHiddenParams.train_distortion)
         self.assertEqual(cfg.ModelParams.Ntime, 2)
         self.assertEqual(cfg.target_ts_train, [0, 1])
+        self.assertEqual(cfg.ModelParams.resolution, 1)
         self.assertEqual(cfg.ModelParams.camera_downsample, 1)
         self.assertTrue(cfg.ModelParams.dataloader)
         self.assertEqual(cfg.ModelParams.loader_workers, 0)
-        self.assertGreaterEqual(cfg.ModelParams.rgb_cache_mib * 1024**2, 9 * 210 * 832 * 480 * 3)
+        self.assertLess(cfg.ModelParams.rgb_cache_mib * 1024**2, 9 * 204 * 1280 * 720 * 3)
         cloud = PlyData.read(self.scene / cfg.ModelParams.ply_file)["vertex"]
         self.assertGreater(len(cloud), 0)
         self.assertLessEqual(len(cloud), cfg.num_pts)
@@ -322,14 +338,19 @@ class VideoTests(unittest.TestCase):
             self.assertEqual([c["is_true_image"] for c in same_time], [1, 1, 1, 0, 0])
             np.testing.assert_allclose([c["time_pseudo"] for c in same_time], [0, 0, 0, .2, .6])
             diffusion = self.scene / f"preprocess/time_{t:04d}/diffusion"
+            self.assertEqual(len(list(diffusion.glob("*.png"))), 5 if t == 0 else 2)
             for i, c in enumerate(same_time):
                 self.assertNotIn("depth_path", c)
-                self.assertEqual((c["cx"], c["cy"]), (135, 240))
+                self.assertEqual((c["width"], c["height"]), (1280, 720))
+                np.testing.assert_allclose([c["fx"], c["fy"], c["cx"], c["cy"]], [1280, 720, 640, 360])
                 with Image.open(self.scene / c["file_path"]) as image:
-                    self.assertEqual(image.size, (270, 480))
+                    self.assertEqual(image.size, (1280, 720))
+                    self.assertEqual(image.mode, "RGB")
                 if i < 3:
-                    self.assertEqual((self.scene / c["file_path"]).read_bytes(),
-                                     (diffusion / f"frame_{2*i:05d}.png").read_bytes())
+                    self.assertEqual(c["file_path"], f"images/cam{i:02d}_{t:04d}.png")
+                    if t == 0:
+                        self.assertEqual((self.scene / c["file_path"]).read_bytes(),
+                                         (diffusion / f"frame_{2*i:05d}.png").read_bytes())
                 else:
                     self.assertEqual(self.scene / c["file_path"], diffusion / f"frame_{2*(i-3)+1:05d}.png")
                     np.testing.assert_allclose(c["position"], [0.05 + 0.1 * (i - 3), 0, 0])
@@ -337,9 +358,40 @@ class VideoTests(unittest.TestCase):
                         completed = np.asarray(image)
                     with Image.open(diffusion.parent / "projected" / Path(c["file_path"]).name) as image:
                         rgba = np.asarray(image)
+                    self.assertEqual(rgba.shape, (720, 1280, 4))
                     observed = rgba[..., 3] == 255
                     np.testing.assert_array_equal(completed[observed], rgba[observed, :3])
                     self.assertTrue((completed[~observed] == 255).all())
+        cameras = [SimpleNamespace(image_path=self.scene / c["file_path"], meta_only=True,
+                                   is_true_image=c["is_true_image"], resolution=(c["width"], c["height"]))
+                   for c in records]
+        data = SharedCameraDataset(cameras, True, None, None, cache_activate=False, rgb_cache_mib=1)
+        for rgb, _, mask in data.__getitems__([0, len(data) - 1]):
+            self.assertEqual(rgb.shape, (3, 720, 1280))
+            self.assertEqual(mask.shape, (1, 720, 1280))
+
+    def test_resume_refuses_legacy_or_different_capture_profile_even_with_a_valid_receipt(self):
+        args = ["run.py", str(self.videos), "--output", str(self.scene)]
+        with (patch.object(sys, "argv", args), patch.object(run, "ensure_python"),
+              patch.object(run, "prepare_runtime") as prepare, patch.object(run, "train_scene") as train):
+            run.main()
+            manifest = self.scene / "capture.json"
+            capture = json.loads(manifest.read_text())
+            del capture["capture_size"]
+            train.reset_mock()
+            prepare.reset_mock()
+            args.append("--resume")
+            for profile in (None, [832, 480], [1280, 704]):
+                if profile:
+                    capture["capture_size"] = profile
+                manifest.write_text(json.dumps(capture))
+                run.finish_stage(self.scene, run.EXTRACTED)
+                before = run.stage_digest(self.scene, run.EXTRACTED)
+                with self.assertRaisesRegex(SystemExit, "1280x720.*fresh --output"):
+                    run.main()
+                self.assertEqual(run.stage_digest(self.scene, run.EXTRACTED), before)
+            prepare.assert_not_called()
+            train.assert_not_called()
 
     def test_resume_skips_finished_stages_and_rejects_changed_input_or_views(self):
         args = ["run.py", str(self.videos), "--output", str(self.scene)]
@@ -472,7 +524,8 @@ class ProjectionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CUDA_VISIBLE_DEVICES="GPU-b,GPU-a"):
             scene = Path(tmp).resolve()
             capture = dict(model=models.WAN_REPO, revision=models.WAN_REVISION, lora=models.LORA_REPO,
-                           lora_revision=models.LORA_REVISION, videos=list(range(5)), frames=5, views_per_gap=1)
+                           lora_revision=models.LORA_REVISION, videos=list(range(5)), frames=5, views_per_gap=1,
+                           capture_size=list(runtime.CAPTURE_SIZE))
             (scene / "capture.json").write_text(json.dumps(capture))
             (scene / "images").mkdir()
             for camera in range(5):
@@ -500,7 +553,8 @@ class ProjectionTests(unittest.TestCase):
                 self.assertEqual(json.loads((scene / f"vggt-{rank}").read_text()), ["GPU-b,GPU-a", expected])
             digest = (scene / run.PROJECTED).read_text()
             copies = {p: run.sha256(p) for p in scene.glob("preprocess/*/diffusion/*.png")}
-            self.assertEqual(len(copies), 25)
+            self.assertEqual(len(copies), 5)
+            self.assertTrue(all(p.parent.parent.name == "time_0000" for p in copies))
             self.assertEqual(len(list(scene.glob("preprocess/*/projected/*.png"))), 20)
             for path in [*copies, *scene.glob("preprocess/*/projected/*.png"), scene / views.CLOUD_FILE,
                          scene / views.ANCHOR_FILE, scene / run.PROJECTED]:
@@ -516,7 +570,8 @@ class ProjectionTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CUDA_VISIBLE_DEVICES="GPU-b,GPU-a"):
             scene = Path(tmp).resolve()
             capture = dict(model=models.WAN_REPO, revision=models.WAN_REVISION, lora=models.LORA_REPO,
-                           lora_revision=models.LORA_REVISION, videos=list(range(5)), frames=frames, views_per_gap=1)
+                           lora_revision=models.LORA_REVISION, videos=list(range(5)), frames=frames, views_per_gap=1,
+                           capture_size=list(runtime.CAPTURE_SIZE))
             (scene / "capture.json").write_text(json.dumps(capture))
             (scene / "vggt.ply").write_bytes(b"cloud")
             (scene / "images").mkdir()

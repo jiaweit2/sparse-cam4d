@@ -8,7 +8,7 @@ import sys
 from tempfile import TemporaryDirectory
 
 from download_models import ASSETS, TORCH_HOME
-from preprocess.runtime import ENV, ROOT, UV, command
+from preprocess.runtime import CAPTURE_SIZE, ENV, ROOT, UV, command, require_capture_size
 from utils.checkpoints import EXTRACTED, PREPARED
 
 
@@ -40,8 +40,12 @@ def check_space(scratch, working, scene, restore):
     # Count existing outputs toward the saved version limit even if df reports a larger volume.
     source = restore or scene
     existing = tree_size(source)
-    # Images, projections, 3 milestones, 2 rolling saves and a temporary save.
-    output_need = max(2 * GB, 16 * GB - existing) + (existing if restore else 0)
+    # Cookie Toy: 204 timestamps, 5 real RGBs, 4 RGBA projections, 4 refined RGBs.
+    # At most five checkpoint slots including an in-flight save (two rolling
+    # plus two milestones before the final save). Allow for PNG overhead and logs.
+    pixels = 204 * CAPTURE_SIZE[0] * CAPTURE_SIZE[1]
+    output_budget = pixels * (5 * 3 + 4 * 4 + 4 * 3) + 5 * 2 * GB + GB
+    output_need = max(2 * GB, output_budget - existing) + (existing if restore else 0)
     output_free = min(shutil.disk_usage(working).free, 20 * GB - tree_size(working))
     if output_free < output_need:
         raise RuntimeError(f"Need about {output_need / GB:.1f} GB more at {working}, "
@@ -74,8 +78,14 @@ def prepare_scene(scratch, working, restore):
         if (not (restore / "capture.json").is_file() or not (restore / EXTRACTED).is_file()
                 or restore.is_symlink() or any(p.is_symlink() for p in restore.rglob("*"))):
             raise ValueError("Point --restore at the complete, unlinked cookie_03_toy output directory.")
-        capture = json.loads((restore / "capture.json").read_text())
-        if not isinstance(capture, dict) or capture.get("output") != str(scene):
+    if restore or scene.exists():
+        source = restore or scene
+        manifest = source / "capture.json"
+        if manifest.is_symlink() or not manifest.is_file():
+            raise ValueError(f"Missing or unsafe {manifest}. Save the old output and start a fresh Kaggle session.")
+        capture = json.loads(manifest.read_text())
+        require_capture_size(capture, source)
+        if capture.get("output") != str(scene):
             raise ValueError(f"Expected a capture created at {scene}.")
     check_space(scratch, working, scene, restore)
     if restore:

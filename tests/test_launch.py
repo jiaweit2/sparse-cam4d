@@ -215,7 +215,7 @@ class KaggleTests(unittest.TestCase):
     def test_only_cookie_toy_then_resume_a_complete_writable_copy_without_overwrite(self):
         original = self.root / "input/previous/cookie_03_toy"
         (original / "images").mkdir(parents=True)
-        manifest = {"output": str(self.scene), "frames": 1, "videos": ["a.mp4"]}
+        manifest = {"output": str(self.scene), "frames": 1, "videos": ["a.mp4"], "capture_size": [1280, 720]}
         (original / "capture.json").write_text(json.dumps(manifest))
         image = original / "images/cam00_0000.png"
         image.write_bytes(b"frame")
@@ -251,13 +251,37 @@ class KaggleTests(unittest.TestCase):
             self.assertEqual(os.environ["SPARSECAM4D_TRAIN_GPUS"], "1")
             execute.assert_called_with(sys.executable, [*fresh, "--resume"])
 
+    def test_kaggle_rejects_old_profiles_before_copy_or_automatic_resume(self):
+        for restore in (True, False):
+            source = self.root / "input/old/cookie_03_toy" if restore else self.scene
+            source.mkdir(parents=True)
+            (source / run.EXTRACTED).write_text("legacy")
+            manifest = source / "capture.json"
+            for profile in ({}, {"capture_size": [832, 480]}):
+                original = json.dumps({"output": str(self.scene), **profile})
+                manifest.write_text(original)
+                with (patch.object(kaggle, "check_space") as space, patch.object(shutil, "copytree") as copy,
+                      self.assertRaisesRegex(ValueError, "1280x720.*fresh session without --restore")):
+                    kaggle.prepare_scene(self.repo.parent, self.working, source if restore else None)
+                space.assert_not_called()
+                copy.assert_not_called()
+                self.assertEqual(manifest.read_text(), original)
+                self.assertEqual(self.scene.exists(), not restore)
+
     def test_disk_checks_include_shared_volume_and_existing_output_budget(self):
         with (patch.object(shutil, "disk_usage") as disk, patch.object(kaggle, "ENV", self.repo),
               patch.object(kaggle, "ASSETS", [kaggle.ASSETS[0]._replace(path=self.repo / "model", size=40 * kaggle.GB)])):
             disk.return_value.free = 60 * kaggle.GB
             with self.assertRaisesRegex(RuntimeError, "volume"):
                 kaggle.prepare_scene(self.repo.parent, self.working, None)
+            disk.return_value.free = 76 * kaggle.GB
+            kaggle.prepare_scene(self.repo.parent, self.working, None)
+            with patch.object(kaggle, "tree_size", side_effect=[0, kaggle.GB]):
+                with self.assertRaisesRegex(RuntimeError, "20 GB output budget"):
+                    kaggle.prepare_scene(self.repo.parent, self.working, None)
+            disk.return_value.free = 60 * kaggle.GB
             self.scene.mkdir()
+            (self.scene / "capture.json").write_text(json.dumps({"output": str(self.scene), "capture_size": [1280, 720]}))
             (self.scene / run.PREPARED).touch()
             kaggle.prepare_scene(self.repo.parent, self.working, None)  # No Wan download on training resume.
             with patch.object(kaggle, "tree_size", side_effect=[0, 5 * kaggle.GB]):

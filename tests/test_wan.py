@@ -2,6 +2,7 @@
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import weakref
@@ -139,10 +140,12 @@ class WanTests(unittest.TestCase):
             return move(module, *args, **kwargs)
 
         with (patch.object(refine.transformer, "forward", wraps=refine.transformer.forward) as forward,
+              patch.object(wan, "_wan_attention", wraps=wan._wan_attention) as attention,
               patch.object(torch.nn.Module, "to", cast_only),
               patch.object(wan, "load_component", side_effect=AssertionError("reloaded a checkpoint")),
               patch.object(torch.cuda, "empty_cache", side_effect=AssertionError("allocator cache flushed"))):
             output = refine(video, observed)
+            self.assertEqual(attention.call_count, 4 * 30 * 2)  # Self and cross attention in every block.
             longer = np.repeat(video[:1], 17, axis=0)
             self.assertEqual(refine(longer, np.repeat(observed[-1:], 17, axis=0)).shape, longer.shape)
         self.assertEqual(output.shape, video.shape)
@@ -163,8 +166,66 @@ class WanTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "multiples of 32"):
             refine(video[:, :, :-1], observed[:, :, :-1])
 
+    def test_math_attention_slices_queries_but_keeps_all_keys_and_values(self):
+        q, k, v = torch.randn(3, 1, 2, 19, 16)
+        with wan.turing_attention():
+            expected = wan.F.scaled_dot_product_attention(q, k, v, scale=0.3)
+            with (patch.object(wan, "MAX_SCORE_BYTES", 2 * 19 * 4 * 7),
+                  patch.object(wan.F, "scaled_dot_product_attention", wraps=wan.F.scaled_dot_product_attention) as sdpa):
+                actual = wan._wan_attention(q, k, v, scale=0.3)
+            self.assertEqual([call.args[0].shape[-2] for call in sdpa.call_args_list], [7, 7, 5])
+            self.assertTrue(all(call.args[1] is k and call.args[2] is v for call in sdpa.call_args_list))
+            torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-5)
+        # Check the full token count without allocating a dense 2 GB score tensor.
+        full = torch.empty(1, 24, 4600, 128, device="meta")
+        with patch.object(wan.F, "scaled_dot_product_attention", side_effect=lambda q, k, v: q) as sdpa:
+            self.assertEqual(wan._wan_attention(full, full, full).shape, full.shape)
+        for call in sdpa.call_args_list:
+            self.assertLessEqual(call.args[0].size(-2) * 24 * 4600 * 4, 128 * 1024**2)
+
+    def test_full_720p_window_uses_bounded_tiles_and_four_full_clip_steps(self):
+        refine = wan.WanRefiner.__new__(wan.WanRefiner)
+        refine.device = torch.device("cpu")
+        refine.generator = torch.Generator().manual_seed(42)
+        refine.prompt = torch.zeros(1, 512, 32)
+        refine.mean, refine.std = 0., 1.
+        refine.scheduler = UniPCMultistepScheduler(use_flow_sigmas=True, flow_shift=5., prediction_type="flow_prediction")
+        video = np.empty((17, 736, 1280, 3), dtype=np.uint8)
+        video[:] = np.arange(17, dtype=np.uint8)[:, None, None, None]
+        video[:, -16:, -16:] = 245
+        observed = np.ones(video.shape[:-1], dtype=bool)
+        observed[1:, :32, :32] = False
+        timesteps = []
+
+        def encode(tile):
+            self.assertEqual(tile.size(2), 17)
+            self.assertLessEqual(max(tile.shape[-2:]), 256)
+            latent = tile[:, :1, ::4, ::16, ::16].expand(-1, 48, -1, -1, -1)
+            return SimpleNamespace(latent_dist=SimpleNamespace(mode=lambda: latent))
+
+        def denoise(hidden_states, timestep, **kwargs):
+            self.assertEqual(hidden_states.shape, (1, 48, 5, 46, 80))
+            self.assertEqual(timestep.shape, (1, 4600))
+            self.assertEqual(timestep.count_nonzero(), 4)
+            timesteps.append(timestep.max().item())
+            return (torch.zeros_like(hidden_states),)
+
+        def decode(tile):
+            self.assertEqual(tile.size(2), 5)
+            self.assertLessEqual(max(tile.shape[-2:]), 16)
+            frames = tile[:, :3].repeat_interleave(4, 2)[:, :, 3:]
+            return SimpleNamespace(sample=frames.repeat_interleave(16, -1).repeat_interleave(16, -2))
+
+        refine.vae = SimpleNamespace(encode=encode, decode=decode)
+        refine.transformer = denoise
+        result = refine(video, observed)
+        self.assertEqual(timesteps, [999, 937, 833, 624])
+        self.assertEqual(result.shape, video.shape)
+        self.assertEqual(result.dtype, np.uint8)
+        np.testing.assert_array_equal(result[::4, 32:], video[::4, 32:])
+
     def test_tiles_bound_spatial_work_and_keep_all_frames_and_edge_pixels(self):
-        video = torch.arange(17 * 480 * 832, dtype=torch.float32).view(1, 1, 17, 480, 832)
+        video = torch.arange(17 * 736 * 1280, dtype=torch.float32).view(1, 1, 17, 736, 1280)
 
         def encode(tile):
             self.assertEqual(tile.size(2), 17)

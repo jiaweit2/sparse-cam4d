@@ -20,7 +20,9 @@ distortion fields, not separate splats per frame.
 In a new Kaggle Notebook, enable **Internet** and select **GPU T4 x2** if
 offered. One visible T4 also works as a target. Start with idle GPUs and
 paste this **single cell**. It runs only `4DGS/cookie_03_toy`: all **five
-real cameras, 204 frames each**, four virtual cameras, one 30,000-step scene.
+real cameras, 204 frames each**, four virtual cameras, one **1280×720,
+30,000-step** scene. Wan fills missing regions at the new resolution before
+training; it does not enlarge previously generated 480p views.
 
 ```bash
 %%bash
@@ -30,8 +32,13 @@ curl -fsSL https://raw.githubusercontent.com/jiaweit2/sparse-cam4d/dual-t4/launc
 bash /kaggle/temp/launch-t4.sh --kaggle
 ```
 
-**Rerun the same cell** to resume in place. If you have an older cell, replace
-it with the full cell above **after the current job exits**. The [launcher](launch.sh)
+**Rerun the same cell** to resume a matching 720p scene in place. An older
+480p scene cannot continue at 720p. If you have an old run, **let it finish
+and save its output separately**. Use the cell above in a fresh Kaggle
+session without `--restore` for 720p. The launcher rejects missing or
+different capture profiles without overwriting the old data.
+
+The [launcher](launch.sh)
 uses `dual-t4` in `/kaggle/temp/sparsecam4d-t4`. It can migrate its own clean,
 unlocked checkout from the previous T4 branch in place, preserving paths,
 caches and outputs. Only fast-forward updates are allowed.
@@ -46,7 +53,7 @@ The scene stays **outside** the checkout at `/kaggle/working/cookie_03_toy/`:
   An MP4 from an earlier run is neither required nor replaced.
 
 **Across sessions:** before the VM expires, save/export the **entire**
-`cookie_03_toy` directory, including `capture.json`, images, projections,
+720p `cookie_03_toy` directory, including `capture.json`, images, projections,
 stage hashes, config, model files and receipts. Verify the saved output is
 complete; a checkpoint alone is not enough. A fresh **Save & Run All** is
 a new run, not a snapshot of an interactive session. Attach the prior
@@ -66,11 +73,17 @@ See [recovery details](#checkpoints-and-resume-after-an-interruption).
 **Resources:** check your account's accelerator availability, quota, session
 time and output limits. The launcher checks for 12 GiB host memory and, on
 a cold start after cloning, budgets about **56.2 GB** of scratch (including
-40.12 GB of weights) and **16 GB** for the scene. It counts both if the
-volumes are shared, caps its saved-output budget at 20 GB even if `df` shows
-more, and accounts for existing files. These are estimates, not measured
-peaks or a guarantee of Kaggle capacity. The scratch cache is disposable;
-it may need downloading again on a new VM.
+40.12 GB of weights) and **19.1 GB** for the scene. It counts both if the
+volumes are shared and caps its saved-output budget at **20 GB** even if
+`df` shows more. Start with `/kaggle/working` nearly empty. The estimate
+allows 8.1 GB for uncompressed real RGB, projected RGBA and refined RGB,
+five 2 GB checkpoint slots including an in-progress save, and 1 GB for
+overhead. Training reads real PNGs from `images/`; only the timestamp-zero
+calibration keeps a second copy of its real views in `diffusion/`.
+Actual PNG compression and checkpoint sizes vary; check space before
+saving a version. These estimates do not guarantee a fit or that 720p
+will finish in one session. The scratch cache is disposable and may need
+downloading again on a new VM.
 
 **VGGT projection** uses both visible T4s. `cuda:0` first uses all five
 views at timestamp 0 to estimate the fixed camera rig and build `vggt.ply`.
@@ -266,7 +279,7 @@ Training saves model checkpoints without rendering videos. Completion
 requires the verified 30,000-step checkpoint, not an MP4. [render.py](render.py)
 remains a separate, manual tool.
 
-To continue, rerun the same command with **`--resume` last**:
+To continue a matching 720p run, rerun the same command with **`--resume` last**:
 
 ```bash
 cd "$HOME/sparsecam4d-t4"
@@ -280,6 +293,11 @@ scenes and finished preprocessing stages, and starts any remaining scenes in the
 batch. An interrupted projection or Wan stage restarts **that stage**, not an
 individual window. If all remaining scenes are ready to train, no Wan or VGGT
 weights are needed. If nothing was extracted yet, use the original fresh command.
+`capture.json` keeps the source dimensions in `size` and records the fitting
+profile as `"capture_size": [1280, 720]`. A missing or different profile,
+including 480p, requires a new output directory without `--resume`, e.g.
+`bash launch.sh ~/4DGS ~/4DGS-results-t4-720p`. Keep the old scene intact;
+editing its manifest would invalidate the stage hashes.
 
 Under each scene's `model/`, **`chkpnt7000.pth`, `chkpnt15000.pth` and
 `chkpnt30000.pth`** are permanent milestones. Every other 1,000 iterations
@@ -388,11 +406,13 @@ More frames also increase training memory and disk use.
    and adapter revisions in `capture.json`. Memory-map VGGT, transfer only the
    model parts needed for pose and depth in FP32, and build `vggt.ply` from the first
    synchronized images. Missing or incompatible assets stop the run.
-3. Project the fitted, uncropped images (up to 832×480) at their original
-   frame cadence. This uses a lower resolution than Wan's native 1280×704
-   setting; there is no resampling to its nominal 24 fps. For inference only,
-   edge-pad to multiples of 32 and repeat the final frame to reach `4k+1`
-   frames. The 48-channel VAE compresses space by 16 and time by 4.
+3. Fit each original frame inside **1280×720** without cropping or changing
+   aspect ratio or cadence. For 16:9 recordings, real images, virtual RGB
+   projections, masks and training targets are all 1280×720. VGGT still uses
+   a 518-pixel long edge for geometry; its intrinsics are scaled back to
+   the fitted images. For Wan only, edge-pad to multiples of 32 (1280×736,
+   not cropped to 704) and repeat the final frame to reach `4k+1` frames.
+   The 48-channel VAE compresses space by 16 and time by 4.
    Clips span at most 17 frames, sharing the previous completed endpoint.
    Drop padding and write each timestamp once. UMT5 reads mapped BF16 weights
    on the CPU, looks up the prompt tokens there and runs one encoder block
@@ -401,18 +421,20 @@ More frames also increase training memory and disk use.
    pairs and fuses them layer by layer without changing the cached files.
    The transformer and VAE stay on the GPU across clips and cameras, storing
    large projections and convolutions in FP16 but computing in FP32. Attention
-   uses native PyTorch efficient or math kernels, not FlashAttention. The VAE
-   blends overlapping 256-pixel tiles with 64-pixel overlap, preserving the full
-   timeline per tile. Rounding and tiling can change generated pixels relative
-   to the 4090 workflow; trusted pixels are restored unchanged.
+   uses native PyTorch efficient kernels when available. The math fallback
+   splits large queries to bound each score matrix, keeping every key and
+   value across the clip. The VAE blends 256-pixel tiles with 64-pixel
+   overlap, preserving the full timeline per tile. Rounding and tiling can
+   change generated pixels relative to the 4090 workflow; trusted pixels
+   are restored unchanged after removing the padding.
 4. Write `capture.json`, `images/`, `preprocess/time_*/diffusion/`,
    `sfm_transforms_extend.json` and `train.yaml` under the scene directory.
    Run `train.py` with pose optimization and real/generated supervision.
-   The trainer caches up to 2.25 GiB of decoded RGB bytes in host RAM,
-   enough for five real and four virtual views at 832×480 for 210 frames.
-   Additional images are read on demand, not dropped. The [training memory
+   The trainer caches up to 2.25 GiB of decoded RGB bytes in host RAM.
+   All 1,836 Cookie Toy views at 720p would take about 4.73 GiB as RGB
+   bytes, so misses are read on demand, never dropped. The [training memory
    policy](#kaggle-notebooks-cookie-toy-on-one-or-two-t4s) adapts image and
-   loss target caching and distortion chunking per GPU. Each render still uses the entire cloud,
+   loss target caching and distortion chunking per GPU. Each render uses the entire cloud,
    with two views per optimizer step. Video training captures real-view
    point and time gradients during normal backpropagation rather than
    running a second rasterizer backward. Collection stops at iteration
