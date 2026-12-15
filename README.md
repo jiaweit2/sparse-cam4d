@@ -42,6 +42,12 @@ dependencies and toolkit. This fork's `main` uses Wan2.2 TI2V-5B and the four-st
 
 ## Train from videos (Ubuntu, one RTX 4090)
 
+New runs use **1280×720 for 16:9 footage and 30,000 training iterations**.
+Real frames, projected views, Wan completions and 4DGS training targets use
+the same resolution. Other aspect ratios fit inside 1280×720 without cropping
+or stretching. Use originals at 720p or higher for detail: enlarging a
+lower-resolution recording cannot recover what the camera did not capture.
+
 **Only the bundled `pp_02_back_to_mat` scene:** from the root of a fresh
 clone of this fork, run this one command in Bash on the GPU host:
 
@@ -87,6 +93,13 @@ a fresh results parent, append a second path, e.g. `bash launch.sh ~/4DGS ~/new-
 
 ### Checkpoints and resume
 
+**Moving from an older run:** start in a new results directory, e.g.
+`bash launch.sh ~/4DGS ~/4DGS-results-720p` without `--resume`. The launcher
+preserves the input dimensions in `capture.json` as `size` and records the
+fitting box as `"capture_size": [1280, 720]`. It rejects missing or different
+profiles on resume, including old 480p scenes. It does not convert or
+overwrite those images or checkpoints. Pretrained model files are reusable.
+
 Training saves model checkpoints **without rendering or encoding video**.
 This includes the 15k milestone, resuming from it and finishing at 30k.
 The separate [render.py](render.py) remains a manual tool.
@@ -125,6 +138,9 @@ Leave headroom for CUDA builds, model activations and Gaussian growth. Store
 models and results on disk, not a RAM-backed filesystem. Budget **at least
 80 GB free** for the environment, caches and about 41 GB of model files,
 **plus space for all scenes' images, projections and checkpoints**.
+For example, 210 frames from five cameras with four virtual views at 720p
+represent about 4.87 GiB of uncompressed RGB training targets alone. PNG
+sizes vary with content, and disk also holds anchor copies and RGBA projections.
 
 The [launcher](launch.sh) uses apt as root or via sudo **only for missing** `git`, `python3`,
 `python3-venv`, `build-essential` and `ca-certificates`. It starts with
@@ -204,17 +220,22 @@ More frames also increase training memory and disk use.
    and adapter revisions in `capture.json`. Memory-map VGGT, transfer only the
    model parts needed for pose and depth, and build `vggt.ply` from the first
    synchronized images. Missing or incompatible assets stop the run.
-3. Project the fitted, uncropped images (up to 832×480) at their original
-   frame cadence. This uses a lower resolution than Wan's native 1280×704
-   setting; there is no resampling to its nominal 24 fps. For inference only,
-   edge-pad to multiples of 32 and repeat the final frame to reach `4k+1`
-   frames. The 48-channel VAE compresses space by 16 and time by 4.
+3. Scale VGGT intrinsics from its prediction grid to the fitted images,
+   then project the full RGB frames at the original capture cadence. For Wan
+   inference only, extend the right and bottom edges to multiples of 32
+   and repeat the final frame to reach `4k+1` frames. A 1280×720 frame
+   gets 16 extra rows, so Wan sees **1280×736**, not a 704-pixel crop.
+   Remove padding and restore trusted pixels before saving 1280×720 views.
+   The 48-channel VAE compresses space by 16 and time by 4.
    Clips span at most 17 frames, sharing the previous completed endpoint.
-   Drop padding and write each timestamp once. Wan loads one checkpoint shard
+   Write each timestamp once. Wan loads one checkpoint shard
    at a time onto the GPU. It encodes the prompt once per scene and releases
    UMT5 before loading the transformer. It validates all 300 LoRA pairs and
    fuses them one layer at a time on the GPU without changing the cached files.
    The BF16 transformer and FP32 VAE stay on the GPU across clips and cameras.
+   To limit VRAM use at 720p, the decoder keeps attention full-frame and
+   runs its final local layers in overlapping strips. It discards the extra
+   context at each seam, without downscaling or blending the output.
 4. Write `capture.json`, `images/`, `preprocess/time_*/diffusion/`,
    `sfm_transforms_extend.json` and `train.yaml` under the scene directory.
    Run `train.py` with pose optimization and real/generated supervision.

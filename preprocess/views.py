@@ -13,7 +13,7 @@ from tqdm import tqdm
 
 from download_models import LORA_REPO, LORA_REVISION, VGGT_DIR, WAN_REPO, WAN_REVISION
 from utils.checkpoints import PROJECTED, PREPARED, finish_stage
-from .runtime import CLIP_FRAMES, TRAIN_ITERATIONS
+from .runtime import CLIP_FRAMES, TRAIN_ITERATIONS, check_capture_size
 from .utils.sfm_utils import store_ply_with_time
 from .utils.transforms_utils import extend_anchor_to_all_timestamps
 
@@ -197,6 +197,7 @@ def project_scene(scene, files, views_per_gap):
         clouds = [unproject(cam, rgb, z * scale, conf)
                   for cam, rgb, z, conf in zip(anchors, images, depth, confidence, strict=True)]
         points, colors, trusted = (np.concatenate(parts) for parts in zip(*clouds))
+        del clouds
         if t == 0:
             save_calibration(scene, cameras, points[trusted], colors[trusted])
         workspace = scene / "preprocess" / f"time_{t:04d}"
@@ -291,6 +292,7 @@ def main():
     args = parser.parse_args()
     scene = args.scene.resolve()
     capture = json.loads((scene / "capture.json").read_text())
+    check_capture_size(capture, scene)
     if (capture.get("model") != WAN_REPO or capture.get("revision") != WAN_REVISION
             or capture.get("lora") != LORA_REPO or capture.get("lora_revision") != LORA_REVISION):
         raise ValueError(f"Expected a fresh Wan2.2 TI2V-5B + NonAR DMD LoRA capture: {scene / 'capture.json'}")
@@ -319,4 +321,4 @@ if __name__ == "__main__":
         main()
     except torch.cuda.OutOfMemoryError as error:
         raise SystemExit(f"GPU memory exhausted during preprocessing. Free other GPU workloads and retry "
-                         f"on a dedicated 24 GB or larger GPU with a new results directory.\n{error}") from error
+                         f"on a dedicated 24 GB or larger GPU with --resume.\n{error}") from error

@@ -213,10 +213,14 @@ class TrainingTests(unittest.TestCase):
             self.assertTrue(all(f.chunk_size == 0 for f in fields))
             self.assertEqual(cache.limit, cache.demand)
         self.assertEqual(training_memory_plan(1_200_000, 13 * gib, cache.demand), (131072, 0))
-        large = DeviceImageCache("cpu", [SimpleNamespace(image_path=i, meta_only=True, is_true_image=True,
-                                                         resolution=(832, 480)) for i in range(3000)])
+        large = DeviceImageCache("cpu", [SimpleNamespace(image_path=i, meta_only=True, is_true_image=i % 9 < 5,
+                                                         resolution=(1280, 720)) for i in range(9 * 210)],
+                                 ssim=True, lpips=True)
         self.assertGreater(large.rgb_demand, 2304 * 1024**2)
-        self.assertEqual(training_memory_plan(600_000, 19 * gib, large.demand), (0, large.rgb_demand))
+        chunk, limit = training_memory_plan(600_000, 19 * gib, large.demand)
+        self.assertEqual(chunk, 0)
+        self.assertLess(large.rgb_demand, limit)
+        self.assertLess(limit, large.demand)
 
     def test_compact_cache_covers_both_kinds_of_views_with_a_hard_byte_limit(self):
         with TemporaryDirectory() as tmp:

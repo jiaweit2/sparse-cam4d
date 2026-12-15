@@ -65,6 +65,26 @@ def tiny_adapter(folder):
 
 
 class WanTests(unittest.TestCase):
+    @torch.inference_mode()
+    def test_full_resolution_strips_match_native_causal_decode_including_seams(self):
+        self.addCleanup(torch.set_num_threads, torch.get_num_threads())
+        torch.set_num_threads(1)
+        self.enterContext(torch.random.fork_rng(devices=[]))
+        torch.random.default_generator.manual_seed(42)
+        vae = AutoencoderKLWan(
+            base_dim=8, decoder_base_dim=4, z_dim=48, num_res_blocks=2, is_residual=True,
+            in_channels=12, out_channels=12, patch_size=2, scale_factor_spatial=16,
+        ).eval()
+        for height, width, frames in ((736, 1280, 17), (352, 1184, 9)):
+            with self.subTest(size=(width, height), frames=frames):
+                z = torch.randn(1, 48, 1 + frames // 4, height // 16, width // 16)
+                expected = vae.decode(z).sample
+                with patch.object(vae, "decode", side_effect=AssertionError("unbounded full-frame decode")):
+                    actual = wan.decode_video(vae, z)
+                self.assertEqual(actual.shape, (1, 3, frames, height, width))
+                for frame in range(frames):
+                    torch.testing.assert_close(actual[:, :, frame], expected[:, :, frame], rtol=1e-5, atol=1e-5)
+
     def test_local_pipeline_conditions_on_the_entire_clip_and_freezes_observations(self):
         self.addCleanup(torch.set_num_threads, torch.get_num_threads())
         torch.set_num_threads(1)

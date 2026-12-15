@@ -21,12 +21,16 @@ import run
 from preprocess import views, wan
 
 
-def record(path, camera, length=3, rate=6):
+def record(path, camera, length=3, rate=6, size=(72, 128)):
     with av.open(str(path), "w") as container:
         stream = container.add_stream("mpeg4", rate=rate)
-        stream.width, stream.height = 72, 128
+        stream.width, stream.height = size
         for t in range(length):
-            image = Image.new("RGB", (72, 128), (camera * 80, t * 80, 25))
+            image = Image.new("RGB", size, (camera * 80, t * 80, 25))
+            if size == (1280, 720):
+                # Single-pixel texture at the bottom detects a crop or a lower-resolution round trip.
+                for x in range(0, 1280, 2):
+                    image.paste((255, 255, 255), (x, 704, x + 1, 720))
             container.mux(stream.encode(av.VideoFrame.from_image(image)))
         container.mux(stream.encode())
 
@@ -181,6 +185,10 @@ class VideoTests(unittest.TestCase):
             self.assertFalse(list((output / "model").glob("*.mp4")))
             capture = json.loads((output / "capture.json").read_text())
             self.assertEqual(capture["videos"], [str(p) for p in sorted(folder.iterdir())])
+            self.assertEqual(capture["size"], [72, 128])
+            self.assertEqual(capture["capture_size"], [1280, 720])
+            with Image.open(output / "images/cam00_0000.png") as portrait:
+                self.assertEqual(portrait.size, (405, 720))
             self.assertEqual((capture["frames"], capture["views_per_gap"]), (3, 1))
             self.assertEqual(capture["model"], models.WAN_REPO)
             self.assertEqual(capture["revision"], models.WAN_REVISION)
@@ -188,13 +196,20 @@ class VideoTests(unittest.TestCase):
             self.assertEqual(capture["lora_revision"], models.LORA_REVISION)
             self.assertEqual(len(list((output / "images").glob("*.png"))), 15)
 
-    def test_wrapper_to_native_trainer(self):
+    def test_720p_wrapper_to_native_trainer(self):
+        for i, path in enumerate(sorted(self.videos.iterdir())):
+            record(path, i, size=(1280, 720))
         originals = {p: p.read_bytes() for p in self.videos.iterdir()}
+        with av.open(str(self.videos / "view 0.mp4")) as source:
+            first = np.asarray(next(source.decode(video=0)).to_image())
 
         def complete(video, observed):
-            self.assertEqual(video.shape, (5, 480, 288, 3))
+            self.assertEqual(video.shape, (5, 736, 1280, 3))
+            self.assertEqual(observed.shape, video.shape[:3])
             self.assertFalse(observed[:, 0].any())
-            np.testing.assert_allclose(video[:, 200, 140, 1], [0, 80, 80, 80, 80], atol=6)
+            self.assertTrue(observed[:, 719].all())
+            self.assertTrue((video[:, 720:] == video[:, 719:720]).all())
+            self.assertTrue((observed[:, 720:] == observed[:, 719:720]).all())
             return np.full_like(video, 255)  # Must never replace trusted RGB.
 
         stages = []
@@ -225,11 +240,18 @@ class VideoTests(unittest.TestCase):
         load.assert_called_once_with()
         self.assertEqual(predict.call_count, 2)
         for t, call in enumerate(predict.call_args_list):
+            self.assertEqual(call.args[1].shape, (3, 294, 518, 3))
             np.testing.assert_allclose(call.args[1][:, 0, 0, 1], [80 * t] * 3, atol=6)
         self.assertEqual(refiner.return_value.call_count, 2)
+        for call in refiner.return_value.call_args_list:
+            np.testing.assert_allclose(call.args[0][:, 200, 140, 1], [0, 80, 80, 80, 80], atol=6)
         self.assertEqual(originals, {p: p.read_bytes() for p in self.videos.iterdir()})
+        with Image.open(self.scene / "images/cam00_0000.png") as anchor:
+            np.testing.assert_array_equal(np.asarray(anchor), first)
         cfg = OmegaConf.load(self.scene / "train.yaml")
         self.assertEqual(cfg.gaussian_dim, 4)
+        self.assertEqual(cfg.OptimizationParams.iterations, 30_000)
+        self.assertEqual((cfg.batch_size, cfg.ModelParams.resolution), (2, 1))
         self.assertTrue(cfg.ModelParams.video_recovery)
         self.assertTrue(cfg.ModelHiddenParams.train_distortion)
         self.assertEqual(cfg.ModelParams.Ntime, 2)
@@ -237,7 +259,7 @@ class VideoTests(unittest.TestCase):
         self.assertEqual(cfg.ModelParams.camera_downsample, 1)
         self.assertTrue(cfg.ModelParams.dataloader)
         self.assertEqual(cfg.ModelParams.loader_workers, 0)
-        self.assertGreaterEqual(cfg.ModelParams.rgb_cache_mib * 1024**2, 9 * 210 * 832 * 480 * 3)
+        self.assertEqual(cfg.ModelParams.rgb_cache_mib, 2304)
         cloud = PlyData.read(self.scene / cfg.ModelParams.ply_file)["vertex"]
         self.assertGreater(len(cloud), 0)
         self.assertLessEqual(len(cloud), cfg.num_pts)
@@ -251,9 +273,10 @@ class VideoTests(unittest.TestCase):
             diffusion = self.scene / f"preprocess/time_{t:04d}/diffusion"
             for i, c in enumerate(same_time):
                 self.assertNotIn("depth_path", c)
-                self.assertEqual((c["cx"], c["cy"]), (135, 240))
+                self.assertEqual((c["width"], c["height"]), (1280, 720))
+                np.testing.assert_allclose([c["fx"], c["fy"], c["cx"], c["cy"]], [1280, 720, 640, 360])
                 with Image.open(self.scene / c["file_path"]) as image:
-                    self.assertEqual(image.size, (270, 480))
+                    self.assertEqual(image.size, (1280, 720))
                 if i < 3:
                     self.assertEqual((self.scene / c["file_path"]).read_bytes(),
                                      (diffusion / f"frame_{2*i:05d}.png").read_bytes())
@@ -264,9 +287,56 @@ class VideoTests(unittest.TestCase):
                         completed = np.asarray(image)
                     with Image.open(diffusion.parent / "projected" / Path(c["file_path"]).name) as image:
                         rgba = np.asarray(image)
+                    self.assertEqual(rgba.shape, (720, 1280, 4))
+                    if i == 3 and t == 0:
+                        # At depth 2 the first virtual pose shifts this anchor left by 32 pixels.
+                        np.testing.assert_array_equal(rgba[719, :32, :3], first[719, 32:64])
+                    self.assertTrue((rgba[0, :, 3] == 0).all())
+                    self.assertTrue((rgba[719, :, 3] == 255).all())
                     observed = rgba[..., 3] == 255
                     np.testing.assert_array_equal(completed[observed], rgba[observed, :3])
                     self.assertTrue((completed[~observed] == 255).all())
+
+        with patch.dict(sys.modules, {"simple_knn._C": SimpleNamespace(distCUDA2=None)}):
+            from scene.dataset_readers import readCamerasFromTransforms2
+            from utils.camera_utils import cameraList_from_camInfos
+            from utils.data_utils import SharedCameraDataset
+
+        infos = readCamerasFromTransforms2(str(self.scene), cfg.ModelParams.transforms_file, False,
+                                          dataloader=True, camera_downsample=cfg.ModelParams.camera_downsample)
+        cfg.ModelParams.data_device = "cpu"
+        cameras = cameraList_from_camInfos(infos, 1, cfg.ModelParams)
+        data = SharedCameraDataset(cameras, False, None, None, cache_activate=False, rgb_cache_mib=1)
+        self.assertEqual(len(data), 10)
+        for idx in (0, -1):
+            rgb, cam, mask = data[idx]
+            self.assertEqual(cam.is_true_image, idx == 0)
+            self.assertEqual(rgb.shape, (3, 720, 1280))
+            self.assertEqual(mask.shape, (1, 720, 1280))
+
+    def test_resume_refuses_legacy_and_different_capture_profiles_before_any_stage(self):
+        args = ["run.py", str(self.videos), "--output", str(self.scene)]
+        with (patch.object(sys, "argv", args), patch.object(run, "ensure_python"),
+              patch.object(run, "prepare_runtime") as prepare, patch.object(run, "train_scene") as train):
+            run.main()
+            args.append("--resume")
+            manifest = self.scene / "capture.json"
+            capture = json.loads(manifest.read_text())
+            self.assertEqual(capture.pop("capture_size"), [1280, 720])
+            prepare.reset_mock()
+            train.reset_mock()
+            for profile in (None, [832, 480], [1280, 704]):
+                with self.subTest(profile=profile):
+                    if profile is not None:
+                        capture["capture_size"] = profile
+                    manifest.write_text(json.dumps(capture))
+                    run.finish_stage(self.scene, run.EXTRACTED)
+                    before = {p: run.sha256(p) for p in self.scene.rglob("*") if p.is_file()}
+                    with self.assertRaisesRegex(SystemExit, "1280x720.*new results directory"):
+                        run.main()
+                    self.assertEqual(before, {p: run.sha256(p) for p in self.scene.rglob("*") if p.is_file()})
+            prepare.assert_not_called()
+            train.assert_not_called()
 
     def test_resume_skips_finished_stages_and_rejects_changed_input_or_views(self):
         args = ["run.py", str(self.videos), "--output", str(self.scene)]

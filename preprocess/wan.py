@@ -3,6 +3,7 @@ import gc
 import json
 
 from diffusers import AutoencoderKLWan, UniPCMultistepScheduler, WanPipeline, WanTransformer3DModel
+from diffusers.models.autoencoders.autoencoder_kl_wan import unpatchify
 import numpy as np
 from safetensors import safe_open
 import torch
@@ -91,6 +92,58 @@ def encode_prompt(device, scheduler):
     return prompt
 
 
+def decode_video(vae, latents):
+    """Keep Wan's global attention intact; bound only the high-resolution FP32 decoder."""
+    # Small frames already fit the activation budget of one full-height strip.
+    if latents.shape[-2] * latents.shape[-1] <= 1600:
+        return vae.decode(latents).sample
+
+    # Diffusers 0.35.1's built-in tiler omits Wan2.2 unpatchify and first_chunk.
+    # Run through attention and the first upsampler at full width, in causal order.
+    decoder = vae.decoder
+    first, *local = decoder.up_blocks
+    if (len(local) != 3 or vae.config.num_res_blocks > 2
+            or tuple(vae.config.temperal_downsample) != (False, True, True)):
+        raise RuntimeError("Unsupported Wan2.2 residual decoder layout for full-resolution refinement")
+    cache_size = vae._cached_conv_counts["decoder"]
+    cache = [None] * cache_size
+    z = vae.post_quant_conv(latents)
+    features = []
+    for i in range(z.shape[2]):
+        index = [0]
+        history = z[:, :, max(0, i - 2):i] if i else None
+        x = decoder.conv_in(z[:, :, i:i + 1], history)
+        x = decoder.mid_block(x, cache, index)
+        features.append(first(x, cache, index, first_chunk=i == 0))
+    del cache, x
+
+    # At 1/8 resolution, 12 columns cover the entire remaining receptive field:
+    # six 3x3 convolutions per block, two nearest + 3x3 upsamplers and the head.
+    # Discard halos rather than blending predictions at strip boundaries.
+    width = features[0].shape[-1]
+    core, halo = 40, 12
+    strips = []
+    for left in range(0, width, core):
+        start = max(0, left - halo)
+        stop = min(width, left + core + halo)
+        offset = (left - start) * 4
+        cache = [None] * cache_size
+        tail = None
+        frames = []
+        for i, feature in enumerate(features):
+            index = [0]
+            x = feature[..., start:stop]
+            for block in local:
+                x = block(x, cache, index, first_chunk=i == 0)
+            x = decoder.nonlinearity(decoder.norm_out(x))
+            decoded = decoder.conv_out(x, tail)
+            if i + 1 < len(features):
+                tail = x[:, :, -2:].clone()
+            frames.append(decoded[..., offset:offset + core * 4])
+        strips.append(torch.cat(frames, dim=2))
+    return unpatchify(torch.cat(strips, dim=-1), vae.config.patch_size).clamp_(-1, 1)
+
+
 class WanRefiner:
     @torch.inference_mode()
     def __init__(self, device="cuda"):
@@ -145,6 +198,7 @@ class WanRefiner:
         known = torch.from_numpy(observed).to(self.device, torch.float32)
         known = torch.cat((known[:1].expand(3, -1, -1), known))
         missing = F.avg_pool3d(1 - known[None, None], (4, 16, 16))
+        del known
         tokens = (F.max_pool3d(missing, (1, 2, 2)) > 0).flatten(1).float()
 
         # The DMD schedule starts near pure noise. Reinject the aligned projection
@@ -163,7 +217,7 @@ class WanRefiner:
         latents = torch.lerp(clean, latents, missing)
         if not torch.isfinite(latents).all():
             raise RuntimeError("Non-finite Wan2.2 denoising result")
-        decoded = self.vae.decode(latents * self.std + self.mean).sample
+        decoded = decode_video(self.vae, latents * self.std + self.mean)
         if decoded.shape != (1, 3, frames, height, width) or not torch.isfinite(decoded).all():
             raise RuntimeError(f"Invalid Wan2.2 decoded video: {decoded.shape}")
         rgb = decoded[0].permute(1, 2, 3, 0).clamp(-1, 1)

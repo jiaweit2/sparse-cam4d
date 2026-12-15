@@ -10,7 +10,8 @@ import sys
 from tempfile import TemporaryDirectory
 
 from download_models import LORA_REPO, LORA_REVISION, VGGT_REVISION, WAN_REPO, WAN_REVISION, WEIGHTS
-from preprocess.runtime import CAPTURE_SIZE, ROOT, RUNTIME, TRAIN_ITERATIONS, ensure_python, prepare_runtime
+from preprocess.runtime import (CAPTURE_SIZE, ROOT, RUNTIME, TRAIN_ITERATIONS, check_capture_size,
+                                ensure_python, prepare_runtime)
 from utils.checkpoints import (EXTRACTED, PREPARED, PROJECTED, checkpoint_path, finish_stage,
                                latest_checkpoint, sha256, stage_digest)
 
@@ -126,7 +127,8 @@ def resume_scene(output, expected):
         if path.is_symlink() or (path.is_file() and path.stat().st_nlink != 1):
             raise ValueError(f"Refusing linked files in a resumed scene: {path}")
     capture = json.loads((output / "capture.json").read_text())
-    if not isinstance(capture, dict) or any(capture.get(k) != value for k, value in expected.items()):
+    check_capture_size(capture, output)
+    if any(capture.get(k) != value for k, value in expected.items()):
         raise ValueError(f"Recordings, paths or settings changed for {output}; use a fresh --output path")
     model = output / "model"
     for marker, next_stage in ((PREPARED, "train"), (PROJECTED, "refine"), (EXTRACTED, "project")):
@@ -195,6 +197,7 @@ def run(args):
         for i, (output, videos) in enumerate(scenes):
             expected = dict(video_format=1, output=str(output), videos=[str(p) for p in videos],
                             sha256=[sha256(p) for p in videos], frame_limit=args.frames,
+                            capture_size=list(CAPTURE_SIZE),
                             views_per_gap=args.views_per_gap, model=WAN_REPO, revision=WAN_REVISION,
                             lora=LORA_REPO, lora_revision=LORA_REVISION, vggt_revision=VGGT_REVISION)
             if args.resume and output.exists():

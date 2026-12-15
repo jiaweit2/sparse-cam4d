@@ -20,10 +20,17 @@ RUNTIME = ROOT / ".sparsecam4d"
 ENV = RUNTIME / "wan22-5b-env"
 UV = RUNTIME / "bootstrap/bin/uv"
 SUBMODULES = ROOT / "preprocess/submodules"
-CAPTURE_SIZE = (832, 480)
+CAPTURE_SIZE = (1280, 720)
 CLIP_FRAMES = 17
 TRAIN_ITERATIONS = 30_000
 VIDEO_DEPS = {"av": "15.1.0", "pillow": "11.2.1"}
+
+
+def check_capture_size(capture, scene):
+    if not isinstance(capture, dict) or capture.get("capture_size") != list(CAPTURE_SIZE):
+        raise ValueError(f"Missing or incompatible capture size in {scene / 'capture.json'}; "
+                         f"start a fresh {CAPTURE_SIZE[0]}x{CAPTURE_SIZE[1]} run in a new results directory "
+                         "without --resume. Keep the old scene unchanged.")
 
 
 def command(*args):
