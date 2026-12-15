@@ -47,8 +47,8 @@ CUDA 12.4 toolkit, builds and shared `sparsecam4d-models` cache under
 `/kaggle/temp`. It doesn't install system packages or change the driver.
 The scene stays **outside** the checkout at `/kaggle/working/cookie_03_toy/`:
 
-* `model/chkpnt7000.pth`, `model/chkpnt15000.pth`, `model/chkpnt30000.pth`
-  and rolling saves have matching `.sha256` receipts.
+* Training writes only `model/chkpnt7000.pth`, `model/chkpnt15000.pth` and
+  `model/chkpnt30000.pth`, each with a matching `.sha256` receipt.
 * Training never exports a video at a checkpoint, on resume or at completion.
   An MP4 from an earlier run is neither required nor replaced.
 
@@ -73,12 +73,13 @@ See [recovery details](#checkpoints-and-resume-after-an-interruption).
 **Resources:** check your account's accelerator availability, quota, session
 time and output limits. The launcher checks for 12 GiB host memory and, on
 a cold start after cloning, budgets about **56.2 GB** of scratch (including
-40.12 GB of weights) and **19.1 GB** for the scene. It counts both if the
+40.12 GB of weights) and **15.1 GB** for a new scene. It counts both if the
 volumes are shared and caps its saved-output budget at **20 GB** even if
 `df` shows more. Start with `/kaggle/working` nearly empty. The estimate
 allows 8.1 GB for uncompressed real RGB, projected RGBA and refined RGB,
-five 2 GB checkpoint slots including an in-progress save, and 1 GB for
-overhead. Training reads real PNGs from `images/`; only the timestamp-zero
+three 2 GB checkpoint slots including an in-progress save, and 1 GB for
+overhead. Existing rolling saves count as extra space on resume or restore.
+Training reads real PNGs from `images/`; only the timestamp-zero
 calibration keeps a second copy of its real views in `diffusion/`.
 Actual PNG compression and checkpoint sizes vary; check space before
 saving a version. These estimates do not guarantee a fit or that 720p
@@ -166,7 +167,7 @@ each cache starts empty. The shared CPU RGB cache remains capped at 2.25 GiB.
 For the original memory policy (131,072-point chunks, host-only image cache),
 use this last line in the cell. Use it on a subsequent resume if auto mode
 runs out of GPU memory. Neither setting changes `train.yaml`, the prepared
-scene hashes, recovery saves every 1,000 steps or the milestones. Changes
+scene hashes or the three milestone saves. Changes
 to point chunking can slightly change FP32 reduction order.
 
 ```bash
@@ -174,7 +175,7 @@ SPARSECAM4D_TRAIN_MEMORY=conservative bash /kaggle/temp/launch-t4.sh --kaggle
 ```
 
 **Compare on hardware:** leave any running job alone. On separate future
-runs, restore the same saved scene and checkpoint (for example step 3,000)
+runs, restore the same saved scene and checkpoint (for example step 7,000)
 with the same GPU count. Run once with `auto` and once with `conservative`.
 Both modes keep the communication improvements. Check `Gaussian training:
 2 device(s), 2 views per step, one scene` and `Replica SH coefficients and
@@ -184,9 +185,9 @@ reserved GiB. In `auto`, each line also shows cache used/budget, target
 storage, estimated demand, and RGB, SSIM and LPIPS hits/misses for that
 window. The peaks exclude non-PyTorch allocations and aren't whole-job peaks.
 
-Compare matching **distortion-active** windows such as 3,011–3,060, not
+Compare matching **distortion-active** windows such as 7,011–7,060, not
 the initial 11–60 before distortion starts. The trainer continues and
-repeats the measurement after each 1,000-step boundary. Later matching
+repeats the measurement after each 1,000-step boundary without saving. Later matching
 windows show the effect of a warm image cache. Check point counts, SH
 degree and cache hits: densification and PCIe traffic can change throughput.
 **VRAM isn't pooled and speedup isn't guaranteed.**
@@ -300,14 +301,16 @@ including 480p, requires a new output directory without `--resume`, e.g.
 editing its manifest would invalidate the stage hashes.
 
 Under each scene's `model/`, **`chkpnt7000.pth`, `chkpnt15000.pth` and
-`chkpnt30000.pth`** are permanent milestones. Every other 1,000 iterations
-the trainer writes `recovery-<step>.pth`, keeping the newest two rolling saves.
-Allow space for these files and a temporary checkpoint. Keep the `.sha256` files:
-the launcher skips incomplete or corrupt saves and picks the newest verified
-one. It restores the optimizer, distortion fields, poses, sampler and random
-states, then continues on the next iteration. A verified 15k save resumes
-at 15,001 even if an earlier video export was interrupted. Before the first save, training
-starts at step 1. If checkpoints exist but none validate, the launcher stops
+`chkpnt30000.pth`** are the only model saves. Keep their `.sha256` receipts.
+On a new run interrupted before 7,000, training restarts at step 1 using
+the prepared scene. After that it resumes at 7,001 or 15,001 from the last
+verified checkpoint. A verified 30,000-step result needs no more training.
+
+The launcher also accepts existing `recovery-<step>.pth` saves from matching
+720p scenes, but no longer writes or prunes them. It skips incomplete or
+corrupt saves, restores the optimizer, distortion fields, poses, sampler and
+random states from the newest verified save, then continues on the next
+iteration. If checkpoints exist but none validate, the launcher stops
 rather than silently restarting. Legacy runs without recovery metadata require
 a fresh output path; GPU kernels need not reproduce bit-identical results.
 

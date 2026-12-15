@@ -274,9 +274,9 @@ class KaggleTests(unittest.TestCase):
             disk.return_value.free = 60 * kaggle.GB
             with self.assertRaisesRegex(RuntimeError, "volume"):
                 kaggle.prepare_scene(self.repo.parent, self.working, None)
-            disk.return_value.free = 76 * kaggle.GB
+            disk.return_value.free = 72 * kaggle.GB
             kaggle.prepare_scene(self.repo.parent, self.working, None)
-            with patch.object(kaggle, "tree_size", side_effect=[0, kaggle.GB]):
+            with patch.object(kaggle, "tree_size", side_effect=[0, 0, 5 * kaggle.GB]):
                 with self.assertRaisesRegex(RuntimeError, "20 GB output budget"):
                     kaggle.prepare_scene(self.repo.parent, self.working, None)
             disk.return_value.free = 60 * kaggle.GB
@@ -284,9 +284,33 @@ class KaggleTests(unittest.TestCase):
             (self.scene / "capture.json").write_text(json.dumps({"output": str(self.scene), "capture_size": [1280, 720]}))
             (self.scene / run.PREPARED).touch()
             kaggle.prepare_scene(self.repo.parent, self.working, None)  # No Wan download on training resume.
-            with patch.object(kaggle, "tree_size", side_effect=[0, 5 * kaggle.GB]):
+            with patch.object(kaggle, "tree_size", side_effect=[0, 0, 5 * kaggle.GB]):
                 with self.assertRaisesRegex(RuntimeError, "output budget"):
                     kaggle.prepare_scene(self.repo.parent, self.working, None)
+
+    def test_legacy_rolling_files_consume_extra_space_on_restore_and_resume(self):
+        # Scale the preflight units down while measuring real files and copies.
+        with (patch.object(kaggle, "GB", 10_000), patch.object(kaggle, "CAPTURE_SIZE", (3, 3)),
+              patch.object(kaggle, "ASSETS", []), patch.object(shutil, "disk_usage") as disk):
+            disk.return_value.free = 1_000_000
+            source = self.root / "input/previous/cookie_03_toy"
+            (source / "model").mkdir(parents=True)
+            (source / "capture.json").write_text(json.dumps({"output": str(self.scene), "capture_size": [1280, 720]}))
+            (source / run.EXTRACTED).touch()
+            for step in (8000, 9000):
+                (source / f"model/recovery-{step}.pth").write_bytes(bytes(20_000))
+            extra = self.working / "other-output"
+            extra.write_bytes(bytes(12_000))
+            with self.assertRaisesRegex(RuntimeError, "20 GB output budget"):
+                kaggle.prepare_scene(self.repo.parent, self.working, source)
+            self.assertFalse(self.scene.exists())
+            extra.unlink()
+            kaggle.prepare_scene(self.repo.parent, self.working, source)
+            kaggle.prepare_scene(self.repo.parent, self.working, None)
+            extra.write_bytes(bytes(12_000))
+            with self.assertRaisesRegex(RuntimeError, "20 GB output budget"):
+                kaggle.prepare_scene(self.repo.parent, self.working, None)
+            self.assertEqual(len(list((self.scene / "model").glob("recovery-*.pth"))), 2)
 
     def test_limited_container_ram_stops_before_setup(self):
         with (patch.object(Path, "is_file", return_value=True),

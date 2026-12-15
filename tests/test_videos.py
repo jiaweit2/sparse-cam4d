@@ -425,7 +425,12 @@ class VideoTests(unittest.TestCase):
                 checkpoint.write_bytes(b"valid")
                 digest = (self.scene / run.PREPARED).read_text().strip()
                 checkpoint.with_suffix(".sha256").write_text(f"{digest} 7000 {run.sha256(checkpoint)}\n")
-                (model / "recovery-8000.pth").write_bytes(b"partial")
+                legacy = model / "recovery-8000.pth"
+                legacy.write_bytes(b"legacy")
+                legacy.with_suffix(".sha256").write_text(f"{digest} 8000 {run.sha256(legacy)}\n")
+                run.main()
+                train.assert_called_with(self.scene, "train", legacy)
+                legacy.write_bytes(b"partial")
                 run.main()
                 train.assert_called_with(self.scene, "train", checkpoint)
                 prepare.reset_mock()

@@ -47,36 +47,47 @@ class RecoveryTests(unittest.TestCase):
         self.model = self.root / "model"
         self.model.mkdir()
 
-    def test_retention_corruption_and_interrupted_publication(self):
+    def test_legacy_recovery_is_read_only_and_corrupt_milestones_fall_back(self):
         def save(step):
             path = saves.checkpoint_path(self.model, step)
             params = (None,) * 11 + ({"sparsecam4d": {"scene": "abc"}},)
             saves.save_checkpoint(path, params, step, "abc")
             return path
 
-        for step in range(1000, 17000, 1000):
-            save(step)
-        self.assertEqual(sorted(p.name for p in self.model.glob("*.pth")), [
-            "chkpnt15000.pth", "chkpnt7000.pth", "recovery-14000.pth", "recovery-16000.pth",
-        ])
-        latest = saves.latest_checkpoint(self.model, "abc")
+        self.assertIsNone(saves.latest_checkpoint(self.model, "abc"))
+        first = save(7000)
+        for step in (13000, 14000):
+            legacy = self.model / f"recovery-{step}.pth"
+            legacy.write_bytes(b"legacy")
+            legacy.with_suffix(".sha256").write_text(f"abc {step} {saves.sha256(legacy)}\n")
+        preserved = {p: p.read_bytes() for p in self.model.glob("recovery-*")}
+        with self.assertRaisesRegex(ValueError, "Video checkpoints"):
+            save(14000)
+        self.assertEqual(saves.latest_checkpoint(self.model, "abc"), legacy)
         with patch.object(torch, "save", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
-            save(17000)
+            save(15000)
         self.assertFalse(list(self.model.glob("*.tmp")))
-        self.assertEqual(saves.latest_checkpoint(self.model, "abc"), latest)
+        self.assertEqual(saves.latest_checkpoint(self.model, "abc"), legacy)
         with patch.object(Path, "write_text", side_effect=OSError("disk full")), self.assertRaisesRegex(OSError, "disk full"):
-            save(17000)
-        self.assertEqual(saves.latest_checkpoint(self.model, "abc"), latest)
-        latest.write_bytes(b"truncated")
-        self.assertEqual(saves.latest_checkpoint(self.model, "abc").name, "chkpnt15000.pth")
+            save(15000)
+        self.assertEqual(saves.latest_checkpoint(self.model, "abc"), legacy)
+        second = save(15000)
+        final = save(30000)
+        self.assertEqual(saves.latest_checkpoint(self.model, "abc"), final)
+        self.assertEqual({p: p.read_bytes() for p in self.model.glob("recovery-*")}, preserved)
+        final.write_bytes(b"truncated")
+        self.assertEqual(saves.latest_checkpoint(self.model, "abc"), second)
+        second.write_bytes(b"truncated")
+        self.assertEqual(saves.latest_checkpoint(self.model, "abc"), legacy)
+        for path in self.model.glob("recovery-*.pth"):
+            path.write_bytes(b"corrupt")
+        self.assertEqual(saves.latest_checkpoint(self.model, "abc"), first)
         with self.assertRaisesRegex(ValueError, "No valid recovery"):
             saves.latest_checkpoint(self.model, "wrong scene")
-        for step in range(16000, 31000, 1000):
-            save(step)
-        self.assertEqual(sorted(p.name for p in self.model.glob("*.pth")), [
-            "chkpnt15000.pth", "chkpnt30000.pth", "chkpnt7000.pth", "recovery-28000.pth", "recovery-29000.pth",
-        ])
-        self.assertEqual(saves.latest_checkpoint(self.model, "abc").name, "chkpnt30000.pth")
+        other = self.model / "chkpnt500.pth"
+        saves.save_checkpoint(other, (), 500)
+        self.assertEqual(torch.load(other, weights_only=True), ((), 500))
+        self.assertFalse(other.with_suffix(".sha256").exists())
 
     def tiny_scene(self):
         parser = ArgumentParser()
@@ -179,7 +190,6 @@ class RecoveryTests(unittest.TestCase):
         args.densify_from_iter, args.densification_interval, args.densify_grad_threshold = 1, 4, 0.
         self.enterContext(patch.object(EpochAwareStratifiedSampler, "__iter__", ordered))
         self.enterContext(patch.object(saves, "MILESTONES", tuple(range(1, 9))))
-        train.SAVE_EVERY = 1
         setup = train.MixGaussianModel.setup_distortion_fields
         self.enterContext(patch.object(train.MixGaussianModel, "setup_distortion_fields",
                                        lambda model, times, piece_length: setup(model, times, 1)))
@@ -257,7 +267,7 @@ class RecoveryTests(unittest.TestCase):
             return dict(render=image, viewspace_points=points, visibility_filter=torch.ones(3, dtype=torch.bool),
                         radii=torch.ones(3))
 
-        train.SAVE_EVERY = 1
+        self.enterContext(patch.object(saves, "MILESTONES", (1,)))
         with (patch.object(train, "training_workers", return_value=2),
               patch.object(train, "differentiable_render_with_hexplane", render),
               self.assertRaisesRegex(RuntimeError, "second render failed")):
@@ -315,7 +325,7 @@ class RecoveryTests(unittest.TestCase):
                                True, False, 2, [], [0, 2], [0], args)
             return torch.load(self.model / "chkpnt24.pth", weights_only=True)[0]
 
-        with (patch.object(train, "DeviceImageCache", create_cache), patch.object(train, "SAVE_EVERY", 8),
+        with (patch.object(train, "DeviceImageCache", create_cache),
               patch.object(saves, "MILESTONES", (16, 24)), patch.object(EpochAwareStratifiedSampler, "__iter__", ordered)):
             expected = run(2)
             left, right = caches
@@ -345,15 +355,18 @@ class RecoveryTests(unittest.TestCase):
 
         train, _, args = self.cpu_trainer(rasterizer)
         args.iterations, args.lambda_dssim = 1, 0.2
-        with patch.object(train, "SAVE_EVERY", 1), patch.object(saves, "MILESTONES", (1,)):
+        with patch.object(saves, "MILESTONES", (1,)):
             train.training(args, args, args, [], [], None, True, -1, 4, [0, 1], 3, 1,
                            True, False, 2, [], [0, 2], [0], args)
         state, _ = torch.load(self.model / "chkpnt1.pth", weights_only=True)
         continuation = state[11]["sparsecam4d"]
         seed, batch, length, *_ = continuation["sampling"]
         continuation["sampling"] = (seed, batch, length, *divmod(3000, length))
-        cursor = self.root / "cursor.pth"
+        cursor = self.model / "recovery-3000.pth"
         torch.save((state, 3000), cursor)
+        digest = saves.sha256(cursor)
+        cursor.with_suffix(".sha256").write_text(f"{continuation['scene']} 3000 {digest}\n")
+        self.assertEqual(saves.latest_checkpoint(self.model, continuation["scene"]), cursor)
         args.iterations, args.distortion_optim_from_iter, args.densify_until_iter = 3060, 1000, 15000
         cuda = train.torch.cuda
         cuda.reset_peak_memory_stats.reset_mock()
@@ -380,6 +393,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertIn("RGB 50 hits/0 misses, SSIM 49 hits/1 misses, LPIPS 0 hits/0 misses", messages)
         self.assertIn("RGB 50 hits/0 misses, SSIM 0 hits/0 misses, LPIPS 0 hits/0 misses", messages)
         self.assertEqual(messages.count("demand "), 2)
+        self.assertEqual(saves.sha256(cursor), digest)
 
     def test_only_real_views_contribute_to_visibility_and_per_point_normalization(self):
         train, _, _ = self.cpu_trainer(Mock())
@@ -426,7 +440,6 @@ class RecoveryTests(unittest.TestCase):
         def run(checkpoint=None, short_schedule=True):
             with ExitStack() as stack:
                 if short_schedule:
-                    stack.enter_context(patch.object(train, "SAVE_EVERY", 2))
                     stack.enter_context(patch.object(saves, "MILESTONES", (2, 4, 6)))
                 train.training(args, args, args, [], [], checkpoint, True, -1, 4, [0, 1], 3, 1,
                                True, False, 2, [], [0, 2], [0], args)
@@ -475,15 +488,22 @@ class RecoveryTests(unittest.TestCase):
         state = continued[11]["sparsecam4d"]
         seed, batch, length, *_ = state["sampling"]
         args.densify_until_iter, args.cam_optim_until_iter = 15_000, 7_000
-        for milestone in (15_000, 30_000):
+        for milestone in (1_000, 7_000, 8_000, 15_000, 29_000, 30_000):
             state["sampling"] = (seed, batch, length, *divmod(milestone - 1, length))
             torch.save((continued, milestone - 1), self.root / "cursor.pth")
             args.iterations = min(milestone + 1, 30_000)
             samples.clear()
             run(self.root / "cursor.pth", short_schedule=False)
             checkpoint = saves.latest_checkpoint(self.model, state["scene"])
+            if milestone in (1_000, 8_000, 29_000):
+                previous = {1_000: None, 8_000: "chkpnt7000.pth", 29_000: "chkpnt15000.pth"}
+                self.assertEqual(checkpoint and checkpoint.name, previous[milestone])
+                self.assertFalse(list(self.model.glob("recovery-*")))
+                continue
             self.assertEqual(checkpoint.name, f"chkpnt{milestone}.pth")
-            self.assertEqual(len(samples), 4 if milestone == 15_000 else 2)
+            self.assertEqual(len(samples), 2 if milestone == 30_000 else 4)
+            if milestone == 7_000:
+                self.assertTrue((self.model / "pose/pose_7000_final.json").is_file())
             if milestone == 15_000:
                 self.assertFalse(movie.exists())
                 expected_samples = samples[2:]

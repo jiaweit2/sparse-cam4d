@@ -9,7 +9,7 @@ from tempfile import TemporaryDirectory
 
 from download_models import ASSETS, TORCH_HOME
 from preprocess.runtime import CAPTURE_SIZE, ENV, ROOT, UV, command, require_capture_size
-from utils.checkpoints import EXTRACTED, PREPARED
+from utils.checkpoints import EXTRACTED, MILESTONES, PREPARED
 
 
 KAGGLE = Path("/kaggle")
@@ -32,8 +32,8 @@ def check_memory():
         raise RuntimeError("Need at least 12 GiB host memory for this notebook. Free RAM or restart the session.")
 
 
-def tree_size(directory):
-    return sum(p.stat().st_size for p in directory.rglob("*") if p.is_file() and not p.is_symlink())
+def tree_size(directory, pattern="*"):
+    return sum(p.stat().st_size for p in directory.rglob(pattern) if p.is_file() and not p.is_symlink())
 
 
 def check_space(scratch, working, scene, restore):
@@ -41,10 +41,11 @@ def check_space(scratch, working, scene, restore):
     source = restore or scene
     existing = tree_size(source)
     # Cookie Toy: 204 timestamps, 5 real RGBs, 4 RGBA projections, 4 refined RGBs.
-    # At most five checkpoint slots including an in-flight save (two rolling
-    # plus two milestones before the final save). Allow for PNG overhead and logs.
+    # An in-flight save occupies its milestone slot. Old rolling saves stay
+    # on disk and cannot be credited toward any of the new milestones.
     pixels = 204 * CAPTURE_SIZE[0] * CAPTURE_SIZE[1]
-    output_budget = pixels * (5 * 3 + 4 * 4 + 4 * 3) + 5 * 2 * GB + GB
+    legacy = tree_size(source / "model", "*recovery-*")
+    output_budget = pixels * (5 * 3 + 4 * 4 + 4 * 3) + len(MILESTONES) * 2 * GB + GB + legacy
     output_need = max(2 * GB, output_budget - existing) + (existing if restore else 0)
     output_free = min(shutil.disk_usage(working).free, 20 * GB - tree_size(working))
     if output_free < output_need:

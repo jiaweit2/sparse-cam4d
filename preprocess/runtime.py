@@ -13,6 +13,7 @@ from tempfile import TemporaryDirectory
 from urllib.request import urlopen
 
 from download_models import TORCH_HOME, WEIGHTS, download_weights
+from utils.checkpoints import MILESTONES
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -23,7 +24,7 @@ UV = RUNTIME / "bootstrap/bin/uv"
 SUBMODULES = ROOT / "preprocess/submodules"
 CAPTURE_SIZE = (1280, 720)
 CLIP_FRAMES = 17
-TRAIN_ITERATIONS = 30_000
+TRAIN_ITERATIONS = MILESTONES[-1]
 VIDEO_DEPS = {"av": "15.1.0", "pillow": "11.2.1"}
 
 
