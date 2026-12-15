@@ -107,6 +107,12 @@ gradients and mirror that Adam group. The trainer checks the mirrored
 coefficients and moments before publishing each save. A worker error or
 mismatch stops training; rerun from the last verified save.
 
+For generated views the primary evaluates the scene-wide HexPlane
+regularizer once per batch, weighted by the number of generated samples.
+Each view still has its own distortion and image losses. The second GPU
+refreshes changed distortion parameters just before using that time range,
+rather than copying all five fields after every update.
+
 **Single-T4 fallback:** use the same cell with this last line to keep parallel
 VGGT and Wan preprocessing but train on one GPU. The checkpoint format is unchanged;
 you can switch either way on resume.
@@ -121,15 +127,42 @@ before launching. If a selected GPU fails preflight, the launcher stops
 rather than silently switching. Outside Kaggle, training defaults to one
 T4; set `SPARSECAM4D_TRAIN_GPUS=auto` to opt in to two.
 
-**Hardware check:** look for `Gaussian training: 2 device(s), 2 views per
-step, one scene`. After 10 warmup steps the trainer times 50 more, waits
-for both GPUs, logs `Gaussian throughput` in steps/s and checks for
-`Replica SH coefficients and Adam state match`. It continues training.
-For a short comparison, interrupt after those lines, wait for the process
-to exit, then run with the single-T4 override from the same prepared scene
-and checkpoint. Compare the same training phase: SH growth, distortion,
-densification and PCIe traffic all affect the result. **VRAM isn't pooled
-and speedup isn't guaranteed.** These timings exclude preprocessing.
+**Training memory:** the default `SPARSECAM4D_TRAIN_MEMORY=auto` checks
+each device separately at startup, when the point count changes and every
+500 steps. Look for `Gaussian memory cuda:0` and `cuda:1`. With headroom,
+`full cloud, no recompute` means one distortion forward pass with activations
+kept for backward. Under pressure it uses 262,144- or 131,072-point chunks
+and recomputes activations. These are estimates, not a guarantee against
+OOM. A device can cache up to 2,304 MiB of image data, filled on demand.
+An opaque RGB hit skips PNG decoding, CPU normalization and host transfer;
+the GPU converts the original bytes to FP32. Alpha masks are preserved.
+
+For the original memory policy (131,072-point chunks, host-only image cache),
+use this last line in the cell. Use it on a subsequent resume if auto mode
+runs out of GPU memory. Neither setting changes `train.yaml`, the prepared
+scene hashes, recovery saves every 1,000 steps or the 15k preview. Changes
+to point chunking can slightly change FP32 reduction order.
+
+```bash
+SPARSECAM4D_TRAIN_MEMORY=conservative bash /kaggle/temp/launch-t4.sh --kaggle
+```
+
+**Compare on hardware:** leave any running job alone. On separate future
+runs, restore the same saved scene and checkpoint (for example step 3,000)
+with the same GPU count. Run once with `auto` and once with `conservative`.
+Both modes keep the communication improvements. Check `Gaussian training:
+2 device(s), 2 views per step, one scene` and `Replica SH coefficients and
+Adam state match`. After 10 warmup steps, `Gaussian throughput` reports
+50 steps timed across both GPUs, then per-device PyTorch peak allocated and
+reserved GiB, plus cache usage and hits/misses when enabled. These peaks
+exclude non-PyTorch allocations and aren't whole-job peaks.
+
+Compare matching **distortion-active** windows such as 3,011–3,060, not
+the initial 11–60 before distortion starts. The trainer continues and
+repeats the measurement after each 1,000-step boundary. Later matching
+windows show the effect of a warm image cache. Check point counts, SH
+degree and cache hits: densification and PCIe traffic can change throughput.
+**VRAM isn't pooled and speedup isn't guaranteed.**
 
 ## Download models only (optional)
 
@@ -373,9 +406,9 @@ More frames also increase training memory and disk use.
    Run `train.py` with pose optimization and real/generated supervision.
    The trainer caches up to 2.25 GiB of decoded RGB bytes in one process,
    enough for five real and four virtual views at 832×480 for 210 frames.
-   Additional images are read on demand, not dropped. For large point clouds,
-   the trainer recomputes distortion activations during backpropagation in
-   chunks of up to 131,072 points. Each render still uses the entire cloud,
+   Additional images are read on demand, not dropped. The [training memory
+   policy](#kaggle-notebooks-cookie-toy-on-one-or-two-t4s) adapts GPU image
+   caching and distortion chunking. Each render still uses the entire cloud,
    with two views per optimizer step. Video training captures real-view
    point and time gradients during normal backpropagation rather than
    running a second rasterizer backward. Collection stops at iteration

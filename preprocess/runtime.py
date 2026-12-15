@@ -132,7 +132,15 @@ def training_workers():
     return refinement_workers() if mode == "auto" else 1
 
 
+def training_memory_mode():
+    mode = os.environ.get("SPARSECAM4D_TRAIN_MEMORY", "auto")
+    if mode not in ("auto", "conservative"):
+        raise ValueError("Set SPARSECAM4D_TRAIN_MEMORY to auto or conservative.")
+    return mode
+
+
 def preflight_cuda(training_only):
+    training_memory_mode()
     visible = refinement_workers()
     workers = max(training_workers(), 1 if training_only else visible)
     for device in range(workers):

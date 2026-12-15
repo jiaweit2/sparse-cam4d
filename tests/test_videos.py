@@ -62,6 +62,9 @@ class T4RuntimeTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "SPARSECAM4D_TRAIN_GPUS"):
                 runtime.preflight_cuda(training_only=True)
             os.environ["SPARSECAM4D_TRAIN_GPUS"] = "auto"
+            with patch.dict(os.environ, SPARSECAM4D_TRAIN_MEMORY="invalid"):
+                with self.assertRaisesRegex(ValueError, "SPARSECAM4D_TRAIN_MEMORY"):
+                    runtime.preflight_cuda(training_only=True)
             with self.assertRaisesRegex(RuntimeError, "cuda:1"):
                 runtime.preflight_cuda(training_only=True)
             count.return_value = 1

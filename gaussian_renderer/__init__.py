@@ -308,6 +308,7 @@ def differentiable_render_with_hexplane(
     rotations_r = None
     ts = None
     cov3D_precomp = None
+    input_nans = None
     if pipe.compute_cov3D_python:
         opacity = pc.get_opacity
         if pc.rot_4d:
@@ -325,9 +326,6 @@ def differentiable_render_with_hexplane(
         rotations = pc._rotation
 
         distort_dx, distort_ds, distort_dr, distort_do = None, None, None, None
-        ratio_mean = ratio_scale = None
-
-
         distortion = None
         for distortion_meta, distortion in zip(pc._distortion_meta, pc._distortion_list):
             if viewpoint_camera.timestamp >= distortion_meta["start"] and viewpoint_camera.timestamp < distortion_meta["end"]:
@@ -339,18 +337,13 @@ def differentiable_render_with_hexplane(
                 shs = None
                 assert distortion.deformation_net.args.no_dshs is True # 禁用shs变换
 
-                if torch.isnan(means3D).any():
-                    logger.warning(f"{viewpoint_camera.image_name}: inputs pts coord {means3D.shape} has {torch.isnan(means3D).any(dim=1).sum()} nan")
+                input_nans = torch.isnan(means3D).any(dim=1).sum()
                 distort_time = viewpoint_camera.distort_time * pc.frame_ratio
                 if not distort_time.max().item() < 1.0:
                     raise ValueError(f"Invalid distortion time: {distort_time}")
-                distort_time = distort_time.to(means3D.device).expand(means3D.shape[0], -1)
+                distort_time = distort_time.to(means3D.device, non_blocking=True).expand(means3D.shape[0], -1)
                 means3D, scales, rotations, opacity, shs_final, distort_dx, distort_ds, distort_dr, distort_do, distort_dshs = distortion(
                     means3D, scales, rotations, opacity, shs, distort_time)
-                if distort_dx is not None:
-                    ratio_mean = distort_dx / (means3D - distort_dx)
-                if distort_ds is not None:
-                    ratio_scale = distort_ds / (scales - distort_ds)
         if time_logger is not None:
             time_logger.update(f"{batch_idx} - Render: distortion")
 
@@ -395,13 +388,15 @@ def differentiable_render_with_hexplane(
         time_logger.update(f"{batch_idx} - Render: shs and colors precomputation")
 
     # Prefilter
-    if scales_t is not None and torch.isnan(scales_t).any():
-        nan_scale_mask = torch.logical_or(torch.isnan(scales).any(dim=1), torch.isnan(scales_t).squeeze(1))
-    elif torch.isnan(scales).any():
-        nan_scale_mask = torch.isnan(scales).any(dim=1)
-    else:
-        nan_scale_mask = None
-    scale_mask = ~nan_scale_mask if nan_scale_mask is not None else None
+    nan_scale_mask = torch.isnan(scales).any(dim=1)
+    if scales_t is not None:
+        nan_scale_mask.logical_or_(torch.isnan(scales_t).squeeze(1))
+    has_nan = nan_scale_mask.any()
+    if input_nans is not None:
+        count, has_nan = torch.stack((input_nans, has_nan)).tolist()
+        if count:
+            logger.warning(f"{viewpoint_camera.image_name}: inputs pts coord {means3D.shape} has {count} nan")
+    scale_mask = ~nan_scale_mask if has_nan else None
     if pipe.compute_cov3D_python and pc.gaussian_dim == 4:
         mask = marginal_t[:,0] > 0.05
         mask = torch.logical_and(mask, scale_mask) if scale_mask is not None else mask

@@ -3,6 +3,7 @@ from argparse import ArgumentParser
 from contextlib import ExitStack
 from fractions import Fraction
 import json
+import os
 from pathlib import Path
 import random
 import sys
@@ -10,7 +11,7 @@ from tempfile import TemporaryDirectory
 from threading import Barrier
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 import av
 import numpy as np
@@ -137,6 +138,9 @@ class RecoveryTests(unittest.TestCase):
         train.PerceptualLoss = Mock()  # Disabled on this fixture; do not download AlexNet.
         self.enterContext(patch.object(mix_gaussian_model, "torch", train.torch))
         self.enterContext(patch.object(gaussian_renderer, "torch", train.torch))
+        self.memory = self.enterContext(patch.object(torch.cuda, "mem_get_info", return_value=(13 * 1024**3, 15 * 1024**3)))
+        self.enterContext(patch.object(torch.cuda, "memory_allocated", return_value=0))
+        self.enterContext(patch.object(torch.cuda, "memory_reserved", return_value=0))
         self.enterContext(patch.object(torch.Tensor, "cuda", lambda self, *a, **kw: self))
         self.enterContext(patch.object(torch.nn.Module, "cuda", lambda self: self))
         return train, gaussian_renderer, args
@@ -163,7 +167,7 @@ class RecoveryTests(unittest.TestCase):
         def ordered(sampler):
             a, b = sampler.real_idxs[0], sampler.real_idxs[-1]
             c, d = sampler.pseudo_idxs[0], sampler.pseudo_idxs[-1]
-            return iter([a, b, c, a, c, d, b, d][sampler.offset:])
+            return iter([a, b, c, a, c, d, b, c][sampler.offset:])
 
         train, _, args = self.cpu_trainer(rasterizer)
         train.PerceptualLoss = Mock(side_effect=lambda *a, **kw: Perceptual())
@@ -174,14 +178,37 @@ class RecoveryTests(unittest.TestCase):
         self.enterContext(patch.object(EpochAwareStratifiedSampler, "__iter__", ordered))
         self.enterContext(patch.object(saves, "MILESTONES", tuple(range(1, 9))))
         train.SAVE_EVERY, train.PREVIEW_STEP = 1, 6
+        setup = train.MixGaussianModel.setup_distortion_fields
+        self.enterContext(patch.object(train.MixGaussianModel, "setup_distortion_fields",
+                                       lambda model, times, piece_length: setup(model, times, 1)))
+        regulation = train.MixGaussianModel.compute_regulation
 
-        def run(workers, start):
+        def run(workers, start, mode="auto"):
             train.setup_seed(42)
+            penalties, metrics = [], []
+
+            def compute(model, *weights):
+                penalties.append(id(model))
+                return regulation(model, *weights)
+
+            def report(writer, iteration, loss, *args):
+                metrics.append((loss, args[-1]["Ltv"], args[-1]["Lhexplane"]))
+
+            self.memory.reset_mock()
             with (patch.object(train, "training_workers", return_value=workers),
+                  patch.dict(os.environ, SPARSECAM4D_TRAIN_MEMORY=mode),
+                  patch.object(train.MixGaussianModel, "compute_regulation", compute),
+                  patch.object(train, "training_report", report),
                   patch.object(train, "render_preview") as preview):
-                train.training(args, args, args, [], [], start, True, -1, 4, [0, 1], 3, 1,
+                train.training(args, args, args, range(1, 9), [], start, True, -1, 4, [0, 1], 3, 1,
                                True, False, 2, [], [0, 2], [0], args)
                 preview.assert_called_once()
+            self.assertEqual(len(set(penalties)), 1)  # No global grid penalty on the replica.
+            if mode == "conservative":
+                self.memory.assert_not_called()
+            else:
+                self.assertEqual(self.memory.call_count, 2 * workers)  # Startup and one topology change.
+            return metrics, len(penalties)
 
         def read(i):
             return torch.load(self.model / f"chkpnt{i}.pth", weights_only=True)[0]
@@ -193,8 +220,10 @@ class RecoveryTests(unittest.TestCase):
 
         # Force the original RGB-only autograd.grad path for the reference.
         args.lambda_depth = 1.  # No depth priors in this scene.
-        run(1, None)
+        reference_metrics, calls = run(1, None, "conservative")
+        self.assertEqual(calls, 8)
         expected = [read(i) for i in range(1, 9)]
+        self.assertEqual(len(expected[0][-2]), 2)
         self.assertEqual(len(expected[3][1]), 6)  # split and prune before the optimizer
         self.assertGreater(expected[4][3][:, 31:].abs().sum().item(), 0)
         self.assertGreater(expected[1][9].abs().sum().item(), 0)
@@ -204,7 +233,9 @@ class RecoveryTests(unittest.TestCase):
             with self.subTest(workers=workers):
                 for i in range(start + 1, 9):
                     (self.model / f"chkpnt{i}.pth").unlink()
-                run(workers, self.model / f"chkpnt{start}.pth" if start else None)
+                metrics, calls = run(workers, self.model / f"chkpnt{start}.pth" if start else None)
+                self.assertEqual(calls, 6 if workers == 2 else 5)
+                torch.testing.assert_close(metrics, reference_metrics[start:], rtol=1e-5, atol=1e-7)
                 for i in range(start + 1, 9):
                     actual, reference = read(i), expected[i - 1]
                     self.assertEqual(actual[11]["param_groups"], reference[11]["param_groups"])
@@ -250,6 +281,43 @@ class RecoveryTests(unittest.TestCase):
             train.training(args, args, args, [], [], None, True, -1, 4, [0, 1], 3, 1,
                            True, False, 2, [], [0, 2], [0], args)
         self.assertFalse(list(self.model.glob("*.pth*")))
+
+    def test_active_phase_resume_times_both_devices_without_per_step_memory_queries(self):
+        def rasterizer(raster_settings):
+            def rasterize(means3D, means2D, ts, **kwargs):
+                value = means3D.mean() + means2D.mean() + ts.mean()
+                return value.expand(3, 17, 19), torch.ones(len(ts)), None, None, None, None
+            return rasterize
+
+        train, _, args = self.cpu_trainer(rasterizer)
+        args.iterations, args.lambda_dssim = 1, 0
+        with patch.object(train, "SAVE_EVERY", 1), patch.object(saves, "MILESTONES", (1,)):
+            train.training(args, args, args, [], [], None, True, -1, 4, [0, 1], 3, 1,
+                           True, False, 2, [], [0, 2], [0], args)
+        state, _ = torch.load(self.model / "chkpnt1.pth", weights_only=True)
+        continuation = state[11]["sparsecam4d"]
+        seed, batch, length, *_ = continuation["sampling"]
+        continuation["sampling"] = (seed, batch, length, *divmod(3000, length))
+        cursor = self.root / "cursor.pth"
+        torch.save((state, 3000), cursor)
+        args.iterations, args.distortion_optim_from_iter, args.densify_until_iter = 3060, 1000, 15000
+        cuda = train.torch.cuda
+        cuda.max_memory_allocated.side_effect = lambda i: (3 + i) * 1024**3
+        cuda.max_memory_reserved.return_value = 6 * 1024**3
+        self.memory.reset_mock()
+        with (patch.object(train, "training_workers", return_value=2),
+              patch.object(train, "perf_counter", side_effect=[100., 110.]),
+              patch.object(train.logger, "info") as info):
+            train.training(args, args, args, [], [], cursor, True, -1, 4, [0, 1], 3, 1,
+                           True, False, 2, [], [0, 2], [0], args)
+        self.assertEqual(self.memory.call_count, 2)
+        self.assertEqual(cuda.synchronize.call_args_list, [call(0), call(1)] * 2)
+        self.assertEqual(cuda.reset_peak_memory_stats.call_args_list, [call(0), call(1)])
+        messages = "\n".join(c.args[0] for c in info.call_args_list)
+        self.assertIn("steps 3011-3060, 3 points): 5.00 steps/s", messages)
+        for rank in (0, 1):
+            self.assertIn(f"cuda:{rank} PyTorch peak {3 + rank}.00 GiB allocated, 6.00 GiB reserved", messages)
+        self.assertEqual(messages.count(" hits/"), 2)
 
     def test_only_real_views_contribute_to_visibility_and_per_point_normalization(self):
         train, _, _ = self.cpu_trainer(Mock())

@@ -6,6 +6,29 @@ import torch.nn as nn
 import torch.nn.functional as F
 from loguru import logger
 
+
+class DistortionChecks:
+    """Collect scalar diagnostics on-device; read once for the whole forward."""
+
+    def __init__(self):
+        self.flags = []
+        self.checked_planes = False
+        self.reported = False
+
+    def add(self, value, message, threshold=0):
+        self.flags.append((value, message, threshold))
+
+    def report(self):
+        if self.flags:
+            values = torch.stack([value for value, _, _ in self.flags]).tolist()
+            for count, (_, message, threshold) in zip(values, self.flags, strict=True):
+                if count > threshold:
+                    logger.warning(message.format(count))
+            self.flags.clear()
+        # Non-reentrant checkpoint backward replays this same deterministic forward.
+        self.reported = True
+
+
 def get_normalized_directions(directions):
     """SH encoding must be in the range [0, 1]
 
@@ -282,27 +305,21 @@ class HexPlaneField(nn.Module):
         # print(f"Voxel Plane: set aabb={self.aabb}, margin={margin}")
 
     @torch.no_grad()
-    def _check_chunk(self, points, timestamps, features):
-        # One device readback per chunk rather than one per coordinate check and plane.
-        coords = {"points": points, "timestamps": timestamps}
-        flags = [(x.abs() > 1).any(dim=1).sum() for x in coords.values()]
-        flags.extend(torch.isinf(x).any() for x in coords.values())
-        tensors = {**coords, "interpolated features": features}
-        tensors.update({f"grid plane #{i}": p for i, p in enumerate(self.grids[0])})
-        flags.extend(torch.isnan(x).any() for x in tensors.values())
-        values = iter(torch.stack(flags).tolist())
-        for name, x in coords.items():
-            over = next(values)
-            if over > len(x) * 0.1:
-                logger.warning(f"invalid {name} {over}/{len(x)}")
-        for name in coords:
-            if next(values):
-                logger.warning(f"{name} has inf")
-        for name, bad in zip(tensors, values, strict=True):
-            if bad:
-                logger.warning(f"{name} has nan")
+    def _check_chunk(self, points, timestamps, features, checks):
+        if checks.reported:
+            return
+        for name, x in (("points", points), ("timestamps", timestamps)):
+            checks.add((x.abs() > 1).any(dim=1).sum(), f"invalid {name} {{}}/{len(x)}", len(x) * 0.1)
+            checks.add(torch.isinf(x).any(), f"{name} has inf")
+            checks.add(torch.isnan(x).any(), f"{name} has nan")
+        checks.add(torch.isnan(features).any(), "interpolated features has nan")
+        if not checks.checked_planes:
+            for level, grids in enumerate(self.grids):
+                for i, plane in enumerate(grids):
+                    checks.add(torch.isnan(plane).any(), f"grid plane #{i} at level {level} has nan")
+            checks.checked_planes = True
 
-    def get_density(self, pts: torch.Tensor, timestamps: Optional[torch.Tensor] = None):
+    def get_density(self, pts: torch.Tensor, timestamps: Optional[torch.Tensor] = None, checks=None):
         """Computes and returns the densities.
         timestamps: [-1,1]
         """
@@ -321,15 +338,18 @@ class HexPlaneField(nn.Module):
         if len(features) < 1:
             features = torch.zeros((0, 1)).to(features.device)
 
-        self._check_chunk(normalized, timestamps, features)
+        diagnostics = checks if checks is not None else DistortionChecks()
+        self._check_chunk(normalized, timestamps, features, diagnostics)
+        if checks is None:
+            diagnostics.report()
 
         return features
 
     def forward(self,
                 pts: torch.Tensor,
-                timestamps: Optional[torch.Tensor] = None):
+                timestamps: Optional[torch.Tensor] = None, checks=None):
 
-        features = self.get_density(pts, timestamps)
+        features = self.get_density(pts, timestamps, checks)
 
         return features
 

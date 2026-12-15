@@ -34,11 +34,11 @@ from torchvision.utils import make_grid
 import numpy as np
 from omegaconf import OmegaConf
 from omegaconf.dictconfig import DictConfig
-from utils.data_utils import generate_dataloader
+from utils.data_utils import DeviceImageCache, generate_dataloader
 from utils.checkpoints import PREPARED, PREVIEW_STEP, SAVE_EVERY, atomic_output
-from utils.video_training import render_preview, restore_training_state, set_trainable, training_state
+from utils.video_training import adjust_training_memory, render_preview, restore_training_state, set_trainable, training_state
 from utils.dual_training import DualTraining
-from preprocess.runtime import training_workers
+from preprocess.runtime import training_memory_mode, training_workers
 from utils.log_utils import TimeLogger
 import json
 import torchvision
@@ -72,16 +72,16 @@ def real_view_stats(results, device):
     real = [r for r in results if r.point_grad is not None]
     if not real:
         return None
-    count = torch.stack([r.visible.to(device) for r in real]).sum(0)
-    radii = torch.stack([r.radii.to(device) for r in real]).amax(0)
+    radii = torch.stack([r.radii.to(device, non_blocking=True) for r in real])
+    count = (radii > 0).sum(0)
 
     def normalized(gradients):
-        total = torch.stack([g.to(device) for g in gradients]).sum(0)
+        total = torch.stack([g.to(device, non_blocking=True) for g in gradients]).sum(0)
         return (total * len(results) / count.clamp_min(1)).unsqueeze(1)
 
     point_grad = normalized([r.point_grad for r in real])
     time_grad = normalized([r.time_grad for r in real]) if real[0].time_grad is not None else None
-    return count > 0, radii, point_grad, time_grad, len(real)
+    return count > 0, radii.amax(0), point_grad, time_grad, len(real)
 
 
 def save_pose(path, train_differentiable_cameras, transformsfile):
@@ -273,7 +273,24 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         if workers == 2:
             device = torch.device("cuda:1") if background.is_cuda else background.device
             dual = DualTraining(pool, gaussians, training_differentiable_cams, background, perceptual_loss, device)
-        for iteration, batch_data in zip(range(first_iter, opt.iterations + 1), batches()):
+        models = [gaussians, dual.peer] if dual else [gaussians]
+        caches = []
+        if dataset.video_recovery:
+            mode = training_memory_mode()
+            logger.info(f"Gaussian training memory: {mode} (configured chunk {hyper.distortion_chunk_size})")
+            if mode == "auto":
+                caches = [DeviceImageCache(model.get_xyz.device) for model in models]
+                training_dataset.device_caches = caches
+                training_dataloader.pin_memory = False  # Cached batches already contain device tensors.
+        memory_points = None
+        timed_from = first_iter + 9
+        stream = batches()
+        for iteration in range(first_iter, opt.iterations + 1):
+            if caches and (len(gaussians.get_xyz) != memory_points or iteration % 500 == 1):
+                for model, cache in zip(models, caches, strict=True):
+                    adjust_training_memory(model, cache, hyper.distortion_chunk_size)
+                memory_points = len(gaussians.get_xyz)
+            batch_data = next(stream)
             if iteration in switches:
                 set_trainable(iteration, gaussians, training_differentiable_cams, opt, hyper)
 
@@ -294,14 +311,20 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             densifying = ((opt.densify_until_iter < 0 or iteration < opt.densify_until_iter) and
                           (opt.densify_until_num_points < 0 or gaussians.get_xyz.shape[0] < opt.densify_until_num_points))
             time_logger.update('before_batch_iter')
+            regularize = (opt.lambda_hexplane > 0 and len(gaussians._distortion_list) > 0
+                          and iteration > hyper.distortion_optim_from_iter)
+            shared_count = sum(not view.is_true_image for _, view, _ in batch_data) if dual and regularize else 0
+            shared_tv = None
 
             def backward_sample(batch_idx, sample, gaussians, cameras, background, perceptual_loss):
+                nonlocal shared_tv
                 #! Load Data
                 gt_image, viewpoint_cam, alpha_mask = sample
-                gt_image = gt_image.cuda(non_blocking=True)
+                if not dataset.video_recovery or not gt_image.is_cuda:
+                    gt_image = gt_image.cuda(non_blocking=True)
+                    alpha_mask = alpha_mask.cuda(non_blocking=True)
                 if not dataset.video_recovery:
                     viewpoint_cam = viewpoint_cam.cuda()
-                alpha_mask = alpha_mask.cuda(non_blocking=True)
                 differentiable_cam = cameras.get_camera(viewpoint_cam.camera_id)
                 time_logger.update(f"{batch_idx} - load data")
 
@@ -343,9 +366,14 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 #* Distortion Field Loss *#
                 tv_loss = loss.new_zeros(())
                 Lhexplane = loss.new_zeros(())
-                if opt.lambda_hexplane > 0 and len(gaussians._distortion_list) and iteration > hyper.distortion_optim_from_iter and not viewpoint_cam.is_true_image:
-                    #* Hexplane TV Loss (Smoothness) *#
+                if regularize and ((shared_count and batch_idx == 0) or (not dual and not viewpoint_cam.is_true_image)):
                     tv_loss, _ = gaussians.compute_regulation(hyper.time_smoothness_weight, hyper.l1_time_planes, hyper.plane_tv_weight)
+                    if shared_count:
+                        # This penalty is independent of the camera. Keep its graph
+                        # on the owner, even when only the second view is generated.
+                        shared_tv = tv_loss.detach()
+                        tv_loss = tv_loss * shared_count
+                if regularize and not viewpoint_cam.is_true_image:
                     #* Hexplane TV Loss (Canonical) *#
                     if hyper.zero_canonical_weight > 0:
                         dx, ds, dr, do = render_pkg["distort_dx"], render_pkg["distort_ds"], render_pkg["distort_dr"], render_pkg["distort_do"]
@@ -462,6 +490,10 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             stats = real_view_stats(results, background.device) if densifying and batch_size > 1 else None
             last = results[-1]
             loss, loss_dict = last.loss, last.losses
+            if shared_tv is not None and not batch_data[-1][1].is_true_image:
+                # Report the last sample as before, not the owner's batch penalty.
+                loss_dict["Ltv"] = shared_tv.to(loss.device, non_blocking=True)
+                loss = loss + loss_dict["Ltv"] / batch_size
             time_logger.update(f"Batch Grad")
 
             iter_end.record()
@@ -509,7 +541,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                         gaussians.add_densification_stats(last.points, last.visible, gaussians._t.grad if gaussian_dim == 4 else None)
                     elif stats is not None:
                         visible, radii, point_grad, t_grad, count = stats
-                        gaussians.max_radii2D[visible] = torch.maximum(gaussians.max_radii2D[visible], radii[visible])
+                        maxima = gaussians.max_radii2D
+                        maxima.copy_(torch.where(visible, torch.maximum(maxima, radii), maxima))
                         gaussians.add_densification_stats_grad(point_grad, visible, t_grad, denom=count)
 
                     if iteration > opt.densify_from_iter and iteration % opt.densification_interval == 0:
@@ -548,17 +581,32 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 time_logger.show()
             time_logger.reset()
 
-            if dataset.video_recovery and iteration - first_iter in (9, 59):
+            if dataset.video_recovery and iteration in (timed_from, timed_from + 50):
                 for rank in range(workers):
                     torch.cuda.synchronize(rank)
-                if iteration == first_iter + 9:
+                if iteration == timed_from:
+                    for rank in range(workers):
+                        torch.cuda.reset_peak_memory_stats(rank)
+                    cache_start = [(c.hits, c.misses) for c in caches]
                     start = perf_counter()
                 else:
-                    logger.info(f"Gaussian throughput ({workers} device(s), 50 steps after warmup): "
-                                f"{50 / (perf_counter() - start):.2f} steps/s")
-                    if dual:
+                    rate = 50 / (perf_counter() - start)
+                    logger.info(f"Gaussian throughput ({workers} device(s), steps {timed_from + 1}-{iteration}, "
+                                f"{len(gaussians.get_xyz)} points): {rate:.2f} steps/s")
+                    for rank in range(workers):
+                        peak = torch.cuda.max_memory_allocated(rank) / 1024**3
+                        reserved = torch.cuda.max_memory_reserved(rank) / 1024**3
+                        details = ""
+                        if caches:
+                            cache = caches[rank]
+                            hits, misses = cache_start[rank]
+                            hits, misses = cache.hits - hits, cache.misses - misses
+                            details = f", cache {cache.used // 1024**2} MiB, {hits} hits/{misses} misses"
+                        logger.info(f"cuda:{rank} PyTorch peak {peak:.2f} GiB allocated, {reserved:.2f} GiB reserved{details}")
+                    if dual and timed_from == first_iter + 9:
                         dual.verify()
                         logger.info("Replica SH coefficients and Adam state match")
+                    timed_from = (iteration // 1000 + 1) * 1000 + 10
 
     if not dataset.video_recovery:
         scene.save(gaussians, opt.iterations)

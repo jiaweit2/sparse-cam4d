@@ -5,12 +5,60 @@ from PIL import Image
 import numpy as np
 from loguru import logger
 
+
+class DeviceImageCache:
+    """One render device's immutable training images, filled by the in-process loader."""
+
+    def __init__(self, device):
+        self.device = torch.device(device)
+        self.entries = {}
+        self.limit = None
+        self.used = self.hits = self.misses = 0
+        self.opaque = torch.ones((), device=device)
+        # Divide by a device tensor, not a rounded FP32 reciprocal of 255.
+        self.divisor = torch.full((), 255., device=device)
+
+    def resize(self, limit):
+        self.limit = limit
+        while self.used > limit:
+            _, (image, mask) = self.entries.popitem()
+            self.used -= image.nbytes + (mask.nbytes if mask is not None else 0)
+
+    def _upload(self, tensor):
+        if self.device.type == "cuda":
+            tensor = tensor.pin_memory()
+        return tensor.to(self.device, non_blocking=True)
+
+    def sample(self, dataset, index):
+        view = dataset.viewpoint_stack[index]
+        if not self.limit or not view.meta_only:
+            return dataset[index]
+        key = (view.image_path, view.resolution)
+        if key in self.entries:
+            self.hits += 1
+            image, mask = self.entries[key]
+        else:
+            self.misses += 1
+            image, mask = dataset.load_image(view, compact=True)
+            image = self._upload(image)
+            if mask is not None:
+                mask = self._upload(mask)
+            size = image.nbytes + (mask.nbytes if mask is not None else 0)
+            if self.used + size <= self.limit:
+                self.entries[key] = image, mask
+                self.used += size
+        if mask is None:
+            return image / self.divisor, view, self.opaque.expand(1, *image.shape[1:])
+        return image, view, mask
+
+
 class SharedCameraDataset(Dataset):
     def __init__(self, viewpoint_stack, white_background, shared_cache, cache_lock, target_time=[-1], cache_activate=True,
                  rgb_cache_mib=0):
         self.cache_activate = cache_activate and not rgb_cache_mib
         self.rgb_cache = {} if rgb_cache_mib else None
         self.rgb_cache_free = rgb_cache_mib * 1024**2
+        self.device_caches = []
         if self.cache_activate:
             self.shared_cached_image = shared_cache
             self.cache_lock = cache_lock  # 多线程安全保护
@@ -45,6 +93,14 @@ class SharedCameraDataset(Dataset):
 
         self.true_viewpoint_idx = [idx for idx, v in enumerate(self.viewpoint_stack) if v.is_true_image]
 
+    def __getitems__(self, indices):
+        # The sampler may put either kind of camera in either slot. Check that
+        # slot's device before decoding, normalizing, pinning or transferring.
+        if self.device_caches:
+            return [self.device_caches[i % len(self.device_caches)].sample(self, idx)
+                    for i, idx in enumerate(indices)]
+        return [self[idx] for idx in indices]
+
     def __getitem__(self, index):
         viewpoint_cam = self.viewpoint_stack[index]
         if viewpoint_cam.meta_only:
@@ -71,22 +127,25 @@ class SharedCameraDataset(Dataset):
     def __len__(self):
         return len(self.viewpoint_stack)
 
-    def load_image(self, viewpoint_cam):
+    def load_image(self, viewpoint_cam, compact=False):
         path = viewpoint_cam.image_path
-        rgb = self.rgb_cache.get(path) if self.rgb_cache is not None else None
+        key = (path, viewpoint_cam.resolution)
+        rgb = self.rgb_cache.get(key) if self.rgb_cache is not None else None
         if rgb is None:
             with Image.open(path) as image_load:
                 # Video training uses opaque RGB PNGs. Keep alpha compositing for other inputs.
-                if self.rgb_cache is not None and image_load.mode == "RGB" and "transparency" not in image_load.info:
+                if (compact or self.rgb_cache is not None) and image_load.mode == "RGB" and "transparency" not in image_load.info:
                     if image_load.size != viewpoint_cam.resolution:
                         image_load = image_load.resize(viewpoint_cam.resolution)
                     rgb = torch.from_numpy(np.array(image_load)).permute(2, 0, 1)
-                    if rgb.nbytes <= self.rgb_cache_free:
-                        self.rgb_cache[path] = rgb
+                    if self.rgb_cache is not None and rgb.nbytes <= self.rgb_cache_free:
+                        self.rgb_cache[key] = rgb
                         self.rgb_cache_free -= rgb.nbytes
                 else:
                     im_data = np.array(image_load.convert("RGBA"))
         if rgb is not None:
+            if compact:
+                return rgb, None
             return rgb / 255.0, torch.ones((1, *rgb.shape[1:]))
 
         norm_data = im_data / 255.0

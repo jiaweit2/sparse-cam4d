@@ -1,6 +1,7 @@
 """Two simultaneous views of one video scene. Only the primary owns topology and saves."""
 from contextlib import nullcontext
 from copy import copy, deepcopy
+from functools import partial
 
 import torch
 
@@ -51,6 +52,15 @@ def _sum_sh_gradients(owner, peer, visible, other_visible):
     _add_packet(secondary.grad[:, :width], *to_peer)
 
 
+@torch.no_grad()
+def _refresh_field(pending, replica, inputs):
+    # TV can update every field, but one generated view reads only one.
+    # Coalesce successive updates and pull the current leaves before use.
+    for target, source in pending.items():
+        target.copy_(source, non_blocking=True)
+    pending.clear()
+
+
 class DualTraining:
     """Persistent render replica; exchange gradients before the single logical Adam step."""
 
@@ -67,11 +77,16 @@ class DualTraining:
         self.background = background.to(device, copy=True)
         self.perceptual = deepcopy(perceptual).to(device)
         self.perceptual.device = device
-        self.fixed_pairs = list(zip(model._distortion_list.parameters(),
-                                    self.peer._distortion_list.parameters(), strict=True))
+        self.fields = []
+        for field, replica in zip(model._distortion_list, self.peer._distortion_list, strict=True):
+            pending = {}
+            self.fields.append((list(zip(field.parameters(), replica.parameters(), strict=True)), pending))
+            replica.register_forward_pre_hook(partial(_refresh_field, pending))
+        self.pose_pairs = []
         for cid, camera in cameras.cameras.items():
             other = self.cameras.get_camera(cid)
-            self.fixed_pairs.extend(((camera.q, other.q), (camera.T, other.T)))
+            self.pose_pairs.extend(((camera.q, other.q), (camera.T, other.T)))
+        self.fixed_pairs = self.pose_pairs + [pair for pairs, _ in self.fields for pair in pairs]
         self._refresh_points()
 
     @torch.no_grad()
@@ -141,9 +156,13 @@ class DualTraining:
                     target.copy_(source, non_blocking=True)
                 elif source.grad is not None:
                     target.copy_(source, non_blocking=True)
-        for source, target in self.fixed_pairs:
+        for source, target in self.pose_pairs:
             if source.grad is not None:
                 target.copy_(source, non_blocking=True)
+        for pairs, pending in self.fields:
+            for source, target in pairs:
+                if source.grad is not None:
+                    pending[target] = source
 
     @torch.no_grad()
     def verify(self):

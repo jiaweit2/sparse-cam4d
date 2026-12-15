@@ -3,9 +3,10 @@ import torch.nn as nn
 import torch.nn.init as init
 from torch.utils.checkpoint import checkpoint
 from utils.graphics_utils import batch_quaternion_multiply, axis_angle_to_quaternion
-from scene.hexplane import HexPlaneField
+from scene.hexplane import DistortionChecks, HexPlaneField
 from scene.grid import DenseGrid
-from loguru import logger
+
+
 class Deformation(nn.Module):
     def __init__(self, D=8, W=256, input_ch=27, input_ch_time=9, grid_pe=0, skips=[], args=None):
         super(Deformation, self).__init__()
@@ -76,7 +77,7 @@ class Deformation(nn.Module):
             # shared FiLM modulation
             self.modulation = lambda h, gamma, beta: h * gamma + beta
 
-    def query_time(self, rays_pts_emb, scales_emb, rotations_emb, time_feature, time_emb):
+    def query_time(self, rays_pts_emb, scales_emb, rotations_emb, time_feature, time_emb, checks=None):
         #! normalize timestamps, [0,1) -> [-1,1)
         # A rendered camera has a single (time, view) pair, shared by every point.
         shared = time_emb.stride(0) == 0 and not time_emb.requires_grad
@@ -89,7 +90,7 @@ class Deformation(nn.Module):
             hidden = torch.cat([rays_pts_emb[:,:3],grid_time[:,:1]],-1)
         else:
             # grid_feature = self.grid(rays_pts_emb[:,:3], time_emb[:,:1])
-            grid_feature = self.grid(rays_pts_emb[:,:3], grid_time)
+            grid_feature = self.grid(rays_pts_emb[:,:3], grid_time, checks)
             if self.grid_pe > 1:
                 grid_feature = poc_fre(grid_feature,self.grid_pe)
             hidden = grid_feature
@@ -107,19 +108,20 @@ class Deformation(nn.Module):
     @property
     def get_empty_ratio(self):
         return self.ratio
-    def forward(self, rays_pts_emb, scales_emb=None, rotations_emb=None, opacity = None,shs_emb=None, time_feature=None, time_emb=None):
+    def forward(self, rays_pts_emb, scales_emb=None, rotations_emb=None, opacity = None,shs_emb=None, time_feature=None, time_emb=None, checks=None):
         if time_emb is None:
             return self.forward_static(rays_pts_emb[:,:3])
         else:
-            return self.forward_dynamic(rays_pts_emb, scales_emb, rotations_emb, opacity, shs_emb, time_feature, time_emb)
+            return self.forward_dynamic(rays_pts_emb, scales_emb, rotations_emb, opacity, shs_emb, time_feature, time_emb, checks)
 
     def forward_static(self, rays_pts_emb):
         grid_feature = self.grid(rays_pts_emb[:,:3])
         dx = self.static_mlp(grid_feature)
         return rays_pts_emb[:, :3] + dx
-    def forward_dynamic(self,rays_pts_emb, scales_emb, rotations_emb, opacity_emb, shs_emb, time_feature, time_emb):
+    def forward_dynamic(self,rays_pts_emb, scales_emb, rotations_emb, opacity_emb, shs_emb, time_feature, time_emb, checks=None):
         dx, ds, dr, do, dshs = None, None, None, None, None
-        hidden = self.query_time(rays_pts_emb, scales_emb, rotations_emb, time_feature, time_emb)
+        diagnostics = checks if checks is not None else DistortionChecks()
+        hidden = self.query_time(rays_pts_emb, scales_emb, rotations_emb, time_feature, time_emb, diagnostics)
 
         if self.args.static_mlp:
             mask = self.static_mlp(hidden)
@@ -132,24 +134,18 @@ class Deformation(nn.Module):
             pts = rays_pts_emb[:,:3]
         else:
             dx = self.pos_deform(hidden) # direct
-            if torch.isnan(dx).any():
-                logger.warning(f"{torch.isnan(dx).any(dim=1).sum()} dx has nan")
             pts = rays_pts_emb[:,:3]*mask + dx
 
         if self.args.no_ds :
             scales = scales_emb[:,:3]
         else:
             ds = self.scales_deform(hidden)
-            if torch.isnan(ds).any():
-                logger.warning(f"{torch.isnan(ds).any(dim=1).sum()} ds has nan")
             scales = scales_emb[:,:3]*mask + ds
 
         if self.args.no_dr :
             rotations = rotations_emb[:,:4]
         else:
             dr = self.rotations_deform(hidden)
-            if torch.isnan(dr).any():
-                logger.warning(f"{torch.isnan(dr).any(dim=1).sum()} dr has nan")
             if self.args.apply_rotation:
                 d_quat = axis_angle_to_quaternion(dr) # mlp output axis-angle instead of delta_quat
                 rotations = batch_quaternion_multiply(rotations_emb[:,:4]*mask, d_quat)
@@ -160,18 +156,20 @@ class Deformation(nn.Module):
             opacity = opacity_emb[:,:1]
         else:
             do = self.opacity_deform(hidden)
-            if torch.isnan(do).any():
-                logger.warning(f"{torch.isnan(do).any(dim=1).sum()} do has nan")
             opacity = opacity_emb[:,:1]*mask + do
 
         if self.args.no_dshs:
             shs = shs_emb
         else:
             dshs = self.shs_deform(hidden).reshape([shs_emb.shape[0],16,3])
-            if torch.isnan(dshs).any():
-                logger.warning(f"{torch.isnan(dshs).any(dim=1).sum()} dshs has nan")
             shs = shs_emb*mask.unsqueeze(-1) + dshs
 
+        if not diagnostics.reported:
+            for name, value in (("dx", dx), ("ds", ds), ("dr", dr), ("do", do), ("dshs", dshs)):
+                if value is not None:
+                    diagnostics.add(torch.isnan(value).flatten(1).any(dim=1).sum(), f"{{}} {name} has nan")
+        if checks is None:
+            diagnostics.report()
         return pts, scales, rotations, opacity, shs, dx, ds, dr, do, dshs
     def get_mlp_parameters(self):
         parameter_list = []
@@ -217,12 +215,15 @@ class deform_network(nn.Module):
         # Recompute pointwise HexPlane/MLP activations one chunk at a time
         # during backward. The rasterizer still sees all Gaussians together.
         chunks = []
+        checks = DistortionChecks()
         for start in range(0, len(point), self.chunk_size):
             chunk = tuple(x[start:start + self.chunk_size] if x is not None else None for x in inputs)
             if torch.is_grad_enabled():
-                chunks.append(checkpoint(self.forward_dynamic, *chunk, use_reentrant=False, preserve_rng_state=False))
+                chunks.append(checkpoint(self.forward_dynamic, *chunk, checks=checks,
+                                         use_reentrant=False, preserve_rng_state=False))
             else:
-                chunks.append(self.forward_dynamic(*chunk))
+                chunks.append(self.forward_dynamic(*chunk, checks=checks))
+        checks.report()
         return tuple(torch.cat(parts) if parts[0] is not None else None for parts in zip(*chunks))
     @property
     def get_aabb(self):
@@ -234,7 +235,7 @@ class deform_network(nn.Module):
     def forward_static(self, points):
         points = self.deformation_net(points)
         return points
-    def forward_dynamic(self, point, scales=None, rotations=None, opacity=None, shs=None, times_sel=None):
+    def forward_dynamic(self, point, scales=None, rotations=None, opacity=None, shs=None, times_sel=None, checks=None):
         # The field only reads the original xyz, scale and quaternion prefixes.
         means3D, scales, rotations, opacity, shs, dx, ds, dr, do, dshs = self.deformation_net(point,
                                                 scales,
@@ -242,7 +243,8 @@ class deform_network(nn.Module):
                                                 opacity,
                                                 shs,
                                                 None,
-                                                times_sel)
+                                                times_sel,
+                                                checks)
         return means3D, scales, rotations, opacity, shs, dx, ds, dr, do, dshs
     def get_mlp_parameters(self):
         return self.deformation_net.get_mlp_parameters() + list(self.timenet.parameters())

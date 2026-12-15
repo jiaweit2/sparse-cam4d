@@ -12,7 +12,9 @@ from PIL import Image
 import torch
 
 from arguments import ModelHiddenParams, ModelParams, OptimizationParams, PipelineParams
-from utils.data_utils import SharedCameraDataset
+from utils.data_utils import DeviceImageCache, SharedCameraDataset
+from utils.dual_training import DualTraining, POINT_PARAMETERS
+from utils.video_training import adjust_training_memory, training_memory_plan
 
 
 class TrainingTests(unittest.TestCase):
@@ -59,6 +61,121 @@ class TrainingTests(unittest.TestCase):
             actual = run(model)
         self.assertTrue(all(len(call.args[0]) == 1 for call in forward.call_args_list))
         torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+
+        model.chunk_size, _ = training_memory_plan(len(inputs[0]), 12 * 1024**3, args.distortion_chunk_size)
+        with patch.object(model, "forward_dynamic", wraps=model.forward_dynamic) as forward:
+            full = run(model)
+        forward.assert_called_once()
+        torch.testing.assert_close(full, actual, rtol=1e-5, atol=1e-5)
+
+    def test_distortion_diagnostics_include_tail_and_all_planes_without_replay_readbacks(self):
+        with patch.dict(sys.modules, {"simple_knn._C": Mock()}):
+            from scene.deformation import deform_network
+            from scene.hexplane import logger
+
+        parser = ArgumentParser()
+        ModelHiddenParams(parser)
+        args = parser.parse_args([])
+        args.net_width, args.multires, args.distortion_chunk_size = 8, [1, 2], 3
+        args.kplanes_config.update(input_coordinate_dim=5, output_coordinate_dim=2, resolution=[4, 4, 4, 4, 3])
+        field = deform_network(args)
+        with torch.no_grad():
+            field.deformation_net.grid.grids[1][0].fill_(float("nan"))
+            field.deformation_net.pos_deform[-1].bias.fill_(float("nan"))
+        points = torch.zeros(7, 3)
+        points[-1, 0] = float("inf")
+        times = torch.zeros(7, 2)
+        times[-1, 1] = 2.
+        readbacks = []
+        tolist = torch.Tensor.tolist
+
+        def read(value):
+            readbacks.append(value.numel())
+            return tolist(value)
+
+        with patch.object(logger, "warning") as warning, patch.object(torch.Tensor, "tolist", read):
+            output = field(points, torch.zeros(7, 3), torch.ones(7, 4), torch.ones(7, 1), None, times)
+            output[0].sum().backward()
+        self.assertEqual(len(readbacks), 1)
+        messages = [call.args[0] for call in warning.call_args_list]
+        self.assertIn("invalid points 1/1", messages)
+        self.assertIn("invalid timestamps 1/1", messages)
+        self.assertIn("points has inf", messages)
+        self.assertIn("interpolated features has nan", messages)
+        self.assertIn("1 dx has nan", messages)
+        self.assertEqual(messages.count("grid plane #0 at level 1 has nan"), 1)
+
+    def test_device_cache_hits_precede_image_loading_and_preserve_alpha_and_batch_order(self):
+        with TemporaryDirectory() as tmp:
+            cameras = []
+            for i, channels in enumerate((3, 4)):
+                path = Path(tmp) / f"{i}.png"
+                pixels = np.arange(16 * 16 * channels, dtype=np.uint8).reshape(16, 16, channels)
+                Image.fromarray(pixels).save(path)
+                cameras.append(SimpleNamespace(image_path=path, meta_only=True, is_true_image=not i,
+                                               resolution=(16, 16), image_width=16, image_height=16))
+            data = SharedCameraDataset(cameras, True, None, None, cache_activate=False, rgb_cache_mib=1)
+            expected = [data[0], data[1]]
+            left, right = data.device_caches = [DeviceImageCache("cpu"), DeviceImageCache("cpu")]
+            left.resize(16 * 16 * 3)
+            right.resize(16 * 16 * 4 * 4)
+            loader = torch.utils.data.DataLoader(data, batch_size=2, collate_fn=list, sampler=[0, 1, 0, 1, 1, 0])
+            batches = iter(loader)
+            first = next(batches)
+            with (patch.object(data, "load_image", side_effect=AssertionError("CPU cache accessed on hit")),
+                  patch.object(torch.Tensor, "to", side_effect=AssertionError("unexpected upload"))):
+                second = next(batches)
+            third = next(batches)
+            for batch, order in ((first, (0, 1)), (second, (0, 1)), (third, (1, 0))):
+                for (image, view, mask), i in zip(batch, order, strict=True):
+                    self.assertIs(view, cameras[i])
+                    torch.testing.assert_close((image, mask), (expected[i][0], expected[i][2]), rtol=0, atol=0)
+            for cache in data.device_caches:
+                self.assertEqual((cache.hits, cache.misses, cache.used), (1, 2, cache.limit))
+                self.assertEqual(len(cache.entries), 1)
+            right.resize(0)
+            self.assertFalse(right.entries)
+            self.assertEqual(right.used, 0)
+            self.assertIs(data.__getitems__([0, 1])[1][1], cameras[1])
+
+    def test_separate_memory_budgets_and_pressure_restore_configured_recomputation(self):
+        gib = 1024**3
+        devices = [SimpleNamespace(device=i, limit=0, used=0, resize=Mock()) for i in (0, 1)]
+        models = [SimpleNamespace(get_xyz=range(440_000), _distortion_list=[SimpleNamespace(chunk_size=131072)])
+                  for _ in devices]
+        with (patch.object(torch.cuda, "mem_get_info", side_effect=lambda i: ((12 - 4 * i) * gib, 15 * gib)),
+              patch.object(torch.cuda, "memory_reserved", return_value=gib),
+              patch.object(torch.cuda, "memory_allocated", return_value=gib)):
+            for model, cache in zip(models, devices, strict=True):
+                adjust_training_memory(model, cache, 131072)
+            self.assertEqual([m._distortion_list[0].chunk_size for m in models], [0, 262144])
+            devices[0].resize.assert_called_once_with(2304 * 1024**2)
+            self.assertLess(devices[1].resize.call_args.args[0], 1 * gib)
+        for n, free in ((440_000, 4 * gib), (1_200_000, 13 * gib)):
+            self.assertEqual(training_memory_plan(n, free, 131072), (131072, 0))
+
+    def test_peer_pulls_only_the_next_used_field_including_updates_before_freezing(self):
+        points = {name: torch.nn.Parameter(torch.zeros(1)) for name in POINT_PARAMETERS}
+        fields = torch.nn.ModuleList([torch.nn.Linear(1, 1) for _ in range(2)])
+        owner = SimpleNamespace(**points, _distortion_list=fields)
+        owner.optimizer = torch.optim.Adam([{"params": [owner._features_rest], "name": "f_rest"},
+                                            {"params": fields.parameters(), "name": "grid"}])
+        dual = DualTraining(None, owner, SimpleNamespace(cameras={}), torch.ones(1),
+                            torch.nn.Identity(), torch.device("cpu"))
+        replicas = dual.peer._distortion_list
+        before = [field.weight.detach().clone() for field in replicas]
+        x = torch.ones(1, 1)
+        for _ in range(2):
+            sum(field(x).sum() for field in fields).backward()
+            owner.optimizer.step()
+            dual.after_step()
+            owner.optimizer.zero_grad(set_to_none=True)
+        fields.requires_grad_(False)
+        self.assertFalse(torch.equal(fields[0].weight, before[0]))
+        torch.testing.assert_close([f.weight for f in replicas], before, rtol=0, atol=0)
+        torch.testing.assert_close(replicas[1](x), fields[1](x), rtol=0, atol=0)
+        torch.testing.assert_close(replicas[0].weight, before[0], rtol=0, atol=0)
+        torch.testing.assert_close(replicas[0](x), fields[0](x), rtol=0, atol=0)
 
     def test_compact_cache_covers_both_kinds_of_views_with_a_hard_byte_limit(self):
         with TemporaryDirectory() as tmp:
