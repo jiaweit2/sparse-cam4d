@@ -36,7 +36,8 @@ from omegaconf import OmegaConf
 from omegaconf.dictconfig import DictConfig
 from utils.data_utils import DeviceImageCache, generate_dataloader
 from utils import checkpoints
-from utils.video_training import adjust_training_memory, restore_training_state, set_trainable, training_state
+from utils.video_training import (adjust_training_memory, can_grow, restore_training_state, retire_training_state,
+                                  set_trainable, training_phase, training_state)
 from utils.dual_training import DualTraining
 from preprocess.runtime import training_flag, training_memory_mode, training_workers
 from utils.log_utils import TimeLogger
@@ -191,6 +192,9 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         logger.info(f"Loaded {checkpoint} at iteration {saved_step}")
     else:
         initialize_gaussians(gaussians, scene, opt, hyper, target_ts_train)
+    if dataset.video_recovery:
+        retire_training_state(gaussians, first_iter, opt)
+        gaussians.pack_sh()
 
     #! set background color
     bg_color = [1, 1, 1] if dataset.white_background else [0, 0, 0]
@@ -255,13 +259,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 sampler.set_epoch(epoch, offset)
                 offset = 0
             epoch += 1
-            for i, batch in enumerate(training_dataloader):
-                if prefetch and iteration < opt.iterations:
-                    # Peek at the already shuffled epoch without consuming a sample,
-                    # advancing a worker seed or crossing the next epoch boundary.
-                    start = (i + 1) * batch_size
-                    training_dataset.prefetch(sampler.order[start:start + batch_size], reads)
-                yield batch
+            yield from training_dataloader
 
     workers = training_workers() if dataset.video_recovery else 1
     prefetch = dataset.video_recovery and training_flag("PREFETCH", default=True)
@@ -288,15 +286,18 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             if mode == "auto":
                 caches = [DeviceImageCache(
                     model.get_xyz.device, training_dataset.viewpoint_stack, ssim=bool(opt.lambda_dssim),
-                    lpips=opt.lambda_lpips > 0 and dataset.lpips_net == "alex" and dataset.lpips_spatial)
-                    for model in models]
+                    lpips=opt.lambda_lpips > 0 and dataset.lpips_net == "alex" and dataset.lpips_spatial,
+                    rank=rank, workers=workers) for rank, model in enumerate(models)]
                 training_dataset.device_caches = caches
                 training_dataloader.pin_memory = False  # Cached batches already contain device tensors.
         warmup_end = timed_from = first_iter + 9
 
         def plan_memory(step):
+            phase = training_phase(step + 1, opt, hyper)
+            growing = can_grow(step + 1, len(gaussians.get_xyz), opt)
             for rank, cache in enumerate(caches):
-                adjust_training_memory(models[rank], cache, hyper.distortion_chunk_size, warmup=step < warmup_end)
+                adjust_training_memory(models[rank], cache, hyper.distortion_chunk_size, warmup=step < warmup_end,
+                                       phase=phase, growing=growing)
                 # A topology change can trigger replanning inside a measured window.
                 if not timed_from < step < timed_from + 50:
                     torch.cuda.reset_peak_memory_stats(rank)
@@ -304,8 +305,13 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
         memory_points = plan_memory(first_iter - 1) if caches else None
         stream = batches()
+        frozen_tv = None
         for iteration in range(first_iter, opt.iterations + 1):
             batch_data = next(stream)
+            if prefetch and iteration < opt.iterations:
+                # The sampler's order already excludes the restored epoch prefix.
+                next_slot = ((iteration - 1) % len(training_dataloader) + 1) * batch_size - sampler.offset
+                training_dataset.prefetch(sampler.order[next_slot:next_slot + batch_size], reads)
             if iteration in switches:
                 set_trainable(iteration, gaussians, training_differentiable_cams, opt, hyper)
 
@@ -323,8 +329,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             if (iteration - 1) == debug_from:
                 pipe.debug = True
 
-            densifying = ((opt.densify_until_iter < 0 or iteration < opt.densify_until_iter) and
-                          (opt.densify_until_num_points < 0 or gaussians.get_xyz.shape[0] < opt.densify_until_num_points))
+            densifying = can_grow(iteration, len(gaussians.get_xyz), opt)
             time_logger.update('before_batch_iter')
             regularize = (opt.lambda_hexplane > 0 and len(gaussians._distortion_list) > 0
                           and iteration > hyper.distortion_optim_from_iter)
@@ -332,7 +337,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             shared_tv = None
 
             def backward_sample(batch_idx, sample, gaussians, cameras, background, perceptual_loss):
-                nonlocal shared_tv
+                nonlocal shared_tv, frozen_tv
                 #! Load Data
                 cache = caches[batch_idx % workers] if caches else None
                 gt_image, viewpoint_cam, alpha_mask = sample
@@ -383,7 +388,12 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 tv_loss = loss.new_zeros(())
                 Lhexplane = loss.new_zeros(())
                 if regularize and ((shared_count and batch_idx == 0) or (not dual and not viewpoint_cam.is_true_image)):
-                    tv_loss, _ = gaussians.compute_regulation(hyper.time_smoothness_weight, hyper.l1_time_planes, hyper.plane_tv_weight)
+                    if frozen_tv is None:
+                        tv_loss, _ = gaussians.compute_regulation(hyper.time_smoothness_weight, hyper.l1_time_planes, hyper.plane_tv_weight)
+                        if dataset.video_recovery and 0 <= opt.densify_until_iter <= iteration:
+                            frozen_tv = tv_loss.detach()
+                    else:
+                        tv_loss = frozen_tv
                     if shared_count:
                         # This penalty is independent of the camera. Keep its graph
                         # on the owner, even when only the second view is generated.
@@ -560,9 +570,15 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                         maxima = gaussians.max_radii2D
                         maxima.copy_(torch.where(visible, torch.maximum(maxima, radii), maxima))
                         gaussians.add_densification_stats_grad(point_grad, visible, t_grad, denom=count)
+                        del maxima, visible, radii, point_grad, t_grad
 
+                del stats, results, last, batch_data
+
+                if densifying:
                     if iteration > opt.densify_from_iter and iteration % opt.densification_interval == 0:
                         size_threshold = 20 if iteration > opt.opacity_reset_interval else None
+                        if dual and iteration < opt.iterations:
+                            dual.before_topology_change()
                         gaussians.densify_and_prune(opt.densify_grad_threshold, opt.thresh_opa_prune, scene.cameras_extent, size_threshold, opt.densify_grad_t_threshold)
 
                     if iteration % opt.opacity_reset_interval == 0 or (dataset.white_background and iteration == opt.densify_from_iter):
@@ -580,6 +596,15 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                     env_map_optimizer.step()
                     env_map_optimizer.zero_grad(set_to_none = True)
                 time_logger.update(f"Optimize")
+            elif dataset.video_recovery:
+                gaussians.optimizer.zero_grad(set_to_none=True)
+                if dual:
+                    dual.sh_adam.zero_grad(set_to_none=True)
+
+            if dataset.video_recovery and (iteration == opt.cam_optim_until_iter
+                    or iteration + 1 == opt.densify_until_iter
+                    or (densifying and not can_grow(iteration + 1, len(gaussians.get_xyz), opt))):
+                retire_training_state(gaussians, iteration + 1, opt)
 
             if dataset.video_recovery and iteration in checkpoints.MILESTONES:
                 if dual:
@@ -589,6 +614,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                               os.path.join(dataset.source_path, dataset.transforms_file))
                 state = training_state(scene_id, iteration, training_differentiable_cams, training_dataloader, sampler)
                 scene.save(gaussians, iteration, state)
+                del state
 
             #! Efficiency Analysis
             if iteration % 500 == 0:
@@ -615,6 +641,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                     dual.verify()
                     logger.info("Replica SH coefficients and Adam state match")
             if caches and (start_window or end_window or iteration % 100 == 0
+                           or training_phase(iteration + 1, opt, hyper) != caches[0].phase
                            or len(gaussians.get_xyz) != memory_points):
                 memory_points = plan_memory(iteration)
             if start_window:

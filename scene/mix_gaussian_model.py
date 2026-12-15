@@ -22,6 +22,19 @@ from scene.deformation import deform_network
 from loguru import logger
 import torch.nn.functional as F
 
+
+class _PackedSH(torch.autograd.Function):
+    """Expose the rasterizer layout while Adam sees two independent leaf groups."""
+
+    @staticmethod
+    def forward(ctx, storage, dc, rest):
+        return storage.view_as(storage)
+
+    @staticmethod
+    def backward(ctx, gradient):
+        return None, gradient[:, :1], gradient[:, 1:]
+
+
 class MixGaussianModel:
 
     def setup_functions(self):
@@ -84,6 +97,7 @@ class MixGaussianModel:
         self._xyz = torch.empty(0)
         self._features_dc = torch.empty(0)
         self._features_rest = torch.empty(0)
+        self._packed_sh = None
         self._scaling = torch.empty(0)
         self._rotation = torch.empty(0)
         self._opacity = torch.empty(0)
@@ -171,6 +185,7 @@ class MixGaussianModel:
             )
 
     def restore(self, model_args, training_args, differentiable_cameras=None, iteration=-1, resume_training=True):
+        self._packed_sh = None
         if self.gaussian_dim == 3:
             (self.active_sh_degree,
             self._xyz,
@@ -283,9 +298,36 @@ class MixGaussianModel:
 
     @property
     def get_features(self):
+        if self._packed_sh is not None:
+            return _PackedSH.apply(self._packed_sh, self._features_dc, self._features_rest)
         features_dc = self._features_dc
         features_rest = self._features_rest
         return torch.cat((features_dc, features_rest), dim=1)
+
+    @torch.no_grad()
+    def pack_sh(self, storage=None):
+        dc, rest = self._features_dc, self._features_rest
+        if storage is None:
+            # Torch saves both slices of a packed checkpoint in one storage.
+            shape = (len(dc), 1 + rest.size(1), 3)
+            stride = (shape[1] * 3, 3, 1)
+            if (dc.stride() == rest.stride() == stride and dc.storage_offset() == 0
+                    and rest.storage_offset() == 3
+                    and dc.untyped_storage().data_ptr() == rest.untyped_storage().data_ptr()):
+                storage = dc.detach().as_strided(shape, stride)
+            else:
+                storage = torch.cat((dc, rest), dim=1).contiguous()
+        self._packed_sh = storage
+        self._features_dc = nn.Parameter(storage[:, :1], requires_grad=dc.requires_grad)
+        self._features_rest = nn.Parameter(storage[:, 1:], requires_grad=rest.requires_grad)
+        if self.optimizer is not None:
+            for group in self.optimizer.param_groups:
+                if group["name"] in ("f_dc", "f_rest"):
+                    old, = group["params"]
+                    new = self._features_dc if group["name"] == "f_dc" else self._features_rest
+                    group["params"][0] = new
+                    if old in self.optimizer.state:
+                        self.optimizer.state[new] = self.optimizer.state.pop(old)
 
     @property
     def get_opacity(self):
@@ -340,6 +382,7 @@ class MixGaussianModel:
             self.active_sh_degree_t += 1
 
     def create_from_pcd(self, pcd : BasicPointCloud, spatial_lr_scale : float):
+        self._packed_sh = None
         self.spatial_lr_scale = spatial_lr_scale
         fused_point_cloud = torch.tensor(np.asarray(pcd.points)).float().cuda()
         fused_color = RGB2SH(torch.tensor(np.asarray(pcd.colors)).float().cuda())
@@ -554,6 +597,7 @@ class MixGaussianModel:
         return optimizable_tensors
 
     def prune_points(self, mask):
+        self._packed_sh = None
         valid_points_mask = ~mask
         optimizable_tensors = self._prune_optimizer(valid_points_mask)
 
@@ -605,6 +649,7 @@ class MixGaussianModel:
         new_xyz, new_features_dc, new_features_rest, new_opacities,
         new_scaling, new_rotation, new_t, new_scaling_t, new_rotation_r
     ):
+        self._packed_sh = None
         d = {"xyz": new_xyz,
             "f_dc": new_features_dc,
             "f_rest": new_features_rest,
@@ -708,6 +753,7 @@ class MixGaussianModel:
         self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation, new_t, new_scaling_t, new_rotation_r)
 
     def densify_and_prune(self, max_grad, min_opacity, extent, max_screen_size, max_grad_t=None, prune_only=False):
+        packed = self._packed_sh is not None
         prune_mask_opacity = (self.get_opacity < min_opacity).squeeze()
         # logger.info(f"opacity min = {self.get_opacity.min().item()}, max = {self.get_opacity.max().item()}, mean = {self.get_opacity.mean().item()}, median = {self.get_opacity.median().item()}")
         if max_screen_size:
@@ -736,7 +782,10 @@ class MixGaussianModel:
             self.denom = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
             self.max_radii2D = torch.zeros((self.get_xyz.shape[0]), device="cuda")
 
-        torch.cuda.empty_cache()
+        if packed:
+            self.pack_sh()
+        else:
+            torch.cuda.empty_cache()
 
     def add_densification_stats(self, viewspace_point_tensor, update_filter, avg_t_grad=None):
         self.xyz_gradient_accum[update_filter] += torch.norm(viewspace_point_tensor.grad[update_filter,:2], dim=-1, keepdim=True)

@@ -20,7 +20,7 @@ import torch
 from arguments import ModelHiddenParams, ModelParams, OptimizationParams, PipelineParams
 from preprocess.utils.sfm_utils import store_ply_with_time
 from utils import checkpoints as saves
-from utils.data_utils import DeviceImageCache, EpochAwareStratifiedSampler
+from utils.data_utils import DeviceImageCache, EpochAwareStratifiedSampler, SharedCameraDataset
 from utils.loss_utils import PerceptualLoss
 
 
@@ -217,7 +217,8 @@ class RecoveryTests(unittest.TestCase):
             if mode == "conservative":
                 self.memory.assert_not_called()
             else:
-                self.assertEqual(self.memory.call_count, 2 * workers)  # Startup and one topology change.
+                # Startup, one topology change, then pose and distortion freeze.
+                self.assertEqual(self.memory.call_count, 4 * workers)
             return metrics, len(penalties)
 
         def read(i):
@@ -230,8 +231,9 @@ class RecoveryTests(unittest.TestCase):
 
         # Force the original RGB-only autograd.grad path for the reference.
         args.lambda_depth = 1.  # No depth priors in this scene.
-        reference_metrics, calls = run(1, None, "conservative")
-        self.assertEqual(calls, 8)
+        with patch.object(train.MixGaussianModel, "pack_sh"):
+            reference_metrics, calls = run(1, None, "conservative")
+        self.assertEqual(calls, 6)  # Only one constant TV calculation after the fields freeze.
         expected = [read(i) for i in range(1, 9)]
         self.assertEqual(len(expected[0][-2]), 2)
         self.assertEqual(len(expected[3][1]), 6)  # split and prune before the optimizer
@@ -251,10 +253,11 @@ class RecoveryTests(unittest.TestCase):
                     self.assertEqual(transfers.return_value.join.call_count, 7)
                 else:
                     transfers.assert_not_called()
-                self.assertEqual(calls, 6 if workers == 2 else 5)
+                self.assertEqual(calls, 5 if workers == 2 else 3)
                 torch.testing.assert_close(metrics, reference_metrics[start:], rtol=1e-5, atol=1e-7)
                 for i in range(start + 1, 9):
                     actual, reference = read(i), expected[i - 1]
+                    self.assertEqual(actual[2].untyped_storage().data_ptr(), actual[3].untyped_storage().data_ptr())
                     self.assertEqual(actual[11]["param_groups"], reference[11]["param_groups"])
                     for key in ("scene", "sampling", "python", "numpy"):
                         self.assertEqual(actual[11]["sparsecam4d"][key], reference[11]["sparsecam4d"][key])
@@ -319,9 +322,10 @@ class RecoveryTests(unittest.TestCase):
             return rasterize
 
         def ordered(sampler):
-            a, b = sampler.real_idxs[0], sampler.real_idxs[-1]
-            c, d = sampler.pseudo_idxs[0], sampler.pseudo_idxs[-1]
-            return iter([a, c, d, b, a, b, d, c][sampler.offset:])
+            path = lambda i: sampler.data_source.viewpoint_stack[i].image_path
+            a, b = sorted(sampler.real_idxs, key=path)[:2]
+            c, d = sorted(sampler.pseudo_idxs, key=path)[:2]
+            return iter([a, d, c, b, b, a, d, c][sampler.offset:])
 
         train, _, args = self.cpu_trainer(rasterizer)
         args.iterations, args.resolution = 24, 64
@@ -348,6 +352,8 @@ class RecoveryTests(unittest.TestCase):
             expected = run(2)
             left, right = caches
             self.assertTrue(left.entries.keys().isdisjoint(right.entries))
+            self.assertTrue(left.targets.keys().isdisjoint(right.targets))
+            self.assertEqual(len(left.entries) + len(right.entries), 4)
             for cache in caches:
                 self.assertEqual({(path, size) for _, path, size in cache.targets}, cache.entries.keys())
                 self.assertGreater(cache.hits["SSIM"], 0)
@@ -393,7 +399,8 @@ class RecoveryTests(unittest.TestCase):
         self.memory.reset_mock()
 
         def ordered(sampler):
-            return iter(([sampler.real_idxs[0], sampler.pseudo_idxs[0]] * 4)[sampler.offset:])
+            path = lambda i: sampler.data_source.viewpoint_stack[i].image_path
+            return iter(([min(sampler.real_idxs, key=path), sorted(sampler.pseudo_idxs, key=path)[1]] * 4)[sampler.offset:])
 
         with (patch.object(train, "training_workers", return_value=2),
               patch.object(EpochAwareStratifiedSampler, "__iter__", ordered),
@@ -484,9 +491,19 @@ class RecoveryTests(unittest.TestCase):
         self.assertTrue(any(not torch.equal(q, torch.tensor([1., 0., 0., 0.]))
                             for q, _ in optimizer["sparsecam4d"]["poses"].values()))
 
+        expected_reads = [[s[0] for s in samples[6:8]], [], [s[0] for s in samples[10:12]]]
+        reads = []
+        prefetch = SharedCameraDataset.prefetch
+
+        def observe(data, indices, pool):
+            reads.append([data.viewpoint_stack[i].uid for i in indices])
+            prefetch(data, indices, pool)
+
         samples.clear()
-        with patch.dict(os.environ, SPARSECAM4D_PREFETCH="1"):
+        with (patch.dict(os.environ, SPARSECAM4D_PREFETCH="1"),
+              patch.object(SharedCameraDataset, "prefetch", observe)):
             run(self.model / "chkpnt2.pth")
+        self.assertEqual(reads, expected_reads)
         self.assertEqual(samples[:4], expected_samples)
         self.assertTrue(all(s[-2:] == (True, True) for s in samples[:4]))
         self.assertTrue(all(s[-2:] == (False, False) for s in samples[4:]))

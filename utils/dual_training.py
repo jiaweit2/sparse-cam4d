@@ -4,11 +4,13 @@ from copy import copy, deepcopy
 from functools import partial
 
 import torch
+from utils.video_training import DENSIFICATION_BUFFERS
 
 
 POINT_PARAMETERS = ("_xyz", "_features_dc", "_features_rest", "_opacity", "_scaling",
                     "_rotation", "_t", "_scaling_t", "_rotation_r")
 MIN_TRANSFER_ELEMENTS = 65_536
+VERIFY_ELEMENTS = 4_194_304
 
 
 def _camera_copy(camera, device):
@@ -95,6 +97,8 @@ class DualTraining:
         self.primary = (model, cameras, background, perceptual)
         self.peer = copy(model)
         self.peer.optimizer = None
+        for name in DENSIFICATION_BUFFERS:
+            setattr(self.peer, name, None)
         self.peer._distortion_list = deepcopy(model._distortion_list).to(device)
         self.cameras = copy(cameras)
         self.cameras.cameras = {cid: _camera_copy(cam, device) for cid, cam in cameras.cameras.items()}
@@ -113,10 +117,24 @@ class DualTraining:
         self.fixed_pairs = self.pose_pairs + [pair for pairs, _ in self.fields for pair in pairs]
         self._refresh_points()
 
+    def before_topology_change(self):
+        # Pruning replaces every point leaf. Don't keep the retired cloud,
+        # gradients or mirrored moments alive through the split and rebuild.
+        self.point_pairs.clear()
+        self.sh_adam = self.sh_source = None
+        self.peer._features_rest.grad = None
+
     @torch.no_grad()
     def _refresh_points(self):
         self.point_pairs = []
+        self.sh_adam = self.sh_source = None
+        packed = getattr(self.owner, "_packed_sh", None)
+        if packed is not None:
+            self.peer.pack_sh(packed.to(self.device, copy=True))
+            self.point_pairs.append((self.owner._features_dc, self.peer._features_dc))
         for name in POINT_PARAMETERS:
+            if packed is not None and name in ("_features_dc", "_features_rest"):
+                continue
             source = getattr(self.owner, name)
             target = torch.nn.Parameter(source.detach().to(self.device, copy=True), requires_grad=source.requires_grad)
             setattr(self.peer, name, target)
@@ -214,13 +232,20 @@ class DualTraining:
             torch.cuda.synchronize(self.device)
             torch.cuda.synchronize(self.sh_source.device)
         target = self.peer._features_rest
-        primary = {"coefficients": self.sh_source, **self.owner.optimizer.state.get(self.sh_source, {})}
-        secondary = {"coefficients": target, **self.sh_adam.state.get(target, {})}
+        primary = {"dc": self.owner._features_dc, "coefficients": self.sh_source,
+                   **self.owner.optimizer.state.get(self.sh_source, {})}
+        secondary = {"dc": self.peer._features_dc, "coefficients": target, **self.sh_adam.state.get(target, {})}
         if primary.keys() != secondary.keys():
             raise RuntimeError("Replica SH Adam state differs; checkpoint not written")
         for key, source in primary.items():
-            parts = source.flatten().split(4_194_304)
-            mirrors = secondary[key].flatten().split(4_194_304)
+            mirror = secondary[key]
+            if source.shape != mirror.shape:
+                raise RuntimeError(f"Replica SH mismatch: {key}; checkpoint not written")
+            # The packed rest slice has a gap between rows. Flattening the
+            # whole view would copy all coefficients before the first split.
+            rows = max(1, VERIFY_ELEMENTS // max(1, source[0].numel())) if source.ndim and len(source) else 1
+            parts = source.split(rows) if source.ndim else (source,)
+            mirrors = mirror.split(rows) if mirror.ndim else (mirror,)
             for part, mirror in zip(parts, mirrors, strict=True):
                 if not torch.equal(part, mirror.to(source.device)):
                     raise RuntimeError(f"Replica SH mismatch: {key}; checkpoint not written")

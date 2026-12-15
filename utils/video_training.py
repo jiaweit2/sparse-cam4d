@@ -6,29 +6,75 @@ import torch
 from loguru import logger
 
 
-def training_memory_plan(points, available, original_chunk, demand, peak_workspace=0):
-    """Budget the generated FP32 video field, not arbitrary benchmark networks."""
-    # Allow for rasterization, Adam, topology/replica changes and checkpoint spikes.
-    # 10 KiB per point allows for the two HexPlane scales, 128-wide MLP and backward.
-    per_point = 10 * 1024
-    budget = available - 5 * 1024**3
-    # One split can carry the cloud past the 600k densification threshold.
-    # Reserve extra workspace for that growth rather than assuming a hard cap.
-    budget -= max(0, points - 600_000) * per_point
-    if budget < 0 or not original_chunk:
-        return original_chunk, 0
-    if max(points * per_point, peak_workspace) <= budget:
-        chunk = 0  # Full cloud: keep activations for backward.
-    elif 2 * original_chunk * per_point <= budget:
-        chunk = 2 * original_chunk
-    else:
-        return original_chunk, 0
-    remaining = max(0, budget - max((chunk or points) * per_point, peak_workspace))
-    block = 128 * 1024**2
-    return chunk, min(demand, remaining // block * block)
+MIB = 1024**2
+BLOCK = 128 * MIB
+DENSIFICATION_BUFFERS = ("max_radii2D", "xyz_gradient_accum", "t_gradient_accum", "denom")
 
 
-def adjust_training_memory(model, cache, original_chunk, *, warmup=False):
+def can_grow(step, points, opt):
+    return ((opt.densify_until_iter < 0 or step < opt.densify_until_iter) and
+            (opt.densify_until_num_points < 0 or points < opt.densify_until_num_points))
+
+
+def training_phase(step, opt, hyper):
+    if 0 <= opt.densify_until_iter <= step:
+        return "final"
+    if step < hyper.distortion_optim_from_iter:
+        return "initial"
+    return "joint" if step <= opt.cam_optim_until_iter else "pose-frozen"
+
+
+@torch.no_grad()
+def retire_training_state(model, step, opt):
+    """Offload only state that cannot participate in another update. Keep checkpoint indices intact."""
+    frozen = []
+    if step > opt.cam_optim_until_iter:
+        frozen.extend(("cam_rotation", "cam_translation"))
+    if 0 <= opt.densify_until_iter <= step:
+        frozen.extend(("deformation_", "grid_"))
+    for group in model.optimizer.param_groups:
+        if not group["name"].startswith(tuple(frozen)):
+            continue
+        for leaf in group["params"]:
+            state = model.optimizer.state.get(leaf, {})
+            for key, value in state.items():
+                if isinstance(value, torch.Tensor) and value.is_cuda:
+                    state[key] = value.cpu()
+    if not can_grow(step, len(model.get_xyz), opt):
+        for name in DENSIFICATION_BUFFERS:
+            setattr(model, name, getattr(model, name).cpu())
+
+
+def training_memory_plan(points, available, original_chunk, demand, peak_workspace=0, *,
+                         total=15 * 1024**3, phase="joint", growing=True, growth=0, warmup=False):
+    """Reserve transient space separately from measured/render workspace on each T4."""
+    # Rasterization, uploads and checkpoint verification need slack even for
+    # small clouds. Increase it with recent spikes and still-unseen Adam state.
+    reserve = max(768 * MIB, total // 12) + peak_workspace // 6
+    if warmup:
+        reserve += max(512 * MIB, points * 1536)
+    if phase == "joint":
+        reserve += 512 * MIB
+    if growing:
+        # Old and new parameters, gradients and moments can coexist at a split.
+        reserve += points * 3072 + max(16_384, growth) * 12 * 1024
+    # A single split can overshoot the 600k video threshold. Chunking only
+    # bounds distortion, not the full rasterizer and optimizer working sets.
+    reserve += max(0, points - 600_000) * 10 * 1024
+    budget = available - reserve
+    # Frozen fields still backpropagate through Gaussian inputs. Only the
+    # initial, pre-distortion phase omits the two-scale HexPlane activations.
+    per_point = (3 if phase == "initial" else 10) * 1024
+    if not original_chunk or budget < peak_workspace:
+        return original_chunk, 0
+    for chunk in (0, 2 * original_chunk):
+        workspace = max((chunk or points) * per_point, peak_workspace)
+        if workspace <= budget:
+            return chunk, min(demand, (budget - workspace) // BLOCK * BLOCK)
+    return original_chunk, 0
+
+
+def adjust_training_memory(model, cache, original_chunk, *, warmup=False, phase="joint", growing=True):
     device = cache.device
     free, total = torch.cuda.mem_get_info(device)
     stats = torch.cuda.memory_stats(device)
@@ -39,15 +85,25 @@ def adjust_training_memory(model, cache, original_chunk, *, warmup=False):
     idle = max(0, stats["reserved_bytes.all.current"] - active - stats["inactive_split_bytes.all.current"])
     available = min(free + idle, total - active) + min(allocated, cache.used)
     peak = max(stats["active_bytes.all.peak"], stats["allocated_bytes.all.peak"])
-    workspace = 0 if warmup else max(0, peak - active)
     points = len(model.get_xyz)
+    # Respond immediately to pressure, but release a spike gradually. Crossing
+    # a phase boundary starts a fresh observation window for the new workload.
+    recent = cache.workspace if phase == cache.phase else 0
+    cache.workspace = max(0, peak - active, recent - max(BLOCK, recent // 8))
+    growth = max(0, points - cache.last_points) if cache.last_points is not None else 0
+    cache.last_points = points
     demand = cache.rgb_demand if warmup else cache.demand
-    chunk, limit = training_memory_plan(points, available, original_chunk, demand, workspace)
+    chunk, limit = training_memory_plan(points, available, original_chunk, demand, cache.workspace,
+                                        total=total, phase=phase, growing=growing, growth=growth, warmup=warmup)
     fields = model._distortion_list
-    if warmup or limit != cache.limit or (fields and chunk != fields[0].chunk_size):
+    if cache.phase == phase and 0 < limit - cache.limit < 2 * BLOCK and limit != demand:
+        limit = cache.limit
+    if warmup or cache.phase != phase or limit != cache.limit or (fields and chunk != fields[0].chunk_size):
         mode = f"recompute in chunks of {chunk}" if chunk else "full cloud, no recompute"
-        logger.info(f"Gaussian memory {device}: {points} points, {mode}, cache budget {limit // 1024**2} MiB "
-                    f"of {cache.demand // 1024**2} MiB useful, {available / 1024**3:.2f} GiB usable")
+        logger.info(f"Gaussian memory {device}: {phase}, {points} points, {mode}, cache budget {limit // MIB} MiB "
+                    f"of {cache.demand // MIB} MiB useful, {available / 1024**3:.2f} GiB usable, "
+                    f"recent workspace {cache.workspace // MIB} MiB, growth reserve={'on' if growing else 'off'}")
+    cache.phase = phase
     cache.resize(limit)
     for field in fields:
         field.chunk_size = chunk

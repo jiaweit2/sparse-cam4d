@@ -120,14 +120,18 @@ sampler supplies the same two views per step, in order, including pairs of
 two real or two generated views. Each T4 renders and backpropagates one
 half-weighted loss concurrently. The primary combines gradients, uses only
 real views for densification, and owns the scene, poses, pruning and
-checkpoints. The second T4 retains a render copy. For the large spherical
-harmonic (SH) tensors the two devices exchange only visible, active-band
-gradients and mirror that Adam group. The trainer checks the mirrored
-coefficients and moments before publishing each save. A worker error or
-mismatch stops training; rerun from the last verified save.
+checkpoints. The second T4 retains a render copy. Each GPU renders directly
+from one packed spherical harmonic (SH) buffer, rebuilt only when loading
+or replacing the cloud. DC and higher bands still have separate gradients,
+Adam moments and learning rates. The devices exchange only visible, active-band
+gradients for the large higher-band group and mirror its Adam updates. The
+trainer checks coefficients and mirrored moments in bounded chunks before
+publishing each save. A worker error or mismatch stops training; rerun from
+the last verified save.
 
 For generated views the primary evaluates the scene-wide HexPlane
 regularizer once per batch, weighted by the number of generated samples.
+After the fields freeze it reuses the constant penalty.
 Each view still has its own distortion and image losses. The second GPU
 refreshes changed distortion parameters just before using that time range,
 rather than copying all five fields after every update.
@@ -149,16 +153,27 @@ T4; set `SPARSECAM4D_TRAIN_GPUS=auto` to opt in to two.
 **Training memory:** the default `SPARSECAM4D_TRAIN_MEMORY=auto` budgets
 each T4 separately. Look for `Gaussian memory cuda:0` and `cuda:1`.
 The trainer checks free VRAM, reusable allocator blocks, recent peaks and
-point count at startup, at timing boundaries, every 100 steps and when the
-cloud size changes. It prioritizes `full cloud, no recompute` (keep
-distortion activations for backward), with room for cloud growth, replica
-updates and saves. Cache capacity depends on remaining headroom and scene
-demand, not a fixed GPU limit. These estimates cannot guarantee a fit.
+cloud growth at startup, at timing and phase boundaries, every 100 steps
+and when the point count changes. Instead of holding back a fixed 5 GiB,
+it reserves room for each phase's forward/backward work, topology changes,
+temporary spikes and saves. It prioritizes `full cloud, no recompute` (keep
+distortion activations for backward). Cache budgets shrink under pressure
+and recover gradually after peaks. These estimates cannot guarantee a fit.
 
-Each T4 caches views as it samples them. A compact RGB hit skips PNG
+Logs distinguish `initial` (before distortion), `joint`, `pose-frozen`
+(after step 7,000) and `final` (from step 15,000). When pose or distortion
+training ends, the primary moves the corresponding Adam state to host RAM,
+not the rendering weights. It also moves densification statistics to host
+RAM when growth stops. The peer doesn't keep these statistics. On resume
+the same rules apply before the next step, including for older saves.
+
+In dual mode each view has **one persistent cache owner** for both RGB
+and loss targets. The other T4 can still sample that view in its original
+batch slot: it loads a temporary copy without requiring GPU peer access.
+With one T4 the whole scene is eligible. A compact RGB hit skips PNG
 decoding and host transfer; the GPU converts the original bytes to FP32.
 Alpha masks are preserved. After 10 warmup steps, spare capacity beyond
-the RGB working set can hold fixed FP32 targets: SSIM means and variances
+each GPU's RGB share can hold fixed FP32 targets: SSIM means and variances
 for real views and frozen AlexNet features for generated views. A hit skips
 two convolutions or one LPIPS target pass. Predictions still backpropagate
 normally. These targets never move between GPUs or enter checkpoints.
@@ -197,7 +212,7 @@ degree and cache hits: densification and PCIe traffic can change throughput.
 ### Dual T4 performance controls
 
 For new scenes the normal cell uses CUDA projection when available, one
-batch of CPU read-ahead and adaptive Wan tiles. The other changes are
+batch of read-ahead with staged GPU uploads and adaptive Wan tiles. The other controls are
 opt-in. Set these variables before `bash ... --kaggle` or the Linux launcher:
 
 | Variable | Default | Alternatives |
@@ -206,7 +221,7 @@ opt-in. Set these variables before `bash ... --kaggle` or the Linux launcher:
 | `SPARSECAM4D_VGGT_EDGE` | `518` | `672` for more geometry samples, not a larger training image |
 | `SPARSECAM4D_WAN_TILE` | `auto` | `256` to keep the original VAE tile size |
 | `SPARSECAM4D_WAN_PRECISION` | `fp32` | `fp16` for the transformer's feed-forward matrix multiplies only |
-| `SPARSECAM4D_PREFETCH` | `1` | `0` for synchronous image reads |
+| `SPARSECAM4D_PREFETCH` | `1` | `0` disables both CPU read-ahead and GPU staging |
 | `SPARSECAM4D_COMPILE` | `0` | `1` to compile the fixed-resolution real-view SSIM loss |
 | `SPARSECAM4D_OVERLAP` | `0` | `1` to start large peer gradient copies during backward on two GPUs |
 
@@ -246,8 +261,12 @@ on resume without regenerating views.
   text encoding, VAE and scheduler math in FP32. Nonfinite predictions trigger
   a logged FP32 replay using the same noise and conditioning. Finite results
   may still differ; inspect generated regions. No option replaces trusted RGB.
-* Training logs the active switches. Read-ahead decodes only misses from the
-  next already sampled batch. SSIM compilation has a startup cost and can
+* Training logs the active switches. Read-ahead uses only the next already
+  sampled batch within the epoch. In `auto`, a background worker stages
+  misses from pinned host memory on each GPU's transfer stream. The render
+  stream waits for the corresponding copy. With no cache budget or in
+  `conservative` mode, only CPU read-ahead runs. A staging OOM drops that
+  GPU's cache and retries on demand. SSIM compilation has a startup cost and can
   change FP32 rounding; compiler failures are logged and fall back to eager.
   Overlap uses dedicated CUDA streams for large non-SH gradients; the owner
   waits before reduction. Sparse SH exchange and replica checks are unchanged.

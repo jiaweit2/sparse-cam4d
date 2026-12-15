@@ -24,14 +24,53 @@ def storage_bytes(tensors):
                 for t in tensors if t is not None}.values())
 
 
+class ImageTransfers:
+    """One upload stream per device, fed by the single CPU read-ahead worker."""
+
+    def __init__(self, device):
+        self.stream = torch.cuda.Stream(device=device)
+
+    def stage(self, host, decoded):
+        image, mask = (host, None) if host is not None else decoded.result()
+        try:
+            with torch.cuda.device(self.stream.device), torch.cuda.stream(self.stream):
+                pinned = tuple(x.pin_memory() if x is not None else None for x in (image, mask))
+                tensors = tuple(x.to(self.stream.device, non_blocking=True) if x is not None else None for x in pinned)
+                return self.stream.record_event(), tensors
+        except torch.cuda.OutOfMemoryError:
+            logger.warning(f"Image staging ran out of memory on {self.stream.device}; retrying without pinning or cache")
+            return None
+
+    def consume(self, pending):
+        staged = pending.result()
+        if staged is None:
+            return None
+        ready, tensors = staged
+        consumer = torch.cuda.current_stream(self.stream.device)
+        consumer.wait_event(ready)
+        # PyTorch tracks pinned host allocations until the DMA completes.
+        # Device allocations must also outlive work on the render stream.
+        for tensor in tensors:
+            if tensor is not None:
+                tensor.record_stream(consumer)
+        return tensors
+
+
 class DeviceImageCache:
     """One device's immutable RGB and loss targets, populated by normal training."""
 
-    def __init__(self, device, views, *, ssim=False, lpips=False):
+    def __init__(self, device, views, *, ssim=False, lpips=False, rank=0, workers=1):
         unique = {(v.image_path, v.resolution): v.is_true_image for v in views if v.meta_only}
-        self.rgb_demand = sum(3 * w * h for _, (w, h) in unique)
+        # Stable ownership, independent of the shuffled training order. Balance
+        # each loss kind separately, without moving samples between batch slots.
+        self.owned = set()
+        for real in (True, False):
+            keys = sorted((k for k, kind in unique.items() if bool(kind) == real), key=lambda k: (str(k[0]), k[1]))
+            self.owned.update(keys[rank::workers])
+        self.rgb_demand = sum(3 * w * h for _, (w, h) in self.owned)
         self.target_sizes = {}
-        for (path, resolution), real in unique.items():
+        for path, resolution in self.owned:
+            real = unique[path, resolution]
             w, h = resolution
             if real and ssim:
                 self.target_sizes["SSIM", path, resolution] = 2 * 3 * w * h * 4
@@ -42,8 +81,12 @@ class DeviceImageCache:
         self.targets = {}
         self.hits, self.misses = Counter(), Counter()
         self.limit = self.used = self.target_used = 0
+        self.phase = self.last_points = None
+        self.workspace = 0
         self.opaque = torch.ones((), device=device)
         self.device = self.opaque.device
+        self.transfers = None
+        self.staged = {}
         # Divide by a device tensor, not a rounded FP32 reciprocal of 255.
         self.divisor = torch.full((), 255., device=device)
 
@@ -87,9 +130,9 @@ class DeviceImageCache:
                 f"demand {self.demand // mib} MiB), {activity}")
 
     def _upload(self, tensor):
-        if self.device.type == "cuda":
-            tensor = tensor.pin_memory()
-        return tensor.to(self.device, non_blocking=True)
+        if self.device.type == "cuda" and self.limit:
+            return tensor.pin_memory().to(self.device, non_blocking=True)
+        return tensor.to(self.device)
 
     def sample(self, dataset, index):
         view = dataset.viewpoint_stack[index]
@@ -102,11 +145,18 @@ class DeviceImageCache:
         else:
             self.misses["RGB"] += 1
             image, mask = dataset.load_image(view, compact=True)
-            image = self._upload(image)
-            if mask is not None:
-                mask = self._upload(mask)
+            pending = self.staged.pop(key, None)
+            staged = self.transfers.consume(pending) if pending is not None else None
+            if staged is not None:
+                image, mask = staged
+            else:
+                if pending is not None:
+                    self.resize(0)
+                image = self._upload(image)
+                if mask is not None:
+                    mask = self._upload(mask)
             size = storage_bytes((image, mask))
-            if self.used + size <= self.limit:
+            if key in self.owned and self.used + size <= self.limit:
                 self.entries[key] = image, mask, size
                 self.used += size
         if mask is None:
@@ -191,19 +241,25 @@ class SharedCameraDataset(Dataset):
         return len(self.viewpoint_stack)
 
     def prefetch(self, indices, pool):
-        # Inspect the caches on the training thread. The worker only opens and
-        # decodes files; all cache mutations and device work stay with the caller.
+        # Inspect and mutate caches only on the training thread. A miss can
+        # share a CPU decode but is staged separately for each requesting GPU.
         self.prefetched.clear()
         for slot, index in enumerate(indices):
             view = self.viewpoint_stack[index]
             if not view.meta_only:
                 continue
             key = (view.image_path, view.resolution)
-            if key in self.prefetched or (self.rgb_cache is not None and key in self.rgb_cache):
+            cache = self.device_caches[slot % len(self.device_caches)] if self.device_caches else None
+            if cache and (key in cache.entries or key in cache.staged):
                 continue
-            if self.device_caches and key in self.device_caches[slot % len(self.device_caches)].entries:
-                continue
-            self.prefetched[key] = pool.submit(self._decode_image, view, bool(self.device_caches))
+            host = self.rgb_cache.get(key) if self.rgb_cache is not None else None
+            if host is None and key not in self.prefetched:
+                self.prefetched[key] = pool.submit(self._decode_image, view, bool(self.device_caches))
+            if cache and cache.limit:
+                if cache.transfers is None and cache.device.type == "cuda":
+                    cache.transfers = ImageTransfers(cache.device)
+                if cache.transfers is not None:
+                    cache.staged[key] = pool.submit(cache.transfers.stage, host, self.prefetched.get(key))
 
     def load_image(self, viewpoint_cam, compact=False):
         key = (viewpoint_cam.image_path, viewpoint_cam.resolution)

@@ -15,13 +15,225 @@ from PIL import Image
 import torch
 
 from arguments import ModelHiddenParams, ModelParams, OptimizationParams, PipelineParams
-from utils.data_utils import DeviceImageCache, SharedCameraDataset, storage_bytes
+from utils.data_utils import DeviceImageCache, ImageTransfers, SharedCameraDataset, storage_bytes
 from utils.dual_training import DualTraining, POINT_PARAMETERS
 from utils.loss_utils import CompiledSSIM, PerceptualLoss, ssim
-from utils.video_training import adjust_training_memory, training_memory_plan
+from utils.video_training import (DENSIFICATION_BUFFERS, adjust_training_memory, retire_training_state,
+                                  training_memory_plan, training_phase)
 
 
 class TrainingTests(unittest.TestCase):
+    def check_packed_colors(self, owner_device, peer_device):
+        with patch.dict(sys.modules, {"simple_knn._C": Mock()}):
+            from scene.mix_gaussian_model import MixGaussianModel
+
+        model = MixGaussianModel(1)
+        model.active_sh_degree = 1
+        colors = torch.arange(60, device=owner_device, dtype=torch.float32).reshape(5, 4, 3) / 60
+        model._features_dc, model._features_rest = [
+            torch.nn.Parameter(x.contiguous()) for x in (colors[:, :1], colors[:, 1:])]
+
+        def adam(dc, rest):
+            return torch.optim.Adam([dict(name="f_dc", params=[dc], lr=0.02),
+                                     dict(name="f_rest", params=[rest], lr=0.001)])
+
+        model.optimizer = adam(model._features_dc, model._features_rest)
+        reference = [torch.nn.Parameter(p.detach().clone()) for p in (model._features_dc, model._features_rest)]
+        optimizer = adam(*reference)
+        model.pack_sh()
+        original = model._packed_sh.data_ptr()
+        model.pack_sh()  # As after loading the two leaves of a packed checkpoint.
+        self.assertEqual(model._packed_sh.data_ptr(), original)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            dual = DualTraining(pool, model, SimpleNamespace(cameras={}), colors.new_zeros(()),
+                                torch.nn.Identity(), peer_device)
+            self.assertTrue(all(getattr(dual.peer, name) is None for name in DENSIFICATION_BUFFERS))
+            for replica in (model, dual.peer):
+                with patch.object(torch, "cat", side_effect=AssertionError("render assembled SH again")):
+                    self.assertEqual(replica.get_features.data_ptr(), replica._features_dc.data_ptr())
+                    self.assertTrue(replica.get_features.is_contiguous())
+                    self.assertFalse(replica._features_rest.is_contiguous())
+
+            def backward(rank, weight, replica, *args):
+                sh = replica.get_features
+                (sh * weight).sum().backward()
+                return SimpleNamespace(visible=torch.ones(len(sh), dtype=torch.bool, device=sh.device))
+
+            for weights in ((1., 2.), (-3., 1.)):
+                (torch.cat(reference, 1) * sum(weights)).sum().backward()
+                dual.backward(backward, weights)
+                for param, ref in zip((model._features_dc, model._features_rest), reference, strict=True):
+                    torch.testing.assert_close(param.grad, ref.grad, rtol=0, atol=0)
+                optimizer.step()
+                model.optimizer.step()
+                dual.after_step()
+                model.optimizer.zero_grad(set_to_none=True)
+                optimizer.zero_grad(set_to_none=True)
+                torch.testing.assert_close(model.get_features, torch.cat(reference, 1))
+                self.assertEqual(model.optimizer.state_dict()["param_groups"], optimizer.state_dict()["param_groups"])
+                torch.testing.assert_close(model.optimizer.state_dict()["state"], optimizer.state_dict()["state"])
+                with (patch("utils.dual_training.VERIFY_ELEMENTS", 18),
+                      patch.object(torch, "equal", wraps=torch.equal) as compare):
+                    dual.verify()
+                    self.assertTrue(all(c.args[0].numel() <= 18 for c in compare.call_args_list))
+            with torch.no_grad():
+                dual.peer._features_rest[-1, -1, -1] += 1
+            with patch("utils.dual_training.VERIFY_ELEMENTS", 18), self.assertRaisesRegex(RuntimeError, "SH mismatch"):
+                dual.verify()
+
+    def test_packed_colors_reuse_storage_and_match_separate_adam_groups(self):
+        self.check_packed_colors(torch.device("cpu"), torch.device("cpu"))
+
+    @unittest.skipUnless(torch.cuda.device_count() >= 2, "requires two CUDA devices")
+    def test_cuda_packed_colors_and_mirror(self):
+        self.check_packed_colors(torch.device("cuda:0"), torch.device("cuda:1"))
+
+    def test_staged_misses_share_decode_not_gpu_residency_and_honor_eviction(self):
+        with TemporaryDirectory() as tmp, ThreadPoolExecutor(max_workers=1) as pool:
+            views = []
+            for i in range(4):
+                path = Path(tmp) / f"{i}.png"
+                Image.new("RGB", (11, 9), (i + 1, 2, 3)).save(path)
+                views.append(SimpleNamespace(image_path=path, resolution=(11, 9), meta_only=True, is_true_image=i < 2))
+            data = SharedCameraDataset(views, False, None, None, rgb_cache_mib=1)
+            left, right = data.device_caches = [
+                DeviceImageCache("cpu", views if not rank else reversed(views), rank=rank, workers=2, ssim=True, lpips=True)
+                for rank in range(2)]
+            single = DeviceImageCache("cpu", views, ssim=True, lpips=True)
+            self.assertEqual(left.demand + right.demand, single.demand)
+            self.assertTrue(left.owned.isdisjoint(right.owned))
+            self.assertTrue(left.target_sizes.keys().isdisjoint(right.target_sizes))
+            main = get_ident()
+            streams = []
+
+            def stage(host, decoded):
+                self.assertNotEqual(main, get_ident())
+                return decoded.result() if host is None else (host, None)
+
+            for cache in (left, right):
+                cache.resize(cache.demand)
+                cache.transfers = Mock(stage=Mock(side_effect=stage), consume=Mock(side_effect=lambda f: f.result()))
+                streams.append(cache.transfers)
+            with (patch.object(data, "_decode_image", wraps=data._decode_image) as decode,
+                  patch.object(DeviceImageCache, "_upload", side_effect=AssertionError("duplicate upload"))):
+                for i in range(4):
+                    data.prefetch([i, i], pool)
+                    self.assertEqual((len(left.staged), len(right.staged)), (1, 1))
+                    batch = data.__getitems__([i, i])
+                    torch.testing.assert_close(batch[0][0], batch[1][0], rtol=0, atol=0)
+                    self.assertEqual(batch[0][0][0, 0, 0].item(), torch.tensor((i + 1) / 255.).item())
+                self.assertEqual(decode.call_count, 4)
+                self.assertEqual(left.entries.keys(), left.owned)
+                self.assertEqual(right.entries.keys(), right.owned)
+                data.prefetch([0, 1], pool)
+                self.assertFalse(left.staged or right.staged)
+                data.prefetch([1, 0], pool)
+                right.resize(0)
+                data.__getitems__([1, 0])
+                self.assertTrue(all(s.stage.call_args.args[0] is not None for s in streams))
+                self.assertFalse(right.entries or right.staged)
+                data.prefetch([0, 1], pool)
+                self.assertFalse(right.staged)  # CPU-only read-ahead under pressure.
+            right.resize(right.demand)
+            right.transfers.stage.side_effect = RuntimeError("transfer failed")
+            data.prefetch([0, 1], pool)
+            with self.assertRaisesRegex(RuntimeError, "transfer failed"):
+                data.__getitems__([0, 1])
+
+    def test_image_transfer_orders_pinned_copies_and_handles_staging_oom(self):
+        view = SimpleNamespace(image_path="cached", resolution=(2, 2), meta_only=True, is_true_image=True)
+        data = SharedCameraDataset([view], False, None, None, rgb_cache_mib=1)
+        host = torch.randint(0, 255, (3, 2, 2), dtype=torch.uint8)
+        data.rgb_cache["cached", (2, 2)] = host
+        cache = DeviceImageCache("cpu", [view])
+        data.device_caches = [cache]
+        cache.resize(cache.demand)
+        with (patch.object(torch.cuda, "Stream") as stream, patch.object(torch.cuda, "stream"),
+              patch.object(torch.cuda, "device"), patch.object(torch.cuda, "current_stream") as consumer,
+              patch.object(torch.Tensor, "record_stream") as record,
+              patch.object(torch.Tensor, "pin_memory", return_value=host) as pin,
+              ThreadPoolExecutor(max_workers=1) as pool):
+            stream.return_value.device = torch.device("cpu")
+            cache.transfers = ImageTransfers("cuda:1")
+            data.prefetch([0], pool)
+            image, _, _ = data.__getitems__([0])[0]
+            pin.assert_called_once()
+            consumer.return_value.wait_event.assert_called_once_with(stream.return_value.record_event.return_value)
+            record.assert_called_once_with(consumer.return_value)
+            torch.testing.assert_close(image, host.float() / 255)
+            cache.resize(0)
+            cache.resize(cache.demand)
+            pin.side_effect = torch.cuda.OutOfMemoryError("pinned")
+            data.prefetch([0], pool)
+            image, _, _ = data.__getitems__([0])[0]
+            torch.testing.assert_close(image, host.float() / 255)
+            self.assertEqual(cache.limit, 0)
+            self.assertEqual(pin.call_count, 2)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_cuda_staged_targets_survive_eviction_until_render_stream_finishes(self):
+        view = SimpleNamespace(image_path="rgb", resolution=(1280, 720), meta_only=True, is_true_image=True)
+        data = SharedCameraDataset([view], False, None, None, rgb_cache_mib=4)
+        host = torch.randint(0, 255, (3, 720, 1280), dtype=torch.uint8)
+        data.rgb_cache["rgb", view.resolution] = host
+        device = torch.device("cuda", torch.cuda.device_count() - 1)
+        cache = DeviceImageCache(device, [view])
+        data.device_caches = [cache]
+        cache.resize(cache.demand)
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            data.prefetch([0], pool)
+            self.assertTrue(cache.staged)
+            cache.resize(0)
+            image, _, _ = data.__getitems__([0])[0]
+            self.assertEqual(image.device, device)
+            self.assertFalse(cache.entries)
+            torch.testing.assert_close(image.cpu(), host / 255, rtol=0, atol=0)
+
+    def test_phase_budgets_give_back_growth_margin_but_keep_frozen_backward_workspace(self):
+        opt = SimpleNamespace(cam_optim_until_iter=7000, densify_until_iter=15000, distortion_optim_from_iter=1000)
+        steps = (999, 1000, 7000, 7001, 14999, 15000, 30000)
+        phases = [training_phase(step, opt, opt) for step in steps]
+        self.assertEqual(phases, ["initial", "joint", "joint", "pose-frozen", "pose-frozen", "final", "final"])
+        gib = 1024**3
+
+        def budget(phase, **kwargs):
+            return training_memory_plan(440000, 12 * gib, 131072, 20 * gib,
+                                        phase=phase, growing=phase != "final", **kwargs)[1]
+
+        self.assertGreater(budget("initial"), budget("joint"))
+        self.assertLess(budget("joint", growth=90000), budget("joint"))
+        self.assertLess(budget("joint"), budget("pose-frozen"))
+        self.assertLess(budget("pose-frozen"), budget("final"))
+        self.assertLess(budget("final", warmup=True), budget("final"))
+        self.assertLess(budget("final"), 8 * gib)
+        self.assertEqual(budget("final", peak_workspace=11 * gib), 0)
+
+    def test_retired_adam_and_densification_state_leave_rendering_weights_and_live_groups_intact(self):
+        opt = SimpleNamespace(cam_optim_until_iter=7000, densify_until_iter=15000, densify_until_num_points=600000)
+        params = {name: torch.nn.Parameter(torch.ones(3)) for name in
+                  ("xyz", "grid_0", "deformation_0", "cam_rotation", "cam_translation")}
+        optimizer = torch.optim.Adam([dict(name=k, params=[v]) for k, v in params.items()])
+        sum(p.sum() for p in params.values()).backward()
+        optimizer.step()
+        optimizer.zero_grad(set_to_none=True)
+        stats = {name: torch.arange(3) for name in DENSIFICATION_BUFFERS}
+        model = SimpleNamespace(optimizer=optimizer, get_xyz=params["xyz"], **stats)
+        before = {name: optimizer.state[p]["exp_avg"] for name, p in params.items()}
+        with (patch.object(torch.Tensor, "is_cuda", True),
+              patch.object(torch.Tensor, "cpu", lambda value: value.clone())):
+            for step in (7000, 7001, 14999, 15000, 15001):
+                retire_training_state(model, step, opt)
+                for group in optimizer.param_groups:
+                    name = group["name"]
+                    leaf, = group["params"]
+                    self.assertIs(leaf, params[name])
+                    offloaded = step > 7000 if name.startswith("cam_") else name != "xyz" and step >= 15000
+                    self.assertEqual(optimizer.state[leaf]["exp_avg"] is not before[name], offloaded)
+                    torch.testing.assert_close(optimizer.state[leaf]["exp_avg"], before[name])
+                for name, value in stats.items():
+                    self.assertEqual(getattr(model, name) is not value, step >= 15000)
+                    torch.testing.assert_close(getattr(model, name), value)
+
     def test_miss_prefetch_overlaps_work_without_uploading_or_changing_host_cache(self):
         with TemporaryDirectory() as tmp, ThreadPoolExecutor(max_workers=1) as pool:
             views = []
@@ -346,10 +558,12 @@ class TrainingTests(unittest.TestCase):
             return [c.limit for c in caches]
 
         left, right = caches
-        self.assertEqual(adjust(warmup=True), [1.75 * gib, right.rgb_demand])
-        # Only 1 GiB of each 4 GiB reservation is reusable. The peer can exceed the old 2.25 GiB cap.
-        self.assertEqual(adjust(), [1.75 * gib, 2.75 * gib])
+        self.assertEqual(adjust(warmup=True), [left.rgb_demand, right.rgb_demand])
         self.assertIsNone(left.target("SSIM", views[0], Mock(side_effect=AssertionError("RGB not covered"))))
+        # Only 1 GiB of each 4 GiB reservation is reusable.
+        baseline = adjust()
+        self.assertGreater(baseline[0], left.rgb_demand)
+        self.assertEqual(baseline[1] - baseline[0], gib)
         # Simulate the driver and allocator changes from a resident target.
         right.target("SSIM", views[0], lambda: (torch.empty(3, 720, 1280), torch.empty(3, 720, 1280)))
         self.assertGreater(right.target_used, 0)
@@ -357,22 +571,27 @@ class TrainingTests(unittest.TestCase):
         for key in stats[1]:
             if not key.startswith("inactive_split"):
                 stats[1][key] += right.used
-        self.assertEqual(adjust(), [1.75 * gib, 2.75 * gib])
-        stats[1]["active_bytes.all.peak"] += gib
-        self.assertEqual(adjust(), [1.75 * gib, 2 * gib])
+        self.assertEqual(adjust(), baseline)
+        stats[1]["active_bytes.all.peak"] += 2 * gib
+        pressured = adjust()
+        self.assertEqual(pressured[0], baseline[0])
+        self.assertLess(pressured[1], right.rgb_demand)
         self.assertFalse(right.targets)
+        stats[1]["active_bytes.all.peak"] -= 2 * gib
+        self.assertLess(adjust()[1], baseline[1])  # Don't instantly refill after a peak.
         free[:] = [7 * gib, 5 * gib]
-        self.assertEqual(adjust(), [0, 0])
+        self.assertLess(adjust()[0], left.rgb_demand)
+        self.assertEqual(right.limit, 0)
         self.assertEqual([m._distortion_list[0].chunk_size for m in models], [262144, 131072])
         free[0] = 11 * gib
-        self.assertEqual(adjust(), [2.75 * gib, 0])
+        self.assertEqual(adjust(), [baseline[1], 0])
         self.assertEqual([m._distortion_list[0].chunk_size for m in models], [0, 131072])
         left.target("SSIM", views[0], lambda: (torch.empty(3, 720, 1280), torch.empty(3, 720, 1280)))
         self.assertGreater(left.target_used, 0)
         stats[0]["allocated_bytes.all.peak"] = 10 * gib
         self.assertEqual(adjust(), [0, 0])
         self.assertFalse(left.targets)
-        self.assertEqual(models[0]._distortion_list[0].chunk_size, 262144)
+        self.assertEqual(models[0]._distortion_list[0].chunk_size, 131072)
         for n, available in ((440_000, 4 * gib), (1_200_000, 13 * gib)):
             self.assertEqual(training_memory_plan(n, available, 131072, left.demand), (131072, 0))
 
