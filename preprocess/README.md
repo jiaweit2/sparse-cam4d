@@ -4,6 +4,8 @@
 for a single scene or a folder of scenes.
 For the bundled `cookie_03_toy` scene, the [Kaggle cell](../README.md#kaggle-notebooks-cookie-toy-on-one-or-two-t4s)
 splits whole virtual cameras between up to two T4s without splitting temporal windows.
+After refinement, the same two GPUs can train one scene concurrently, one
+view per GPU per step. `SPARSECAM4D_TRAIN_GPUS=1` limits only training.
 That workflow uses `views.py` for per-timestamp VGGT projections and `wan.py`
 for experimental temporal completion with the four-step NonAR DMD LoRA.
 The [standalone downloader](../README.md#download-models-only-optional)

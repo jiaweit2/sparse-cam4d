@@ -281,37 +281,33 @@ class HexPlaneField(nn.Module):
         self.aabb = nn.Parameter(aabb,requires_grad=False)
         # print(f"Voxel Plane: set aabb={self.aabb}, margin={margin}")
 
+    @torch.no_grad()
+    def _check_chunk(self, points, timestamps, features):
+        # One device readback per chunk rather than one per coordinate check and plane.
+        coords = {"points": points, "timestamps": timestamps}
+        flags = [(x.abs() > 1).any(dim=1).sum() for x in coords.values()]
+        flags.extend(torch.isinf(x).any() for x in coords.values())
+        tensors = {**coords, "interpolated features": features}
+        tensors.update({f"grid plane #{i}": p for i, p in enumerate(self.grids[0])})
+        flags.extend(torch.isnan(x).any() for x in tensors.values())
+        values = iter(torch.stack(flags).tolist())
+        for name, x in coords.items():
+            over = next(values)
+            if over > len(x) * 0.1:
+                logger.warning(f"invalid {name} {over}/{len(x)}")
+        for name in coords:
+            if next(values):
+                logger.warning(f"{name} has inf")
+        for name, bad in zip(tensors, values, strict=True):
+            if bad:
+                logger.warning(f"{name} has nan")
+
     def get_density(self, pts: torch.Tensor, timestamps: Optional[torch.Tensor] = None):
         """Computes and returns the densities.
         timestamps: [-1,1]
         """
-        pts = normalize_aabb(pts, self.aabb) # pts -> [-1,1]
-
-        #! safety check: check if the coordinates are out of bounds
-        #* 检查坐标越界[-1,1] *#
-        over = (torch.abs(pts) > 1.0).any(dim=1).sum().item()
-        total = pts.shape[0]
-        if over / total > 0.1:
-            logger.warning(f"invalid points {over}/{total}, min_pts={pts.min().item()} max_pts={pts.max().item()}" )
-        if torch.isnan(pts).any():
-            logger.warning(f"pts {pts.shape} has {torch.isnan(pts).any(dim=1).sum()} nan, min_pts={pts.min().item()} max_pts={pts.max().item()}")
-        if torch.isinf(pts).any():
-            logger.warning(f"pts {pts.shape} has {torch.isinf(pts).any(dim=1).sum()} inf, min_pts={pts.min().item()} max_pts={pts.max().item()}")
-        #* 检查时间坐标越界[-1,1] *#
-        over = (torch.abs(timestamps) > 1.0).any(dim=1).sum().item()
-        total = timestamps.shape[0]
-        if over / total > 0.1:
-            logger.warning(f"invalid timestamps {over}/{total}")
-        if torch.isnan(timestamps).any():
-            logger.warning(f"timestamps {timestamps.shape} has {torch.isnan(timestamps).any(dim=1).sum()} nan, min_pts={timestamps.min().item()} max_pts={timestamps.max().item()}")
-        if torch.isinf(timestamps).any():
-            logger.warning(f"timestamps {timestamps.shape} has {torch.isinf(timestamps).any(dim=1).sum()} inf, min_pts={timestamps.min().item()} max_pts={timestamps.max().item()}")
-        #* 检查grid plane has nan *#
-        for i, p in enumerate(self.grids[0]):
-            if torch.isnan(p).any():
-                logger.warning(f"grid plane #{i} has {torch.isnan(p).sum()} nan")
-
-        pts = torch.clamp(pts, -1.0 + 1e-6, 1.0 - 1e-6)
+        normalized = normalize_aabb(pts, self.aabb)
+        pts = torch.clamp(normalized, -1.0 + 1e-6, 1.0 - 1e-6)
         # timestamps = torch.clamp(timestamps, -1.0, 0.9999)
         pts = torch.cat((pts, timestamps), dim=-1)  # [n_rays, n_samples, 4]
 
@@ -325,8 +321,7 @@ class HexPlaneField(nn.Module):
         if len(features) < 1:
             features = torch.zeros((0, 1)).to(features.device)
 
-        if torch.isnan(features).any():
-            logger.warning(f"interpolate_ms_features {features.shape} has {torch.isnan(features).sum()} nan")
+        self._check_chunk(normalized, timestamps, features)
 
         return features
 

@@ -46,9 +46,10 @@ def geometry(model, rgb):
 
 
 class T4RuntimeTests(unittest.TestCase):
-    def test_preflight_checks_each_visible_worker_but_training_only_needs_the_first(self):
+    def test_preflight_checks_each_selected_worker_even_on_training_resume(self):
         gpu = SimpleNamespace(name="Tesla T4", major=7, minor=5, total_memory=15360 * 1024**2)
-        with (patch.object(torch.cuda, "is_available", return_value=True),
+        with (patch.dict(os.environ, SPARSECAM4D_TRAIN_GPUS="1"),
+              patch.object(torch.cuda, "is_available", return_value=True),
               patch.object(torch.cuda, "device_count", return_value=2) as count,
               patch.object(torch.cuda, "get_device_properties", return_value=gpu) as props,
               patch.object(torch.cuda, "mem_get_info", side_effect=lambda i: ((14 - 3 * i) * 1024**3, gpu.total_memory))):
@@ -56,7 +57,14 @@ class T4RuntimeTests(unittest.TestCase):
                 runtime.preflight_cuda(training_only=False)
             self.assertEqual(props.call_args_list, [call(0), call(1)])
             runtime.preflight_cuda(training_only=True)
+            os.environ["SPARSECAM4D_TRAIN_GPUS"] = "invalid"
+            with self.assertRaisesRegex(ValueError, "SPARSECAM4D_TRAIN_GPUS"):
+                runtime.preflight_cuda(training_only=True)
+            os.environ["SPARSECAM4D_TRAIN_GPUS"] = "auto"
+            with self.assertRaisesRegex(RuntimeError, "cuda:1"):
+                runtime.preflight_cuda(training_only=True)
             count.return_value = 1
+            self.assertEqual(runtime.training_workers(), 1)
             runtime.preflight_cuda(training_only=False)
             count.return_value = 0
             with self.assertRaisesRegex(RuntimeError, "CUDA_VISIBLE_DEVICES"):

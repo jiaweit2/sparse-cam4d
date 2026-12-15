@@ -10,6 +10,7 @@
 #
 
 import torch
+from functools import lru_cache
 import torch.nn.functional as F
 from torch.autograd import Variable
 from math import exp
@@ -36,14 +37,14 @@ def create_window(window_size, channel):
     window = Variable(_2D_window.expand(channel, 1, window_size, window_size).contiguous())
     return window
 
+@lru_cache(maxsize=8)
+def _ssim_window(window_size, channel, device, dtype):
+    with torch.inference_mode(False):
+        return create_window(window_size, channel).to(device=device, dtype=dtype)
+
 def ssim(img1, img2, window_size=11, size_average=True, mask=None):
     channel = img1.size(-3)
-    window = create_window(window_size, channel)
-
-    if img1.is_cuda:
-        window = window.cuda(img1.get_device())
-    window = window.type_as(img1)
-
+    window = _ssim_window(window_size, channel, img1.device, img1.dtype)
     return _ssim(img1, img2, window, window_size, channel, size_average, mask)
 
 def _ssim(img1, img2, window, window_size, channel, size_average=True, mask=None):

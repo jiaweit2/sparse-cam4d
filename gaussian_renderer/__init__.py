@@ -341,8 +341,10 @@ def differentiable_render_with_hexplane(
 
                 if torch.isnan(means3D).any():
                     logger.warning(f"{viewpoint_camera.image_name}: inputs pts coord {means3D.shape} has {torch.isnan(means3D).any(dim=1).sum()} nan")
-                distort_time = torch.tensor(viewpoint_camera.distort_time * pc.frame_ratio).to(means3D.device).repeat(means3D.shape[0],1)
-                assert distort_time.max().item() < 1.0, distort_time.max().item()
+                distort_time = viewpoint_camera.distort_time * pc.frame_ratio
+                if not distort_time.max().item() < 1.0:
+                    raise ValueError(f"Invalid distortion time: {distort_time}")
+                distort_time = distort_time.to(means3D.device).expand(means3D.shape[0], -1)
                 means3D, scales, rotations, opacity, shs_final, distort_dx, distort_ds, distort_dr, distort_do, distort_dshs = distortion(
                     means3D, scales, rotations, opacity, shs, distort_time)
                 if distort_dx is not None:
@@ -431,12 +433,13 @@ def differentiable_render_with_hexplane(
         time_logger.update(f"{batch_idx} - Render: prefilter 1")
 
     # Rasterize visible Gaussians to image, obtain their radii (on screen).
+    viewmatrix = differentiable_camera.world_view_transform
     rendered_image, radii, depth, alpha, flow, covs_com = rasterizer(
         tanfovx = tanfovx,
         tanfovy = tanfovy,
-        viewmatrix = differentiable_camera.world_view_transform,
-        projmatrix = differentiable_camera.full_proj_transform,
-        campos = differentiable_camera.camera_center,
+        viewmatrix = viewmatrix,
+        projmatrix = viewmatrix @ differentiable_camera.projection_matrix,
+        campos = viewmatrix.inverse()[3, :3],
         means3D = means3D,
         means2D = means2D,
         shs = shs,

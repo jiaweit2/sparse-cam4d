@@ -1,5 +1,6 @@
 import numpy as np
 import torch
+from functools import cached_property
 from utils.graphics_utils import getWorld2View3, getProjectionMatrix, getProjectionMatrixCenterShift
 from kornia import create_meshgrid
 from copy import deepcopy
@@ -107,7 +108,8 @@ class DifferentiableCamera:
     def FoVy(self):
         return 2 * torch.atan(self.height / (2 * self.fl_y))
 
-    @property
+    # Intrinsics are fixed; only q and T participate in pose optimization.
+    @cached_property
     def projection_matrix(self):
         if self.cx > 0:
             return getProjectionMatrixCenterShift(self.znear, self.zfar, self.cx, self.cy, self.fl_x, self.fl_y, self.width, self.height).transpose(0,1).float().to(self.data_device)

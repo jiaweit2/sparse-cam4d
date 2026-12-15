@@ -106,6 +106,8 @@ def main():
         command(sys.executable, "-m", "pip", "install", "--no-deps", "--no-cache-dir",
                 "--target", UV.parents[1], "uv==0.8.22")
     resume = ["--resume"] if scene.exists() else []
+    # Set this in the updated checkout, even when reusing an older standalone launcher.
+    os.environ.setdefault("SPARSECAM4D_TRAIN_GPUS", "auto")
     print(f"{'Resuming' if resume else 'Starting'} {scene}", flush=True)
     os.execv(sys.executable, [sys.executable, "-S", str(ROOT / "run.py"), str(ROOT / "4DGS" / SCENE),
                               "--output", str(scene), *resume])

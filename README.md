@@ -74,11 +74,42 @@ Wan model from the same cache, one at a time to limit host RAM spikes.
 They then refine independent virtual cameras in parallel (IDs 1 and 5 on
 `cuda:0`, 3 and 7 on `cuda:1`). Each view has its own random seed and
 ordered overlapping windows. A worker failure stops the stage. Only after
-both finish does the launcher finalize one scene. VGGT and Gaussian training
-use `cuda:0` alone. **VRAM isn't pooled and speedup isn't guaranteed.**
-The launcher respects `CUDA_VISIBLE_DEVICES`; to use just one GPU, expose
-only its ID or UUID before launching. If a second visible device fails the
-checks, the launcher stops rather than silently switching configurations.
+both finish does the launcher finalize one scene. VGGT uses `cuda:0`.
+
+**4DGS training** on Kaggle also uses both visible T4s by default. One
+sampler supplies the same two views per step, in order, including pairs of
+two real or two generated views. Each T4 renders and backpropagates one
+half-weighted loss concurrently. The primary combines gradients, uses only
+real views for densification, and owns the scene, poses, pruning, checkpoint
+and preview. The second T4 retains a render copy. For the large spherical
+harmonic (SH) tensors the two devices exchange only visible, active-band
+gradients and mirror that Adam group. The trainer checks the mirrored
+coefficients and moments before publishing each save. A worker error or
+mismatch stops training; rerun from the last verified save.
+
+**Single-T4 fallback:** use the same cell with this last line to keep parallel
+Wan refinement but train on one GPU. The checkpoint format is unchanged;
+you can switch either way on resume.
+
+```bash
+SPARSECAM4D_TRAIN_GPUS=1 bash /kaggle/temp/launch-t4.sh --kaggle
+```
+
+With only one visible T4 the default cell already uses it. To restrict
+**all** stages to one GPU, set `CUDA_VISIBLE_DEVICES` to its ID or UUID
+before launching. If a selected GPU fails preflight, the launcher stops
+rather than silently switching. Outside Kaggle, training defaults to one
+T4; set `SPARSECAM4D_TRAIN_GPUS=auto` to opt in to two.
+
+**Hardware check:** look for `Gaussian training: 2 device(s), 2 views per
+step, one scene`. After 10 warmup steps the trainer times 50 more, waits
+for both GPUs, logs `Gaussian throughput` in steps/s and checks for
+`Replica SH coefficients and Adam state match`. It continues training.
+For a short comparison, interrupt after those lines, wait for the process
+to exit, then run with the single-T4 override from the same prepared scene
+and checkpoint. Compare the same training phase: SH growth, distortion,
+densification and PCIe traffic all affect the result. **VRAM isn't pooled
+and speedup isn't guaranteed.** These timings exclude preprocessing.
 
 ## Download models only (optional)
 
@@ -325,9 +356,10 @@ More frames also increase training memory and disk use.
    Additional images are read on demand, not dropped. For large point clouds,
    the trainer recomputes distortion activations during backpropagation in
    chunks of up to 131,072 points. Each render still uses the entire cloud,
-   with two views per optimizer step. Once densification
-   stops (iteration 15,000 or the 600,000-point limit), the trainer skips its
-   extra gradient pass but continues normal backpropagation.
+   with two views per optimizer step. Video training captures real-view
+   point and time gradients during normal backpropagation rather than
+   running a second rasterizer backward. Collection stops at iteration
+   15,000 or while the 600,000-point limit is reached.
    VGGT, Wan and training run in separate processes. This workflow skips
    optional depth/flow losses, RoMa and held-out benchmark evaluation.
    Training logs and optimized poses are under `model/log/` and `model/pose/`.

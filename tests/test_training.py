@@ -18,7 +18,7 @@ from utils.data_utils import SharedCameraDataset
 class TrainingTests(unittest.TestCase):
     def test_chunked_distortion_matches_full_cloud_outputs_and_gradients(self):
         with patch.dict(sys.modules, {"simple_knn._C": Mock()}):
-            from scene.deformation import deform_network
+            from scene.deformation import deform_network, poc_fre
 
         parser = ArgumentParser()
         ModelHiddenParams(parser)
@@ -42,6 +42,22 @@ class TrainingTests(unittest.TestCase):
         sizes = [len(call.args[0]) for call in forward.call_args_list]
         self.assertEqual(sizes[:3], [3, 3, 1])
         self.assertEqual(sorted(sizes[3:]), [1, 3, 3])  # backward recomputes one chunk at a time
+        torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
+
+        # Old renderer repeated the time pair and materialized all positional encodings.
+        def encoded(point, scales, rotations, opacity, shs, times):
+            return model.deformation_net(poc_fre(point, model.pos_poc),
+                                         poc_fre(scales, model.rotation_scaling_poc),
+                                         poc_fre(rotations, model.rotation_scaling_poc),
+                                         opacity, shs, None, times)
+
+        times = times[:1].repeat(len(inputs[0]), 1)
+        expected = run(encoded)
+        times = times[:1].expand_as(times)
+        film = model.deformation_net.film_layer
+        with patch.object(film, "forward", wraps=film.forward) as forward:
+            actual = run(model)
+        self.assertTrue(all(len(call.args[0]) == 1 for call in forward.call_args_list))
         torch.testing.assert_close(actual, expected, rtol=1e-5, atol=1e-5)
 
     def test_compact_cache_covers_both_kinds_of_views_with_a_hard_byte_limit(self):

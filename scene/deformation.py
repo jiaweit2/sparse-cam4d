@@ -78,22 +78,27 @@ class Deformation(nn.Module):
 
     def query_time(self, rays_pts_emb, scales_emb, rotations_emb, time_feature, time_emb):
         #! normalize timestamps, [0,1) -> [-1,1)
+        # A rendered camera has a single (time, view) pair, shared by every point.
+        shared = time_emb.stride(0) == 0 and not time_emb.requires_grad
+        if shared:
+            time_emb = time_emb[:1]
         time_emb = time_emb * 2 - 1
+        grid_time = time_emb.expand(len(rays_pts_emb), -1) if shared else time_emb
 
         if self.no_grid:
-            h = torch.cat([rays_pts_emb[:,:3],time_emb[:,:1]],-1)
+            hidden = torch.cat([rays_pts_emb[:,:3],grid_time[:,:1]],-1)
         else:
             # grid_feature = self.grid(rays_pts_emb[:,:3], time_emb[:,:1])
-            grid_feature = self.grid(rays_pts_emb[:,:3], time_emb)
+            grid_feature = self.grid(rays_pts_emb[:,:3], grid_time)
             if self.grid_pe > 1:
                 grid_feature = poc_fre(grid_feature,self.grid_pe)
-            hidden = torch.cat([grid_feature],-1)
+            hidden = grid_feature
 
         hidden = self.feature_out(hidden)
 
         if self.apply_film_modulate:
             #* FiLM modulate
-            gamma_beta = self.film_layer(time_emb)  # [B, 2W]
+            gamma_beta = self.film_layer(time_emb)
             gamma, beta = gamma_beta.chunk(2, dim=-1)  # [B, W] each
             h_modulated = self.modulation(hidden, gamma, beta)
             return h_modulated
@@ -129,7 +134,6 @@ class Deformation(nn.Module):
             dx = self.pos_deform(hidden) # direct
             if torch.isnan(dx).any():
                 logger.warning(f"{torch.isnan(dx).any(dim=1).sum()} dx has nan")
-            pts = torch.zeros_like(rays_pts_emb[:,:3])
             pts = rays_pts_emb[:,:3]*mask + dx
 
         if self.args.no_ds :
@@ -138,7 +142,6 @@ class Deformation(nn.Module):
             ds = self.scales_deform(hidden)
             if torch.isnan(ds).any():
                 logger.warning(f"{torch.isnan(ds).any(dim=1).sum()} ds has nan")
-            scales = torch.zeros_like(scales_emb[:,:3])
             scales = scales_emb[:,:3]*mask + ds
 
         if self.args.no_dr :
@@ -147,7 +150,6 @@ class Deformation(nn.Module):
             dr = self.rotations_deform(hidden)
             if torch.isnan(dr).any():
                 logger.warning(f"{torch.isnan(dr).any(dim=1).sum()} dr has nan")
-            rotations = torch.zeros_like(rotations_emb[:,:4])
             if self.args.apply_rotation:
                 d_quat = axis_angle_to_quaternion(dr) # mlp output axis-angle instead of delta_quat
                 rotations = batch_quaternion_multiply(rotations_emb[:,:4]*mask, d_quat)
@@ -160,7 +162,6 @@ class Deformation(nn.Module):
             do = self.opacity_deform(hidden)
             if torch.isnan(do).any():
                 logger.warning(f"{torch.isnan(do).any(dim=1).sum()} do has nan")
-            opacity = torch.zeros_like(opacity_emb[:,:1])
             opacity = opacity_emb[:,:1]*mask + do
 
         if self.args.no_dshs:
@@ -169,7 +170,6 @@ class Deformation(nn.Module):
             dshs = self.shs_deform(hidden).reshape([shs_emb.shape[0],16,3])
             if torch.isnan(dshs).any():
                 logger.warning(f"{torch.isnan(dshs).any(dim=1).sum()} dshs has nan")
-            shs = torch.zeros_like(shs_emb)
             shs = shs_emb*mask.unsqueeze(-1) + dshs
 
         return pts, scales, rotations, opacity, shs, dx, ds, dr, do, dshs
@@ -235,12 +235,10 @@ class deform_network(nn.Module):
         points = self.deformation_net(points)
         return points
     def forward_dynamic(self, point, scales=None, rotations=None, opacity=None, shs=None, times_sel=None):
-        point_emb = poc_fre(point,self.pos_poc)
-        scales_emb = poc_fre(scales,self.rotation_scaling_poc)
-        rotations_emb = poc_fre(rotations,self.rotation_scaling_poc)
-        means3D, scales, rotations, opacity, shs, dx, ds, dr, do, dshs = self.deformation_net( point_emb,
-                                                scales_emb,
-                                                rotations_emb,
+        # The field only reads the original xyz, scale and quaternion prefixes.
+        means3D, scales, rotations, opacity, shs, dx, ds, dr, do, dshs = self.deformation_net(point,
+                                                scales,
+                                                rotations,
                                                 opacity,
                                                 shs,
                                                 None,

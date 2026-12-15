@@ -169,9 +169,12 @@ class KaggleTests(unittest.TestCase):
         with (patch.object(sys, "argv", args), patch.object(kaggle, "KAGGLE", self.root),
               patch.object(kaggle, "ROOT", self.repo), patch.object(kaggle, "check_memory"),
               patch.object(kaggle, "command"), patch.object(shutil, "disk_usage") as disk,
-              patch.object(os, "execv") as execute):
+              patch.object(os, "execv") as execute, patch.dict(os.environ)):
+            os.environ.pop("SPARSECAM4D_TRAIN_GPUS", None)
             disk.return_value.free = 100 * kaggle.GB
             kaggle.main()
+            self.assertEqual(os.environ["SPARSECAM4D_TRAIN_GPUS"], "auto")
+            os.environ["SPARSECAM4D_TRAIN_GPUS"] = "1"
             fresh = [sys.executable, "-S", str(self.repo / "run.py"), str(self.repo / "4DGS/cookie_03_toy"),
                      "--output", str(self.scene)]
             execute.assert_called_once_with(sys.executable, fresh)
@@ -189,6 +192,7 @@ class KaggleTests(unittest.TestCase):
             del args[1:]
             kaggle.main()
             self.assertEqual(execute.call_count, 3)
+            self.assertEqual(os.environ["SPARSECAM4D_TRAIN_GPUS"], "1")
             execute.assert_called_with(sys.executable, [*fresh, "--resume"])
 
     def test_disk_checks_include_shared_volume_and_existing_output_budget(self):

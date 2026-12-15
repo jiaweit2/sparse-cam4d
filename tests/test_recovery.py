@@ -7,6 +7,7 @@ from pathlib import Path
 import random
 import sys
 from tempfile import TemporaryDirectory
+from threading import Barrier
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -19,6 +20,7 @@ import torch
 from arguments import ModelHiddenParams, ModelParams, OptimizationParams, PipelineParams
 from preprocess.utils.sfm_utils import store_ply_with_time
 from utils import checkpoints as saves
+from utils.data_utils import EpochAwareStratifiedSampler
 
 
 def cpu_torch():
@@ -111,15 +113,7 @@ class RecoveryTests(unittest.TestCase):
         saves.finish_stage(self.root, saves.PREPARED)
         return args
 
-    def test_native_resume_replays_updates_and_retries_interrupted_live_playback(self):
-        def rasterizer(raster_settings):
-            def rasterize(means3D, means2D, viewmatrix, ts, **kwargs):
-                value = means3D.mean() + means2D.mean() + ts.mean() / 100 + viewmatrix[0, 1] + viewmatrix[3, 1]
-                image = (value + raster_settings.timestamp).expand(3, raster_settings.image_height,
-                                                                     raster_settings.image_width) / 10
-                return image, torch.ones(len(means3D)), None, None, None, None
-            return rasterize
-
+    def cpu_trainer(self, rasterizer):
         extensions = {
             "simple_knn._C": SimpleNamespace(distCUDA2=lambda pts: torch.ones(len(pts))),
             "gaussian_renderer.diff_gaussian_rasterization": SimpleNamespace(
@@ -141,6 +135,152 @@ class RecoveryTests(unittest.TestCase):
         train.args, train.TENSORBOARD_FOUND = args, False
         train.torch = cpu_torch()
         train.PerceptualLoss = Mock()  # Disabled on this fixture; do not download AlexNet.
+        self.enterContext(patch.object(mix_gaussian_model, "torch", train.torch))
+        self.enterContext(patch.object(gaussian_renderer, "torch", train.torch))
+        self.enterContext(patch.object(torch.Tensor, "cuda", lambda self, *a, **kw: self))
+        self.enterContext(patch.object(torch.nn.Module, "cuda", lambda self: self))
+        return train, gaussian_renderer, args
+
+    def test_dual_training_matches_serial_adam_topology_and_cross_device_resume(self):
+        def rasterizer(raster_settings):
+            def rasterize(means3D, means2D, viewmatrix, ts, shs, opacities, **kwargs):
+                # Match native SH support, including invisible rows and inactive bands.
+                frame = round(raster_settings.timestamp * 0.3)
+                radii = (torch.arange(len(ts)) + frame).remainder(3)
+                mask = radii > 0
+                width = (raster_settings.sh_degree + 1) ** 2 * (raster_settings.sh_degree_t + 1)
+                value = (means3D[mask].mean() + means2D[mask].mean() + ts[mask].mean() / 100
+                         + shs[mask, :width].mean() + opacities[mask].mean()
+                         + viewmatrix[0, 1] + viewmatrix[3, 1])
+                image = value.expand(3, raster_settings.image_height, raster_settings.image_width) / 10
+                return image, radii, None, None, None, None
+            return rasterize
+
+        class Perceptual(torch.nn.Module):
+            def forward(self, pred, gt, **kwargs):
+                return (pred - gt).square().mean(1)
+
+        def ordered(sampler):
+            a, b = sampler.real_idxs[0], sampler.real_idxs[-1]
+            c, d = sampler.pseudo_idxs[0], sampler.pseudo_idxs[-1]
+            return iter([a, b, c, a, c, d, b, d][sampler.offset:])
+
+        train, _, args = self.cpu_trainer(rasterizer)
+        train.PerceptualLoss = Mock(side_effect=lambda *a, **kw: Perceptual())
+        args.lambda_lpips, args.lambda_hexplane, args.eval_shfs_4d = 0.2, 1., True
+        args.iterations, args.cam_optim_until_iter, args.densify_until_iter = 8, 5, 7
+        args.sh_increase_interval, args.opacity_reset_interval = 1, 5
+        args.densify_from_iter, args.densification_interval, args.densify_grad_threshold = 1, 4, 0.
+        self.enterContext(patch.object(EpochAwareStratifiedSampler, "__iter__", ordered))
+        self.enterContext(patch.object(saves, "MILESTONES", tuple(range(1, 9))))
+        train.SAVE_EVERY, train.PREVIEW_STEP = 1, 6
+
+        def run(workers, start):
+            train.setup_seed(42)
+            with (patch.object(train, "training_workers", return_value=workers),
+                  patch.object(train, "render_preview") as preview):
+                train.training(args, args, args, [], [], start, True, -1, 4, [0, 1], 3, 1,
+                               True, False, 2, [], [0, 2], [0], args)
+                preview.assert_called_once()
+
+        def read(i):
+            return torch.load(self.model / f"chkpnt{i}.pth", weights_only=True)[0]
+
+        def comparable(state):
+            continuation = state[11]["sparsecam4d"]
+            return (state[:11], state[12:], state[11]["state"],
+                    continuation["poses"], continuation["torch"], continuation["cuda"])
+
+        # Force the original RGB-only autograd.grad path for the reference.
+        args.lambda_depth = 1.  # No depth priors in this scene.
+        run(1, None)
+        expected = [read(i) for i in range(1, 9)]
+        self.assertEqual(len(expected[3][1]), 6)  # split and prune before the optimizer
+        self.assertGreater(expected[4][3][:, 31:].abs().sum().item(), 0)
+        self.assertGreater(expected[1][9].abs().sum().item(), 0)
+        torch.testing.assert_close(expected[1][7:11], expected[2][7:11])  # pseudo-only batch
+        args.lambda_depth = 0.
+        for workers, start in ((2, 1), (1, 3), (2, 0)):
+            with self.subTest(workers=workers):
+                for i in range(start + 1, 9):
+                    (self.model / f"chkpnt{i}.pth").unlink()
+                run(workers, self.model / f"chkpnt{start}.pth" if start else None)
+                for i in range(start + 1, 9):
+                    actual, reference = read(i), expected[i - 1]
+                    self.assertEqual(actual[11]["param_groups"], reference[11]["param_groups"])
+                    for key in ("scene", "sampling", "python", "numpy"):
+                        self.assertEqual(actual[11]["sparsecam4d"][key], reference[11]["sparsecam4d"][key])
+                    torch.testing.assert_close(comparable(actual), comparable(reference), rtol=1e-5, atol=1e-7)
+
+    def test_both_views_run_concurrently_and_worker_failure_cannot_publish(self):
+        train, _, args = self.cpu_trainer(Mock())
+        barrier = Barrier(2, timeout=5)
+        fail_worker = True
+
+        def render(view, camera, model, *unused, batch_idx, **kwargs):
+            barrier.wait()
+            if batch_idx and fail_worker:
+                raise RuntimeError("second render failed")
+            points = torch.ones(3, 3, requires_grad=True)
+            image = (points.mean() + model._t.mean()).expand(3, 17, 19)
+            return dict(render=image, viewspace_points=points, visibility_filter=torch.ones(3, dtype=torch.bool),
+                        radii=torch.ones(3))
+
+        train.SAVE_EVERY = 1
+        with (patch.object(train, "training_workers", return_value=2),
+              patch.object(train, "differentiable_render_with_hexplane", render),
+              self.assertRaisesRegex(RuntimeError, "second render failed")):
+            train.training(args, args, args, [], [], None, True, -1, 4, [0, 1], 3, 1,
+                           True, False, 2, [], [0, 2], [0], args)
+        self.assertFalse(list(self.model.glob("*.pth*")))
+        self.assertFalse((self.model / saves.PREVIEW).exists())
+
+        fail_worker = False
+        after_step = train.DualTraining.after_step
+
+        def corrupt_mirror(dual):
+            after_step(dual)
+            with torch.no_grad():
+                dual.peer._features_rest[0, 0, 0].add_(1.)
+
+        with (patch.object(train, "training_workers", return_value=2),
+              patch.object(train.DualTraining, "after_step", corrupt_mirror),
+              patch.object(train, "differentiable_render_with_hexplane", render),
+              self.assertRaisesRegex(RuntimeError, "SH mismatch: coefficients")):
+            train.training(args, args, args, [], [], None, True, -1, 4, [0, 1], 3, 1,
+                           True, False, 2, [], [0, 2], [0], args)
+        self.assertFalse(list(self.model.glob("*.pth*")))
+
+    def test_only_real_views_contribute_to_visibility_and_per_point_normalization(self):
+        train, _, _ = self.cpu_trainer(Mock())
+
+        def sample(radii, grad=None):
+            grad = torch.tensor(grad) if grad is not None else None
+            radii = torch.tensor(radii)
+            return SimpleNamespace(radii=radii, visible=radii > 0, point_grad=grad,
+                                   time_grad=-grad if grad is not None else None)
+
+        a = sample([4, 1, 0], [1., 2., 0.])
+        b = sample([3, 0, 5], [2., 0., 3.])
+        pseudo = sample([8, 9, 7])
+        self.assertIsNone(train.real_view_stats([pseudo, pseudo], "cpu"))
+        for batch, radii, grads, denom in (([a, b], [4, 1, 5], [3., 4., 6.], 2),
+                                           ([pseudo, a], [4, 1, 0], [2., 4., 0.], 1)):
+            expected = torch.tensor(grads)[:, None]
+            radii = torch.tensor(radii)
+            torch.testing.assert_close(train.real_view_stats(batch, "cpu"),
+                                       (radii > 0, radii, expected, -expected, denom))
+
+    def test_native_resume_replays_updates_and_retries_interrupted_live_playback(self):
+        def rasterizer(raster_settings):
+            def rasterize(means3D, means2D, viewmatrix, ts, **kwargs):
+                value = means3D.mean() + means2D.mean() + ts.mean() / 100 + viewmatrix[0, 1] + viewmatrix[3, 1]
+                image = (value + raster_settings.timestamp).expand(3, raster_settings.image_height,
+                                                                     raster_settings.image_width) / 10
+                return image, torch.ones(len(means3D)), None, None, None, None
+            return rasterize
+
+        train, gaussian_renderer, args = self.cpu_trainer(rasterizer)
         samples, playback = [], []
         movie = self.model / saves.PREVIEW
         interrupt = True
@@ -162,11 +302,7 @@ class RecoveryTests(unittest.TestCase):
         train.differentiable_render_with_hexplane = render
 
         def run(checkpoint=None, short_schedule=True):
-            with (patch.object(mix_gaussian_model, "torch", train.torch),
-                  patch.object(gaussian_renderer, "torch", train.torch),
-                  patch.object(torch.Tensor, "cuda", lambda self, *a, **kw: self),
-                  patch.object(torch.nn.Module, "cuda", lambda self: self),
-                  ExitStack() as stack):
+            with ExitStack() as stack:
                 if short_schedule:
                     stack.enter_context(patch.object(train, "SAVE_EVERY", 2))
                     stack.enter_context(patch.object(train, "PREVIEW_STEP", 4))

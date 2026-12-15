@@ -125,9 +125,17 @@ def check_cuda(device=0):
         raise RuntimeError(f"Free other GPU workloads on cuda:{device} (need at least 13.5 GiB free per T4).")
 
 
+def training_workers():
+    mode = os.environ.get("SPARSECAM4D_TRAIN_GPUS", "1")
+    if mode not in ("1", "auto"):
+        raise ValueError("Set SPARSECAM4D_TRAIN_GPUS to 1 or auto.")
+    return refinement_workers() if mode == "auto" else 1
+
+
 def preflight_cuda(training_only):
-    workers = refinement_workers()
-    for device in range(1 if training_only else workers):
+    visible = refinement_workers()
+    workers = max(training_workers(), 1 if training_only else visible)
+    for device in range(workers):
         check_cuda(device)
 
 
