@@ -69,12 +69,32 @@ more, and accounts for existing files. These are estimates, not measured
 peaks or a guarantee of Kaggle capacity. The scratch cache is disposable;
 it may need downloading again on a new VM.
 
-**What uses both GPUs:** the first two visible T4s each load a resident
-Wan model from the same cache, one at a time to limit host RAM spikes.
+**VGGT projection** uses both visible T4s. `cuda:0` first uses all five
+views at timestamp 0 to estimate the fixed camera rig and build `vggt.ply`.
+The second worker waits for that calibration before loading its own VGGT
+copy from the shared cache. Each worker then estimates fresh depth and
+confidence for its timestamps, keeping all five views together. Both align
+depth to the same rig and write separate projection images and masks.
+
+For Cookie Toy, look for these assignments and a `VGGT cuda:0: fixed rig
+and vggt.ply ready from timestamp 0` message. Each GPU has its own progress
+counter. Timestamp 0 is included in the first worker's count, not repeated.
+
+```text
+VGGT cuda:0: timestamps 0..202 stride 2 (102 groups, 5 cameras each)
+VGGT cuda:1: timestamps 1..203 stride 2 (102 groups, 5 cameras each)
+```
+
+Only after both workers succeed does the launcher write `projected.sha256`
+and advance to Wan. A failed projection restarts from timestamp 0 on resume.
+Already verified projections are reused, including those made on one GPU.
+
+**Wan refinement** starts after VGGT exits. The first two visible T4s each
+load a resident Wan model from the same cache, one at a time to limit host RAM spikes.
 They then refine independent virtual cameras in parallel (IDs 1 and 5 on
 `cuda:0`, 3 and 7 on `cuda:1`). Each view has its own random seed and
 ordered overlapping windows. A worker failure stops the stage. Only after
-both finish does the launcher finalize one scene. VGGT uses `cuda:0`.
+both finish does the launcher finalize one scene.
 
 **4DGS training** on Kaggle also uses both visible T4s by default. One
 sampler supplies the same two views per step, in order, including pairs of
@@ -88,7 +108,7 @@ coefficients and moments before publishing each save. A worker error or
 mismatch stops training; rerun from the last verified save.
 
 **Single-T4 fallback:** use the same cell with this last line to keep parallel
-Wan refinement but train on one GPU. The checkpoint format is unchanged;
+VGGT and Wan preprocessing but train on one GPU. The checkpoint format is unchanged;
 you can switch either way on resume.
 
 ```bash

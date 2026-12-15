@@ -1,4 +1,5 @@
 """CPU integration tests: real video I/O and scene creation, no model downloads."""
+from functools import partial
 import json
 import os
 from pathlib import Path
@@ -20,7 +21,7 @@ import torch
 import download_models as models
 import run
 from preprocess import runtime, views, wan
-from preprocess.views import refine_worker
+from preprocess.views import project_worker, refine_worker
 
 
 def record(path, camera, length=3, rate=6):
@@ -287,7 +288,7 @@ class VideoTests(unittest.TestCase):
         self.assertEqual(stages, ["project", "refine", "train"])
         refiner.assert_called_once_with(device="cuda:0")
         prepare.assert_called_once_with()
-        load.assert_called_once_with()
+        load.assert_called_once_with(device="cuda:0")
         self.assertEqual(predict.call_count, 2)
         for t, call in enumerate(predict.call_args_list):
             np.testing.assert_allclose(call.args[1][:, 0, 0, 1], [80 * t] * 3, atol=6)
@@ -408,6 +409,41 @@ class VideoTests(unittest.TestCase):
             views.camera_poses(np.tile(np.eye(4)[:3], (4, 1, 1)), k)
 
 
+def cpu_project_worker(rank, scene, frames, views_per_gap, size, groups, rig_ready, *, barrier=None, failure=None):
+    """Keep the actual scheduling, calibration, scale alignment, masking and writes."""
+    seen = []
+
+    def predict(model, rgb):
+        t = int(rgb[0, 0, 0, 1])
+        seen.append(t)
+        np.testing.assert_array_equal(rgb[:, 0, 0, 0], np.arange(5))
+        np.testing.assert_array_equal(rgb[:, 0, 0, 1], [t] * 5)
+        if barrier is not None and t in (1, 2):
+            barrier.wait()  # Both workers must be doing inference concurrently.
+        if failure == "calibration" and t == 0:
+            raise KeyboardInterrupt
+        poses, k, depth, confidence = geometry(model, rgb)
+        poses[:, 0, 3] = poses[:, 0, 3] * (t + 1) + 3 * t
+        k[:, 0, 0] *= t + 1
+        depth *= t + 1
+        if failure == "coverage" and t == 1:
+            confidence[:, rgb.shape[1] // 8 + 1:] = 0
+        return poses, k, depth, confidence
+
+    with (patch.object(torch.cuda, "set_device") as select, patch.object(views, "check_cuda") as check,
+          patch.object(views, "load_vggt") as load, patch.object(views, "predict_geometry", predict),
+          patch.object(views, "save_calibration", wraps=views.save_calibration) as save):
+        project_worker(rank, scene, frames, views_per_gap, size, groups, rig_ready)
+        select.assert_called_once_with(rank)
+        check.assert_called_once_with(rank)
+        load.assert_called_once_with(device=f"cuda:{rank}")
+        if rank == 0:
+            save.assert_called_once()
+        else:
+            save.assert_not_called()
+        (scene / f"vggt-{rank}").write_text(json.dumps([os.environ["CUDA_VISIBLE_DEVICES"], seen]))
+
+
 def cpu_worker(rank, scene, groups, frames, load_lock):
     """Run the real worker in a spawned CPU process with only CUDA and inference replaced."""
     generator = torch.Generator()
@@ -427,6 +463,47 @@ def cpu_worker(rank, scene, groups, frames, load_lock):
 
 
 class ProjectionTests(unittest.TestCase):
+    def test_vggt_parallel_projection_failures_resume_and_match_serial_for_uneven_groups(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CUDA_VISIBLE_DEVICES="GPU-b,GPU-a"):
+            scene = Path(tmp).resolve()
+            capture = dict(model=models.WAN_REPO, revision=models.WAN_REVISION, lora=models.LORA_REPO,
+                           lora_revision=models.LORA_REVISION, videos=list(range(5)), frames=5, views_per_gap=1)
+            (scene / "capture.json").write_text(json.dumps(capture))
+            (scene / "images").mkdir()
+            for camera in range(5):
+                for t in range(5):
+                    Image.new("RGB", (32, 16), (camera, t, 42)).save(scene / f"images/cam{camera:02d}_{t:04d}.png")
+            run.finish_stage(scene, run.EXTRACTED)
+
+            def project(workers, **options):
+                with (patch.object(sys, "argv", ["views", "project", str(scene)]),
+                      patch.object(views, "refinement_workers", return_value=workers),
+                      patch.object(views, "project_worker", partial(cpu_project_worker, **options))):
+                    views.main()
+
+            for failure, error in (("calibration", "Interrupted VGGT worker on cuda:0"),
+                                   ("coverage", "Insufficient projection coverage.*time 1")):
+                with self.assertRaisesRegex(torch.multiprocessing.ProcessRaisedException, error):
+                    project(2, failure=failure)
+                self.assertFalse((scene / run.PROJECTED).exists())
+                self.assertEqual(run.resume_scene(scene, capture), ("project", None))
+
+            (scene / views.ANCHOR_FILE).write_text("stale calibration")
+            project(2, barrier=torch.multiprocessing.get_context("spawn").Barrier(2, timeout=20))
+            self.assertEqual(run.resume_scene(scene, capture), ("refine", None))
+            for rank, expected in enumerate(([0, 2, 4], [1, 3])):
+                self.assertEqual(json.loads((scene / f"vggt-{rank}").read_text()), ["GPU-b,GPU-a", expected])
+            digest = (scene / run.PROJECTED).read_text()
+            copies = {p: run.sha256(p) for p in scene.glob("preprocess/*/diffusion/*.png")}
+            self.assertEqual(len(copies), 25)
+            self.assertEqual(len(list(scene.glob("preprocess/*/projected/*.png"))), 20)
+            for path in [*copies, *scene.glob("preprocess/*/projected/*.png"), scene / views.CLOUD_FILE,
+                         scene / views.ANCHOR_FILE, scene / run.PROJECTED]:
+                path.unlink()
+            project(1)
+            self.assertEqual((scene / run.PROJECTED).read_text(), digest)
+            self.assertEqual({p: run.sha256(p) for p in copies}, copies)
+
     def test_two_workers_fail_closed_then_replay_the_same_views_as_one_worker(self):
         poses, k, *_ = geometry(None, np.zeros((5, 8, 8, 3)))
         cameras = views.camera_path(poses, k, (8, 8), (8, 8), 1)
@@ -572,7 +649,9 @@ class ProjectionTests(unittest.TestCase):
             depth[0] = (4 if t == 0 else 2) * scale
             return poses, k, depth, np.ones_like(confidence)
 
-        with (tempfile.TemporaryDirectory() as tmp, patch.object(views, "load_vggt"),
+        with (tempfile.TemporaryDirectory() as tmp, patch.object(views, "load_vggt") as load,
+              patch.object(views, "refinement_workers", return_value=2), patch.object(views, "check_cuda"),
+              patch.object(torch.cuda, "set_device"),
               patch.object(views, "predict_geometry", side_effect=predict)):
             scene = Path(tmp)
             files = {i: [scene / f"{i}_{t}.png" for t in range(2)] for i in range(3)}
@@ -583,6 +662,7 @@ class ProjectionTests(unittest.TestCase):
                         image.putpixel((18, 8), (255, t, 0))
                     image.save(path)
             views.project_scene(scene, files, 1)
+            load.assert_called_once_with(device="cuda:0")  # Only one timestamp follows calibration.
             for t, x in enumerate([14, 10]):
                 path = scene / f"preprocess/time_{t:04d}/projected/frame_00001.png"
                 with Image.open(path) as image:

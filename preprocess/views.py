@@ -172,45 +172,88 @@ def projection_path(scene, t, camera):
     return scene / "preprocess" / f"time_{t:04d}" / "projected" / Path(camera["file_path"]).name
 
 
+def project_timestamp(model, scene, t, paths, size, prediction_size, views_per_gap, cameras):
+    images, inputs = [], []
+    for path in paths:
+        with Image.open(path) as image:
+            if image.size != size or image.mode != "RGB":
+                raise ValueError(f"Inconsistent capture size: {path}")
+            images.append(np.asarray(image))
+            inputs.append(np.asarray(image.resize(prediction_size, Image.Resampling.BICUBIC)))
+    poses, intrinsics, depth, confidence = predict_geometry(model, np.stack(inputs))
+    if t == 0:
+        cameras = camera_path(poses, intrinsics, prediction_size, size, views_per_gap)
+    anchors = [c for c in cameras if c["is_true_image"]]
+    targets = [c for c in cameras if not c["is_true_image"]]
+    scale = depth_scale(anchors, poses)
+    clouds = [unproject(cam, rgb, z * scale, conf)
+              for cam, rgb, z, conf in zip(anchors, images, depth, confidence, strict=True)]
+    points, colors, trusted = (np.concatenate(parts) for parts in zip(*clouds))
+    if t == 0:
+        save_calibration(scene, cameras, points[trusted], colors[trusted])
+    workspace = scene / "preprocess" / f"time_{t:04d}"
+    (workspace / "diffusion").mkdir(parents=True, exist_ok=True)
+    (workspace / "projected").mkdir(exist_ok=True)
+    for path, cam in zip(paths, anchors, strict=True):
+        shutil.copyfile(path, workspace / cam["file_path"])
+    for target in targets:
+        rgba = project(target, points, colors, trusted)
+        coverage = (rgba[..., 3] > 0).mean()
+        if coverage < MIN_COVERAGE:
+            raise ValueError(f"Insufficient projection coverage ({coverage:.1%}) at time {t}, "
+                             f"camera {target['id']}; check calibration and overlap")
+        Image.fromarray(rgba).save(projection_path(scene, t, target))
+    return cameras
+
+
+def project_worker(rank, scene, frames, views_per_gap, size, groups, rig_ready):
+    import torch
+
+    try:
+        timestamps = groups[rank]
+        print(f"VGGT cuda:{rank}: timestamps {timestamps[0]}..{timestamps[-1]} stride {timestamps.step} "
+              f"({len(timestamps)} groups, {len(frames[0])} cameras each)", flush=True)
+        if len(groups) > 1:
+            torch.set_num_threads(1)
+        cameras = None
+        if rank:
+            # Never trust a calibration left over from an interrupted attempt.
+            # This also serializes the two memory-mapped model loads.
+            rig_ready.wait()
+            cameras = json.loads((scene / ANCHOR_FILE).read_text())
+        torch.cuda.set_device(rank)
+        check_cuda(rank)
+        model = load_vggt(device=f"cuda:{rank}")
+        # VGGT uses 14-pixel patches; fit the long edge to 518 without cropping.
+        prediction_size = tuple(max(1, round(37 * dim / max(size))) * 14 for dim in size)
+        for t in tqdm(timestamps, desc=f"VGGT cuda:{rank} projections", position=rank):
+            cameras = project_timestamp(model, scene, t, frames[t], size, prediction_size, views_per_gap, cameras)
+            if t == 0:
+                print("VGGT cuda:0: fixed rig and vggt.ply ready from timestamp 0", flush=True)
+                if rig_ready is not None:
+                    rig_ready.set()
+    except KeyboardInterrupt as error:
+        raise RuntimeError(f"Interrupted VGGT worker on cuda:{rank}") from error
+
+
 def project_scene(scene, files, views_per_gap):
-    model = load_vggt()
-    with Image.open(next(iter(files.values()))[0]) as first:
+    import torch.multiprocessing as mp
+
+    # Only paths cross process boundaries. Each worker decodes one synchronized group at a time.
+    frames = list(zip(*files.values(), strict=True))
+    if not frames:
+        raise ValueError("VGGT needs a synchronized group at timestamp 0")
+    with Image.open(frames[0][0]) as first:
         size = first.size
-    # VGGT uses 14-pixel patches; fit the long edge to 518 without cropping.
-    prediction_size = tuple(max(1, round(37 * dim / max(size))) * 14 for dim in size)
-    frames = zip(*files.values(), strict=True)
-    count = len(next(iter(files.values())))
-    for t, paths in enumerate(tqdm(frames, total=count, desc="VGGT projections")):
-        images, inputs = [], []
-        for path in paths:
-            with Image.open(path) as image:
-                if image.size != size or image.mode != "RGB":
-                    raise ValueError(f"Inconsistent capture size: {path}")
-                images.append(np.asarray(image))
-                inputs.append(np.asarray(image.resize(prediction_size, Image.Resampling.BICUBIC)))
-        poses, intrinsics, depth, confidence = predict_geometry(model, np.stack(inputs))
-        if t == 0:
-            cameras = camera_path(poses, intrinsics, prediction_size, size, views_per_gap)
-            anchors = [c for c in cameras if c["is_true_image"]]
-            targets = [c for c in cameras if not c["is_true_image"]]
-        scale = depth_scale(anchors, poses)
-        clouds = [unproject(cam, rgb, z * scale, conf)
-                  for cam, rgb, z, conf in zip(anchors, images, depth, confidence, strict=True)]
-        points, colors, trusted = (np.concatenate(parts) for parts in zip(*clouds))
-        if t == 0:
-            save_calibration(scene, cameras, points[trusted], colors[trusted])
-        workspace = scene / "preprocess" / f"time_{t:04d}"
-        (workspace / "diffusion").mkdir(parents=True, exist_ok=True)
-        (workspace / "projected").mkdir(exist_ok=True)
-        for path, cam in zip(paths, anchors, strict=True):
-            shutil.copyfile(path, workspace / cam["file_path"])
-        for target in targets:
-            rgba = project(target, points, colors, trusted)
-            coverage = (rgba[..., 3] > 0).mean()
-            if coverage < MIN_COVERAGE:
-                raise ValueError(f"Insufficient projection coverage ({coverage:.1%}) at time {t}, "
-                                 f"camera {target['id']}; check calibration and overlap")
-            Image.fromarray(rgba).save(projection_path(scene, t, target))
+    # Timestamp 0 must run first; a two-frame capture has no parallel work.
+    workers = min(refinement_workers(), max(1, len(frames) - 1))
+    groups = [range(rank, len(frames), workers) for rank in range(workers)]
+    args = (scene, frames, views_per_gap, size, groups)
+    if workers == 1:
+        project_worker(0, *args, None)
+    else:
+        ready = mp.get_context("spawn").Event()
+        mp.spawn(project_worker, args=(*args, ready), nprocs=workers)
 
 
 def read_projection(scene, t, camera):

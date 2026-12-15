@@ -3,7 +3,10 @@
 **For your own videos, use the [T4 Wan2.2 5B quick start](../README.md#train-from-videos-ubuntu-one-tesla-t4)**
 for a single scene or a folder of scenes.
 For the bundled `cookie_03_toy` scene, the [Kaggle cell](../README.md#kaggle-notebooks-cookie-toy-on-one-or-two-t4s)
-splits whole virtual cameras between up to two T4s without splitting temporal windows.
+calibrates the fixed rig once at timestamp 0. Two visible T4s then split
+VGGT projection by even and odd timestamps, always using all five real
+cameras together. Wan splits by virtual camera instead, keeping each
+camera's overlapping temporal windows in order.
 After refinement, the same two GPUs can train one scene concurrently, one
 view per GPU per step. `SPARSECAM4D_TRAIN_GPUS=1` limits only training.
 That workflow uses `views.py` for per-timestamp VGGT projections and `wan.py`
