@@ -130,15 +130,25 @@ before launching. If a selected GPU fails preflight, the launcher stops
 rather than silently switching. Outside Kaggle, training defaults to one
 T4; set `SPARSECAM4D_TRAIN_GPUS=auto` to opt in to two.
 
-**Training memory:** the default `SPARSECAM4D_TRAIN_MEMORY=auto` checks
-each device separately at startup, when the point count changes and every
-500 steps. Look for `Gaussian memory cuda:0` and `cuda:1`. With headroom,
-`full cloud, no recompute` means one distortion forward pass with activations
-kept for backward. Under pressure it uses 262,144- or 131,072-point chunks
-and recomputes activations. These are estimates, not a guarantee against
-OOM. A device can cache up to 2,304 MiB of image data, filled on demand.
-An opaque RGB hit skips PNG decoding, CPU normalization and host transfer;
-the GPU converts the original bytes to FP32. Alpha masks are preserved.
+**Training memory:** the default `SPARSECAM4D_TRAIN_MEMORY=auto` budgets
+each T4 separately. Look for `Gaussian memory cuda:0` and `cuda:1`.
+The trainer checks free VRAM, reusable allocator blocks, recent peaks and
+point count at startup, at timing boundaries, every 100 steps and when the
+cloud size changes. It prioritizes `full cloud, no recompute` (keep
+distortion activations for backward), with room for cloud growth, replica
+updates and saves. Cache capacity depends on remaining headroom and scene
+demand, not a fixed GPU limit. These estimates cannot guarantee a fit.
+
+Each T4 caches views as it samples them. A compact RGB hit skips PNG
+decoding and host transfer; the GPU converts the original bytes to FP32.
+Alpha masks are preserved. After 10 warmup steps, spare capacity beyond
+the RGB working set can hold fixed FP32 targets: SSIM means and variances
+for real views and frozen AlexNet features for generated views. A hit skips
+two convolutions or one LPIPS target pass. Predictions still backpropagate
+normally. These targets never move between GPUs or enter checkpoints.
+Under pressure each device evicts targets before images and can recompute
+distortion in 262,144- or 131,072-point chunks independently. On resume,
+each cache starts empty. The shared CPU RGB cache remains capped at 2.25 GiB.
 
 For the original memory policy (131,072-point chunks, host-only image cache),
 use this last line in the cell. Use it on a subsequent resume if auto mode
@@ -157,8 +167,9 @@ Both modes keep the communication improvements. Check `Gaussian training:
 2 device(s), 2 views per step, one scene` and `Replica SH coefficients and
 Adam state match`. After 10 warmup steps, `Gaussian throughput` reports
 50 steps timed across both GPUs, then per-device PyTorch peak allocated and
-reserved GiB, plus cache usage and hits/misses when enabled. These peaks
-exclude non-PyTorch allocations and aren't whole-job peaks.
+reserved GiB. In `auto`, each line also shows cache used/budget, target
+storage, estimated demand, and RGB, SSIM and LPIPS hits/misses for that
+window. The peaks exclude non-PyTorch allocations and aren't whole-job peaks.
 
 Compare matching **distortion-active** windows such as 3,011–3,060, not
 the initial 11–60 before distortion starts. The trainer continues and
@@ -397,11 +408,11 @@ More frames also increase training memory and disk use.
 4. Write `capture.json`, `images/`, `preprocess/time_*/diffusion/`,
    `sfm_transforms_extend.json` and `train.yaml` under the scene directory.
    Run `train.py` with pose optimization and real/generated supervision.
-   The trainer caches up to 2.25 GiB of decoded RGB bytes in one process,
+   The trainer caches up to 2.25 GiB of decoded RGB bytes in host RAM,
    enough for five real and four virtual views at 832×480 for 210 frames.
    Additional images are read on demand, not dropped. The [training memory
-   policy](#kaggle-notebooks-cookie-toy-on-one-or-two-t4s) adapts GPU image
-   caching and distortion chunking. Each render still uses the entire cloud,
+   policy](#kaggle-notebooks-cookie-toy-on-one-or-two-t4s) adapts image and
+   loss target caching and distortion chunking per GPU. Each render still uses the entire cloud,
    with two views per optimizer step. Video training captures real-view
    point and time gradients during normal backpropagation rather than
    running a second rasterizer backward. Collection stops at iteration

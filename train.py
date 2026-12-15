@@ -272,17 +272,25 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             mode = training_memory_mode()
             logger.info(f"Gaussian training memory: {mode} (configured chunk {hyper.distortion_chunk_size})")
             if mode == "auto":
-                caches = [DeviceImageCache(model.get_xyz.device) for model in models]
+                caches = [DeviceImageCache(
+                    model.get_xyz.device, training_dataset.viewpoint_stack, ssim=bool(opt.lambda_dssim),
+                    lpips=opt.lambda_lpips > 0 and dataset.lpips_net == "alex" and dataset.lpips_spatial)
+                    for model in models]
                 training_dataset.device_caches = caches
                 training_dataloader.pin_memory = False  # Cached batches already contain device tensors.
-        memory_points = None
-        timed_from = first_iter + 9
+        warmup_end = timed_from = first_iter + 9
+
+        def plan_memory(step):
+            for rank, cache in enumerate(caches):
+                adjust_training_memory(models[rank], cache, hyper.distortion_chunk_size, warmup=step < warmup_end)
+                # A topology change can trigger replanning inside a measured window.
+                if not timed_from < step < timed_from + 50:
+                    torch.cuda.reset_peak_memory_stats(rank)
+            return len(gaussians.get_xyz)
+
+        memory_points = plan_memory(first_iter - 1) if caches else None
         stream = batches()
         for iteration in range(first_iter, opt.iterations + 1):
-            if caches and (len(gaussians.get_xyz) != memory_points or iteration % 500 == 1):
-                for model, cache in zip(models, caches, strict=True):
-                    adjust_training_memory(model, cache, hyper.distortion_chunk_size)
-                memory_points = len(gaussians.get_xyz)
             batch_data = next(stream)
             if iteration in switches:
                 set_trainable(iteration, gaussians, training_differentiable_cams, opt, hyper)
@@ -312,6 +320,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             def backward_sample(batch_idx, sample, gaussians, cameras, background, perceptual_loss):
                 nonlocal shared_tv
                 #! Load Data
+                cache = caches[batch_idx % workers] if caches else None
                 gt_image, viewpoint_cam, alpha_mask = sample
                 if not dataset.video_recovery or not gt_image.is_cuda:
                     gt_image = gt_image.cuda(non_blocking=True)
@@ -340,13 +349,12 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 if viewpoint_cam.is_true_image:
                     Ll1 = (1.0 - opt.lambda_dssim) * l1_loss(image, gt_image) # (3, h, w)
                     if opt.lambda_dssim:
-                        Lssim = opt.lambda_dssim * (1.0 - ssim(image, gt_image))
+                        Lssim = opt.lambda_dssim * (1.0 - ssim(image, gt_image, cache=cache, view=viewpoint_cam))
                 else:
                     if opt.lambda_lpips > 0:
-                        if dataset.lpips_decay:
-                            Llpips = lpips_weight(iteration) * perceptual_loss(image[None].float(), gt_image[None].float(), normalize=True, mask=alpha_mask).sum()/alpha_mask.sum()
-                        else:
-                            Llpips = opt.lambda_lpips * perceptual_loss(image[None].float(), gt_image[None].float(), normalize=True, mask=alpha_mask).sum()/alpha_mask.sum()
+                        weight = lpips_weight(iteration) if dataset.lpips_decay else opt.lambda_lpips
+                        Llpips = weight * perceptual_loss(image[None].float(), gt_image[None].float(), normalize=True,
+                                                         mask=alpha_mask, cache=cache, view=viewpoint_cam).sum()/alpha_mask.sum()
                         Llpips *= 0.5
                         Ll1 = 0.02 * (1.0 - opt.lambda_dssim) * l1_loss(image, gt_image, mask=alpha_mask)
                     else:
@@ -572,32 +580,36 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 time_logger.show()
             time_logger.reset()
 
-            if dataset.video_recovery and iteration in (timed_from, timed_from + 50):
+            if not dataset.video_recovery:
+                continue
+            start_window = iteration == timed_from
+            end_window = iteration == timed_from + 50
+            if start_window or end_window:
                 for rank in range(workers):
                     torch.cuda.synchronize(rank)
-                if iteration == timed_from:
+            if end_window:
+                rate = 50 / (perf_counter() - start)
+                logger.info(f"Gaussian throughput ({workers} device(s), steps {timed_from + 1}-{iteration}, "
+                            f"{len(gaussians.get_xyz)} points): {rate:.2f} steps/s")
+                for rank in range(workers):
+                    peak = torch.cuda.max_memory_allocated(rank) / 1024**3
+                    reserved = torch.cuda.max_memory_reserved(rank) / 1024**3
+                    details = f", {caches[rank].report(*cache_start[rank])}" if caches else ""
+                    logger.info(f"cuda:{rank} PyTorch peak {peak:.2f} GiB allocated, {reserved:.2f} GiB reserved{details}")
+                if dual and timed_from == warmup_end:
+                    dual.verify()
+                    logger.info("Replica SH coefficients and Adam state match")
+            if caches and (start_window or end_window or iteration % 100 == 0
+                           or len(gaussians.get_xyz) != memory_points):
+                memory_points = plan_memory(iteration)
+            if start_window:
+                if not caches:
                     for rank in range(workers):
                         torch.cuda.reset_peak_memory_stats(rank)
-                    cache_start = [(c.hits, c.misses) for c in caches]
-                    start = perf_counter()
-                else:
-                    rate = 50 / (perf_counter() - start)
-                    logger.info(f"Gaussian throughput ({workers} device(s), steps {timed_from + 1}-{iteration}, "
-                                f"{len(gaussians.get_xyz)} points): {rate:.2f} steps/s")
-                    for rank in range(workers):
-                        peak = torch.cuda.max_memory_allocated(rank) / 1024**3
-                        reserved = torch.cuda.max_memory_reserved(rank) / 1024**3
-                        details = ""
-                        if caches:
-                            cache = caches[rank]
-                            hits, misses = cache_start[rank]
-                            hits, misses = cache.hits - hits, cache.misses - misses
-                            details = f", cache {cache.used // 1024**2} MiB, {hits} hits/{misses} misses"
-                        logger.info(f"cuda:{rank} PyTorch peak {peak:.2f} GiB allocated, {reserved:.2f} GiB reserved{details}")
-                    if dual and timed_from == first_iter + 9:
-                        dual.verify()
-                        logger.info("Replica SH coefficients and Adam state match")
-                    timed_from = (iteration // 1000 + 1) * 1000 + 10
+                cache_start = [(c.hits.copy(), c.misses.copy()) for c in caches]
+                start = perf_counter()
+            elif end_window:
+                timed_from = (iteration // 1000 + 1) * 1000 + 10
 
     if not dataset.video_recovery:
         scene.save(gaussians, opt.iterations)

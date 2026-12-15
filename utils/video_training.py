@@ -6,38 +6,48 @@ import torch
 from loguru import logger
 
 
-def training_memory_plan(points, available, original_chunk):
+def training_memory_plan(points, available, original_chunk, demand, peak_workspace=0):
     """Budget the generated FP32 video field, not arbitrary benchmark networks."""
-    # Leave room for the rasterizer, Adam/topology changes and allocator fragmentation.
+    # Allow for rasterization, Adam, topology/replica changes and checkpoint spikes.
     # 10 KiB per point allows for the two HexPlane scales, 128-wide MLP and backward.
+    per_point = 10 * 1024
     budget = available - 5 * 1024**3
     # One split can carry the cloud past the 600k densification threshold.
     # Reserve extra workspace for that growth rather than assuming a hard cap.
-    budget -= max(0, points - 600_000) * 10 * 1024
+    budget -= max(0, points - 600_000) * per_point
     if budget < 0 or not original_chunk:
         return original_chunk, 0
-    if points * 10 * 1024 <= budget:
+    if max(points * per_point, peak_workspace) <= budget:
         chunk = 0  # Full cloud: keep activations for backward.
-    elif 2 * original_chunk * 10 * 1024 <= budget:
+    elif 2 * original_chunk * per_point <= budget:
         chunk = 2 * original_chunk
     else:
         return original_chunk, 0
-    remaining = budget - (chunk or points) * 10 * 1024
+    remaining = max(0, budget - max((chunk or points) * per_point, peak_workspace))
     block = 128 * 1024**2
-    return chunk, min(2304 * 1024**2, remaining // block * block)
+    return chunk, min(demand, remaining // block * block)
 
 
-def adjust_training_memory(model, cache, original_chunk):
+def adjust_training_memory(model, cache, original_chunk, *, warmup=False):
     device = cache.device
-    free, _ = torch.cuda.mem_get_info(device)
-    # Driver free excludes our allocator's reusable blocks and the evictable cache.
-    available = free + torch.cuda.memory_reserved(device) - torch.cuda.memory_allocated(device) + cache.used
+    free, total = torch.cuda.mem_get_info(device)
+    stats = torch.cuda.memory_stats(device)
+    # Driver free excludes reserved memory. Don't count pending frees or split
+    # fragments as reusable, and add back only live, evictable cache storage.
+    allocated = stats["allocated_bytes.all.current"]
+    active = max(stats["active_bytes.all.current"], allocated)
+    idle = max(0, stats["reserved_bytes.all.current"] - active - stats["inactive_split_bytes.all.current"])
+    available = min(free + idle, total - active) + min(allocated, cache.used)
+    peak = max(stats["active_bytes.all.peak"], stats["allocated_bytes.all.peak"])
+    workspace = 0 if warmup else max(0, peak - active)
     points = len(model.get_xyz)
-    chunk, limit = training_memory_plan(points, available, original_chunk)
+    demand = cache.rgb_demand if warmup else cache.demand
+    chunk, limit = training_memory_plan(points, available, original_chunk, demand, workspace)
     fields = model._distortion_list
-    if fields and (chunk != fields[0].chunk_size or limit != cache.limit):
+    if warmup or limit != cache.limit or (fields and chunk != fields[0].chunk_size):
         mode = f"recompute in chunks of {chunk}" if chunk else "full cloud, no recompute"
-        logger.info(f"Gaussian memory {device}: {points} points, {mode}, image cache <= {limit // 1024**2} MiB")
+        logger.info(f"Gaussian memory {device}: {points} points, {mode}, cache budget {limit // 1024**2} MiB "
+                    f"of {cache.demand // 1024**2} MiB useful, {available / 1024**3:.2f} GiB usable")
     cache.resize(limit)
     for field in fields:
         field.chunk_size = chunk

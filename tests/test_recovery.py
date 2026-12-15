@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, call, patch
 
+import lpips
 import numpy as np
 from PIL import Image
 import torch
@@ -19,7 +20,8 @@ import torch
 from arguments import ModelHiddenParams, ModelParams, OptimizationParams, PipelineParams
 from preprocess.utils.sfm_utils import store_ply_with_time
 from utils import checkpoints as saves
-from utils.data_utils import EpochAwareStratifiedSampler
+from utils.data_utils import DeviceImageCache, EpochAwareStratifiedSampler
+from utils.loss_utils import PerceptualLoss
 
 
 def cpu_torch():
@@ -137,8 +139,10 @@ class RecoveryTests(unittest.TestCase):
         self.enterContext(patch.object(mix_gaussian_model, "torch", train.torch))
         self.enterContext(patch.object(gaussian_renderer, "torch", train.torch))
         self.memory = self.enterContext(patch.object(torch.cuda, "mem_get_info", return_value=(13 * 1024**3, 15 * 1024**3)))
-        self.enterContext(patch.object(torch.cuda, "memory_allocated", return_value=0))
-        self.enterContext(patch.object(torch.cuda, "memory_reserved", return_value=0))
+        self.enterContext(patch.object(torch.cuda, "memory_stats", return_value={
+            "allocated_bytes.all.current": 0, "active_bytes.all.current": 0,
+            "allocated_bytes.all.peak": 0, "active_bytes.all.peak": 0,
+            "reserved_bytes.all.current": 0, "inactive_split_bytes.all.current": 0}))
         self.enterContext(patch.object(torch.Tensor, "cuda", lambda self, *a, **kw: self))
         self.enterContext(patch.object(torch.nn.Module, "cuda", lambda self: self))
         return train, gaussian_renderer, args
@@ -278,6 +282,60 @@ class RecoveryTests(unittest.TestCase):
                            True, False, 2, [], [0, 2], [0], args)
         self.assertFalse(list(self.model.glob("*.pth*")))
 
+    def test_warm_dual_targets_follow_sample_slots_and_match_cold_resume(self):
+        def rasterizer(raster_settings):
+            def rasterize(means3D, means2D, ts, shs, **kwargs):
+                value = means3D.mean() + means2D.mean() + ts.mean() / 100 + shs[:, :1].mean()
+                image = value.expand(3, raster_settings.image_height, raster_settings.image_width) / 10
+                return image, torch.ones(len(ts)), None, None, None, None
+            return rasterize
+
+        def ordered(sampler):
+            a, b = sampler.real_idxs[0], sampler.real_idxs[-1]
+            c, d = sampler.pseudo_idxs[0], sampler.pseudo_idxs[-1]
+            return iter([a, c, d, b, a, b, d, c][sampler.offset:])
+
+        train, _, args = self.cpu_trainer(rasterizer)
+        args.iterations, args.resolution = 24, 64
+        args.lambda_dssim, args.lambda_lpips, args.densify_until_iter = 0.2, 0.2, 30
+        net = lpips.LPIPS(net="alex", spatial=True, pnet_rand=True, verbose=False)
+        with patch.object(lpips, "LPIPS", return_value=net):
+            train.PerceptualLoss.return_value = PerceptualLoss(device="cpu", spatial=True)
+        caches = []
+
+        def create_cache(*args, **kwargs):
+            cache = DeviceImageCache(*args, **kwargs)
+            caches.append(cache)
+            return cache
+
+        def run(workers, checkpoint=None):
+            caches.clear()
+            with patch.object(train, "training_workers", return_value=workers):
+                train.training(args, args, args, [], [], checkpoint, True, -1, 4, [0, 1], 3, 1,
+                               True, False, 2, [], [0, 2], [0], args)
+            return torch.load(self.model / "chkpnt24.pth", weights_only=True)[0]
+
+        with (patch.object(train, "DeviceImageCache", create_cache), patch.object(train, "SAVE_EVERY", 8),
+              patch.object(saves, "MILESTONES", (16, 24)), patch.object(EpochAwareStratifiedSampler, "__iter__", ordered)):
+            expected = run(2)
+            left, right = caches
+            self.assertTrue(left.entries.keys().isdisjoint(right.entries))
+            for cache in caches:
+                self.assertEqual({(path, size) for _, path, size in cache.targets}, cache.entries.keys())
+                self.assertGreater(cache.hits["SSIM"], 0)
+                self.assertGreater(cache.hits["LPIPS"], 0)
+            for workers in (2, 1):
+                (self.model / "chkpnt24.pth").unlink()
+                resumed = run(workers, self.model / "chkpnt16.pth")
+                self.assertEqual(len(caches), workers)
+                for cache in caches:
+                    for kind in ("RGB", "SSIM", "LPIPS"):
+                        self.assertGreater(cache.misses[kind], 0)
+                    self.assertEqual(cache.target_used, 0)  # Eight steps left: still warming up.
+                torch.testing.assert_close(resumed[:11], expected[:11], rtol=0, atol=0)
+                torch.testing.assert_close(resumed[11]["state"], expected[11]["state"], rtol=0, atol=0)
+                torch.testing.assert_close(resumed[12:], expected[12:], rtol=0, atol=0)
+
     def test_active_phase_resume_times_both_devices_without_per_step_memory_queries(self):
         def rasterizer(raster_settings):
             def rasterize(means3D, means2D, ts, **kwargs):
@@ -286,7 +344,7 @@ class RecoveryTests(unittest.TestCase):
             return rasterize
 
         train, _, args = self.cpu_trainer(rasterizer)
-        args.iterations, args.lambda_dssim = 1, 0
+        args.iterations, args.lambda_dssim = 1, 0.2
         with patch.object(train, "SAVE_EVERY", 1), patch.object(saves, "MILESTONES", (1,)):
             train.training(args, args, args, [], [], None, True, -1, 4, [0, 1], 3, 1,
                            True, False, 2, [], [0, 2], [0], args)
@@ -298,22 +356,30 @@ class RecoveryTests(unittest.TestCase):
         torch.save((state, 3000), cursor)
         args.iterations, args.distortion_optim_from_iter, args.densify_until_iter = 3060, 1000, 15000
         cuda = train.torch.cuda
+        cuda.reset_peak_memory_stats.reset_mock()
         cuda.max_memory_allocated.side_effect = lambda i: (3 + i) * 1024**3
         cuda.max_memory_reserved.return_value = 6 * 1024**3
         self.memory.reset_mock()
+
+        def ordered(sampler):
+            return iter(([sampler.real_idxs[0], sampler.pseudo_idxs[0]] * 4)[sampler.offset:])
+
         with (patch.object(train, "training_workers", return_value=2),
+              patch.object(EpochAwareStratifiedSampler, "__iter__", ordered),
               patch.object(train, "perf_counter", side_effect=[100., 110.]),
               patch.object(train.logger, "info") as info):
             train.training(args, args, args, [], [], cursor, True, -1, 4, [0, 1], 3, 1,
                            True, False, 2, [], [0, 2], [0], args)
-        self.assertEqual(self.memory.call_count, 2)
+        self.assertEqual(self.memory.call_count, 6)  # Each device at startup, after warmup and after timing.
         self.assertEqual(cuda.synchronize.call_args_list, [call(0), call(1)] * 2)
-        self.assertEqual(cuda.reset_peak_memory_stats.call_args_list, [call(0), call(1)])
+        self.assertEqual(cuda.reset_peak_memory_stats.call_args_list, [call(0), call(1)] * 3)
         messages = "\n".join(c.args[0] for c in info.call_args_list)
         self.assertIn("steps 3011-3060, 3 points): 5.00 steps/s", messages)
         for rank in (0, 1):
             self.assertIn(f"cuda:{rank} PyTorch peak {3 + rank}.00 GiB allocated, 6.00 GiB reserved", messages)
-        self.assertEqual(messages.count(" hits/"), 2)
+        self.assertIn("RGB 50 hits/0 misses, SSIM 49 hits/1 misses, LPIPS 0 hits/0 misses", messages)
+        self.assertIn("RGB 50 hits/0 misses, SSIM 0 hits/0 misses, LPIPS 0 hits/0 misses", messages)
+        self.assertEqual(messages.count("demand "), 2)
 
     def test_only_real_views_contribute_to_visibility_and_per_point_normalization(self):
         train, _, _ = self.cpu_trainer(Mock())
