@@ -170,8 +170,10 @@ active optimizer state and still-needed growth buffers go to the GPU;
 frozen moments stay on CPU without a round trip through VRAM.
 
 In dual mode each view has **one persistent cache owner** for both RGB
-and loss targets. The other T4 can still sample that view in its original
-batch slot: it loads a temporary copy without requiring GPU peer access.
+and loss targets. If both sampled views belong to the opposite T4, `auto`
+swaps which GPU renders each one. Same-owner pairs keep their original
+assignment and one GPU uses a temporary copy from the host. This rule
+also works with prefetch off and never changes the sampler or pair order.
 With one T4 the whole scene is eligible. A compact RGB hit skips PNG
 decoding and host transfer; the GPU converts the original bytes to FP32.
 Alpha masks are preserved. After 10 warmup steps, spare capacity beyond

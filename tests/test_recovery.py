@@ -250,9 +250,13 @@ class RecoveryTests(unittest.TestCase):
                 return (pred - gt).square().mean(1)
 
         def ordered(sampler):
-            a, b = sampler.real_idxs[0], sampler.real_idxs[-1]
-            c, d = sampler.pseudo_idxs[0], sampler.pseudo_idxs[-1]
-            return iter([a, b, c, a, c, d, b, c][sampler.offset:])
+            path = lambda i: sampler.data_source.viewpoint_stack[i].image_path
+            a, b = sorted(sampler.real_idxs, key=path)[:2]
+            c, d = sorted(sampler.pseudo_idxs, key=path)[:2]
+            # Reverse ownership for every pair kind, then use the normal orientation.
+            order = [b, a, d, a, d, c, b, c] if not sampler.epoch else [a, b, c, b, c, d, a, d]
+            sampler.order = order[sampler.offset:]
+            return iter(sampler.order)
 
         train, _, args = self.cpu_trainer(rasterizer)
         train.PerceptualLoss = Mock(side_effect=lambda *a, **kw: Perceptual())
@@ -276,7 +280,7 @@ class RecoveryTests(unittest.TestCase):
                 return regulation(model, *weights)
 
             def report(writer, iteration, loss, *args):
-                metrics.append((loss, args[-1]["Ltv"], args[-1]["Lhexplane"]))
+                metrics.append((loss, args[-1]))
 
             self.memory.reset_mock()
             with (patch.object(train, "training_workers", return_value=workers),
@@ -397,7 +401,8 @@ class RecoveryTests(unittest.TestCase):
             path = lambda i: sampler.data_source.viewpoint_stack[i].image_path
             a, b = sorted(sampler.real_idxs, key=path)[:2]
             c, d = sorted(sampler.pseudo_idxs, key=path)[:2]
-            return iter([a, d, c, b, b, a, d, c][sampler.offset:])
+            sampler.order = [a, d, c, b, b, a, d, c][sampler.offset:]
+            return iter(sampler.order)
 
         train, _, args = self.cpu_trainer(rasterizer)
         args.iterations, args.resolution = 24, 64
@@ -427,14 +432,17 @@ class RecoveryTests(unittest.TestCase):
             self.assertTrue(left.targets.keys().isdisjoint(right.targets))
             self.assertEqual(len(left.entries) + len(right.entries), 4)
             for cache in caches:
+                self.assertEqual((cache.hits["RGB"], cache.misses["RGB"]), (22, 2))
                 self.assertEqual({(path, size) for _, path, size in cache.targets}, cache.entries.keys())
-                self.assertGreater(cache.hits["SSIM"], 0)
-                self.assertGreater(cache.hits["LPIPS"], 0)
+                # Each GPU renders seven real and seven generated views after warmup.
+                self.assertEqual((cache.hits["SSIM"], cache.hits["LPIPS"]), (6, 6))
             for workers in (2, 1):
                 (self.model / "chkpnt24.pth").unlink()
-                resumed = run(workers, self.model / "chkpnt16.pth")
+                with patch.dict(os.environ, SPARSECAM4D_PREFETCH="0"):
+                    resumed = run(workers, self.model / "chkpnt16.pth")
                 self.assertEqual(len(caches), workers)
                 for cache in caches:
+                    self.assertEqual(cache.misses["RGB"], 4 // workers)
                     for kind in ("RGB", "SSIM", "LPIPS"):
                         self.assertGreater(cache.misses[kind], 0)
                     self.assertEqual(cache.target_used, 0)  # Eight steps left: still warming up.

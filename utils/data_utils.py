@@ -61,8 +61,7 @@ class DeviceImageCache:
 
     def __init__(self, device, views, *, ssim=False, lpips=False, rank=0, workers=1):
         unique = {(v.image_path, v.resolution): v.is_true_image for v in views if v.meta_only}
-        # Stable ownership, independent of the shuffled training order. Balance
-        # each loss kind separately, without moving samples between batch slots.
+        # Stable ownership, independent of the shuffled training order.
         self.owned = set()
         for real in (True, False):
             keys = sorted((k for k, kind in unique.items() if bool(kind) == real), key=lambda k: (str(k[0]), k[1]))
@@ -206,12 +205,25 @@ class SharedCameraDataset(Dataset):
 
         self.true_viewpoint_idx = [idx for idx, v in enumerate(self.viewpoint_stack) if v.is_true_image]
 
+    def swap_for_cache(self, first, second):
+        if len(self.device_caches) != 2 or not (first.meta_only and second.meta_only):
+            return False
+        left, right = self.device_caches
+        a, b = (first.image_path, first.resolution), (second.image_path, second.resolution)
+        # Only the owner can hold a hit. Use ownership, not changing residency,
+        # so staging, consumption and cold replay agree even after eviction.
+        return (a in right.owned) + (b in left.owned) > (a in left.owned) + (b in right.owned)
+
+    def _slots(self, indices):
+        if len(indices) == 2 and self.swap_for_cache(self.viewpoint_stack[indices[0]], self.viewpoint_stack[indices[1]]):
+            return zip((1, 0), indices)
+        return enumerate(indices)
+
     def __getitems__(self, indices):
-        # The sampler may put either kind of camera in either slot. Check that
-        # slot's device before decoding, normalizing, pinning or transferring.
+        # Keep the samples in logical order regardless of device placement.
         if self.device_caches:
             return [self.device_caches[i % len(self.device_caches)].sample(self, idx)
-                    for i, idx in enumerate(indices)]
+                    for i, idx in self._slots(indices)]
         return [self[idx] for idx in indices]
 
     def __getitem__(self, index):
@@ -244,7 +256,7 @@ class SharedCameraDataset(Dataset):
         # Inspect and mutate caches only on the training thread. A miss can
         # share a CPU decode but is staged separately for each requesting GPU.
         self.prefetched.clear()
-        for slot, index in enumerate(indices):
+        for slot, index in self._slots(indices):
             view = self.viewpoint_stack[index]
             if not view.meta_only:
                 continue

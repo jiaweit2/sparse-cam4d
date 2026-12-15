@@ -128,10 +128,18 @@ class TrainingTests(unittest.TestCase):
                 data.prefetch([0, 1], pool)
                 self.assertFalse(left.staged or right.staged)
                 data.prefetch([1, 0], pool)
+                self.assertFalse(left.staged or right.staged)  # Reversed pair still hits both owners.
+                self.assertEqual([x[1] for x in data.__getitems__([1, 0])], [views[1], views[0]])
+                for cache in (left, right):
+                    cache.resize(0)
+                    cache.resize(cache.demand)
+                data.prefetch([1, 0], pool)
+                self.assertEqual(set(left.staged), {(views[0].image_path, views[0].resolution)})
+                self.assertEqual(set(right.staged), {(views[1].image_path, views[1].resolution)})
                 right.resize(0)
-                data.__getitems__([1, 0])
+                self.assertEqual([x[1] for x in data.__getitems__([1, 0])], [views[1], views[0]])
                 self.assertTrue(all(s.stage.call_args.args[0] is not None for s in streams))
-                self.assertFalse(right.entries or right.staged)
+                self.assertFalse(right.entries or right.staged or left.staged)
                 data.prefetch([0, 1], pool)
                 self.assertFalse(right.staged)  # CPU-only read-ahead under pressure.
             right.resize(right.demand)
@@ -139,6 +147,26 @@ class TrainingTests(unittest.TestCase):
             data.prefetch([0, 1], pool)
             with self.assertRaisesRegex(RuntimeError, "transfer failed"):
                 data.__getitems__([0, 1])
+
+    def test_owner_assignment_improves_same_replay_without_reordering_or_prefetch(self):
+        views = [SimpleNamespace(image_path=i, resolution=(1, 1), meta_only=True, is_true_image=i < 2)
+                 for i in range(4)]
+        data = SharedCameraDataset(views, False, None, None, rgb_cache_mib=1)
+        for i in range(4):
+            data.rgb_cache[i, (1, 1)] = torch.full((3, 1, 1), i, dtype=torch.uint8)
+        pairs = [(0, 1), (2, 3), (1, 0), (3, 2), (1, 2), (3, 0), (0, 2), (3, 1)]
+        for assigned, expected in ((False, 2), (True, 10)):
+            caches = data.device_caches = [DeviceImageCache("cpu", views, rank=i, workers=2) for i in range(2)]
+            for cache in caches:
+                cache.resize(cache.demand)
+            for i, j in pairs[-2:]:
+                self.assertFalse(data.swap_for_cache(views[i], views[j]))  # Same owner: don't swap.
+            for pair in pairs:
+                batch = (data.__getitems__(pair) if assigned else
+                         [cache.sample(data, index) for cache, index in zip(caches, pair)])
+                self.assertEqual(tuple(view.image_path for _, view, _ in batch), pair)
+            self.assertEqual(sum(c.hits["RGB"] for c in caches), expected)
+            self.assertEqual(sum(c.misses["RGB"] for c in caches), 2 * len(pairs) - expected)
 
     def test_image_transfer_orders_pinned_copies_and_handles_staging_oom(self):
         view = SimpleNamespace(image_path="cached", resolution=(2, 2), meta_only=True, is_true_image=True)

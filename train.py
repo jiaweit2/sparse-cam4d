@@ -333,6 +333,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             time_logger.update('before_batch_iter')
             regularize = (opt.lambda_hexplane > 0 and len(gaussians._distortion_list) > 0
                           and iteration > hyper.distortion_optim_from_iter)
+            swapped = dual and training_dataset.swap_for_cache(batch_data[0][1], batch_data[1][1])
             shared_count = sum(not view.is_true_image for _, view, _ in batch_data) if dual and regularize else 0
             shared_tv = None
 
@@ -385,6 +386,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 time_logger.update(f"{batch_idx} - rgb loss")
 
                 #* Distortion Field Loss *#
+                batch_tv = None
                 tv_loss = loss.new_zeros(())
                 Lhexplane = loss.new_zeros(())
                 if regularize and ((shared_count and batch_idx == 0) or (not dual and not viewpoint_cam.is_true_image)):
@@ -395,10 +397,12 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                     else:
                         tv_loss = frozen_tv
                     if shared_count:
-                        # This penalty is independent of the camera. Keep its graph
-                        # on the owner, even when only the second view is generated.
                         shared_tv = tv_loss.detach()
                         tv_loss = tv_loss * shared_count
+                        if swapped:
+                            # The primary now renders the reported sample. Keep
+                            # its scene-wide penalty out of the per-view metric.
+                            batch_tv, tv_loss = tv_loss, loss.new_zeros(())
                 if regularize and not viewpoint_cam.is_true_image:
                     #* Hexplane TV Loss (Canonical) *#
                     if hyper.zero_canonical_weight > 0:
@@ -492,6 +496,9 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
                 #! Batched Loss Backward
                 loss = loss / batch_size
+                sample_loss = loss.detach()
+                if batch_tv is not None:
+                    loss = loss + batch_tv / batch_size
                 try:
                     loss.backward()
                 finally:
@@ -505,11 +512,13 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 losses = {"Ll1": Ll1.detach(), "Lssim": Lssim.detach(), "Llpips": Llpips.detach(),
                           "Lhexplane": Lhexplane.detach(), "Ltv": tv_loss.detach(), "Lpose": Lpose.detach(),
                           "Ldepth": Ldepth.detach()}
-                return SampleResult(loss.detach(), losses, image.detach(), gt_image, visibility_filter, radii,
+                return SampleResult(sample_loss, losses, image.detach(), gt_image, visibility_filter, radii,
                                     viewspace_point_tensor, point_grad, t_grad)
 
             if dual:
-                results = dual.backward(backward_sample, batch_data)
+                results = dual.backward(backward_sample, batch_data[::-1] if swapped else batch_data)
+                if swapped:
+                    results = results[::-1]
             else:
                 results = [backward_sample(i, sample, gaussians, training_differentiable_cams, background, perceptual_loss)
                            for i, sample in enumerate(batch_data)]
@@ -526,6 +535,9 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
             with torch.no_grad():
                 metrics = torch.stack((loss, loss_dict["Ll1"], loss_dict["Llpips"]))
+                if swapped:
+                    # Keep the running average on the usual second device.
+                    metrics = metrics.to(dual.device, non_blocking=True)
                 ema = 0.4 * metrics if ema is None else 0.4 * metrics + 0.6 * ema
 
                 if iteration % 10 == 0:
