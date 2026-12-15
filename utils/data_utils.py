@@ -1,6 +1,7 @@
 from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager, nullcontext
+from contextlib import closing, contextmanager, nullcontext
+from dataclasses import dataclass
 from itertools import islice
 
 import torch
@@ -27,10 +28,47 @@ def storage_bytes(tensors):
                 for t in tensors if t is not None}.values())
 
 
+@dataclass
+class _ReadAhead:
+    host: tuple
+    uploaded: tuple | None = None
+    ready: torch.cuda.Event | None = None
+    failed: bool = False
+
+
+def _pin(tensor):
+    # Non-dense RGB/alpha slices can have a much larger storage span than nbytes.
+    if tensor.dtype != torch.uint8:
+        tensor = tensor.contiguous()
+    try:
+        return tensor.pin_memory()
+    except RuntimeError as error:
+        # cudaHostAlloc can report OOM as a plain CUDA runtime error.
+        if isinstance(error, torch.cuda.OutOfMemoryError) or "out of memory" in str(error).lower():
+            raise torch.cuda.OutOfMemoryError(str(error)) from error
+        raise
+
+
+def _read_ahead(dataset, view, cached, stream, budget):
+    # Workers own only their result. Cache admission/eviction stays on the trainer.
+    host = (cached, None) if cached is not None else dataset.decode_image(view, True)
+    if stream is None or sum(t.nbytes for t in host if t is not None) > budget:
+        return _ReadAhead(host)
+    try:
+        with torch.cuda.stream(stream):
+            # Torch's pinned allocator defers reuse until the asynchronous copy finishes.
+            uploaded = tuple(_pin(t).to(stream.device, non_blocking=True) if t is not None else None
+                             for t in host)
+            return _ReadAhead(host, uploaded, stream.record_event())
+    except torch.cuda.OutOfMemoryError as error:
+        logger.warning(f"Next-batch transfer ran out of memory; reverting to on-demand uploads: {error}")
+        return _ReadAhead(host, failed=True)
+
+
 class DeviceImageCache:
     """One device's immutable RGB and loss targets, populated by normal training."""
 
-    def __init__(self, device, views, *, ssim=False, lpips=False, concurrent=False):
+    def __init__(self, device, views, *, ssim=False, lpips=False, concurrent=False, prefetch=False):
         unique = {(v.image_path, v.resolution): v.is_true_image for v in views if v.meta_only}
         self.rgb_demand = sum(3 * w * h for _, (w, h) in unique)
         self.target_sizes = {}
@@ -47,6 +85,12 @@ class DeviceImageCache:
         self.limit = self.used = self.target_used = 0
         self.opaque = torch.ones((), device=device)
         self.device = self.opaque.device
+        self.phase = None
+        self.points = self.workspace = 0
+        self.prefetch = prefetch and self.device.type == "cuda"
+        self.transfer_budget = 0
+        self.transfer_failed = False
+        self.copy_stream = None
         self.concurrent = concurrent and self.device.type == "cuda"
         self.overlap = False
         self.stream = self.pending = None
@@ -116,24 +160,56 @@ class DeviceImageCache:
         activity = ", ".join(f"{kind} {self.hits[kind] - hits[kind]} hits/{self.misses[kind] - misses[kind]} misses"
                              for kind in ("RGB", "SSIM", "LPIPS"))
         return (f"cache {self.used // mib}/{self.limit // mib} MiB (targets {self.target_used // mib} MiB, "
-                f"demand {self.demand // mib} MiB), {activity}")
+                f"demand {self.demand // mib} MiB), {activity}, {self.hits['staged'] - hits['staged']} staged uploads")
 
     def _upload(self, tensor):
-        if self.device.type == "cuda":
-            tensor = tensor.pin_memory()
+        if self.device.type == "cuda" and not self.transfer_failed:
+            try:
+                tensor = _pin(tensor)
+            except torch.cuda.OutOfMemoryError as error:
+                self.transfer_failed = True
+                self.transfer_budget = 0
+                logger.warning(f"Cannot pin training images; using pageable uploads: {error}")
         return tensor.to(self.device, non_blocking=True)
 
-    def sample(self, dataset, view, decoded=None):
+    def staging_stream(self):
+        if not self.transfer_budget or self.transfer_failed:
+            return None
+        if self.copy_stream is None:
+            try:
+                self.copy_stream = torch.cuda.Stream(device=self.device)
+            except torch.cuda.OutOfMemoryError as error:
+                self.transfer_failed = True
+                self.transfer_budget = 0
+                logger.warning(f"Cannot allocate transfer stream; using on-demand uploads: {error}")
+                return None
+        # Never build a backlog if the previous batch's DMA has not finished.
+        return self.copy_stream if self.copy_stream.query() else None
+
+    def sample(self, dataset, view, staged=None):
         key = (view.image_path, view.resolution)
+        if staged is not None and staged.failed:
+            self.transfer_failed = True
+            self.transfer_budget = 0
         if key in self.entries:
             self.hits["RGB"] += 1
             image, mask, _ = self.entries[key]
         else:
             self.misses["RGB"] += 1
-            image, mask = dataset.load_image(view, device_budget=self.limit - self.used, decoded=decoded)
-            image = self._upload(image)
-            if mask is not None:
-                mask = self._upload(mask)
+            image, mask = dataset.load_image(view, device_budget=self.limit - self.used,
+                                             decoded=staged.host if staged is not None else None)
+            if staged is not None and staged.uploaded is not None:
+                self.hits["staged"] += 1
+                current = torch.cuda.current_stream(self.device)
+                current.wait_event(staged.ready)
+                image, mask = staged.uploaded
+                for tensor in staged.uploaded:
+                    if tensor is not None:
+                        tensor.record_stream(current)
+            else:
+                image = self._upload(image)
+                if mask is not None:
+                    mask = self._upload(mask)
             size = storage_bytes((image, mask))
             if self.used + size <= self.limit:
                 self.entries[key] = image, mask, size
@@ -264,25 +340,33 @@ class SharedCameraDataset(Dataset):
 
 def _prefetch(dataset, batches, pool):
     """Stage only the next batch's misses. Only the trainer touches either cache."""
+    cache = dataset.device_cache
     pending = {}
     indices = next(batches, None)
     while indices is not None:
         batch = []
         for i in indices:
             if i in pending:
-                batch.append(dataset.device_cache.sample(dataset, dataset.viewpoint_stack[i], pending[i].result()))
+                batch.append(cache.sample(dataset, dataset.viewpoint_stack[i], pending[i].result()))
             else:
                 batch.append(dataset[i])
         pending.clear()
         indices = next(batches, None)
+        stream = None
         for i in indices or ():
             view = dataset.viewpoint_stack[i]
             if not view.meta_only or i in pending:
                 continue
             key = (view.image_path, view.resolution)
-            if key not in dataset.device_cache.entries and (dataset.rgb_cache is None or key not in dataset.rgb_cache):
-                pending[i] = pool.submit(dataset.decode_image, view, True)
+            if key in cache.entries:
+                continue
+            if not pending:
+                stream = cache.staging_stream()
+            cached = dataset.rgb_cache.get(key) if dataset.rgb_cache is not None else None
+            if cached is None or stream is not None:
+                pending[i] = pool.submit(_read_ahead, dataset, view, cached, stream, cache.transfer_budget // len(indices))
         yield batch
+        del batch
 
 
 @contextmanager
@@ -299,13 +383,18 @@ def training_batches(loader, sampler, epoch, offset, steps, prefetch):
             for batch in batches:
                 remaining -= 1
                 yield batch
+                del batch
             if remaining == before:
                 raise ValueError(f"No complete training batch in epoch {current}; check the scene and batch size")
             current += 1
 
     workers = ThreadPoolExecutor(max_workers=2, thread_name_prefix="video-decode") if prefetch else nullcontext()
-    with workers as pool:
-        yield epochs(pool)
+    try:
+        with workers as pool, closing(epochs(pool)) as iterator:
+            yield iterator
+    finally:
+        if prefetch and loader.dataset.device_cache.copy_stream is not None:
+            loader.dataset.device_cache.copy_stream.synchronize()
 
 
 def generate_dataloader(dataset, scene, gaussians, batch_size, train_target_time, test_target_time):

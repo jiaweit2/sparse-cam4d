@@ -1,6 +1,7 @@
 """CPU checks for the video loader and the trainer's optional densification work."""
 from argparse import ArgumentParser
 from contextlib import nullcontext
+from copy import copy
 from functools import partial
 from pathlib import Path
 import sys
@@ -8,7 +9,7 @@ from tempfile import TemporaryDirectory
 from threading import Event, current_thread, main_thread
 from types import SimpleNamespace
 import unittest
-from unittest.mock import MagicMock, Mock, patch
+from unittest.mock import MagicMock, Mock, PropertyMock, patch
 
 import lpips
 import numpy as np
@@ -16,9 +17,11 @@ from PIL import Image
 import torch
 
 from arguments import ModelHiddenParams, ModelParams, OptimizationParams, PipelineParams
+from utils import data_utils
 from utils.data_utils import DeviceImageCache, SharedCameraDataset, storage_bytes, training_batches
 from utils.loss_utils import PerceptualLoss, queue_second_target, ssim
-from utils.video_training import adjust_training_memory, training_memory_plan
+from utils.video_training import (TrainingPhase, adjust_training_memory, pending_adam_bytes, restore_video_optimizer,
+                                  retire_video_state, training_memory_plan, training_phase)
 
 
 class TrainingTests(unittest.TestCase):
@@ -136,6 +139,108 @@ class TrainingTests(unittest.TestCase):
                     next(batches)
                 with self.assertRaisesRegex(FileNotFoundError, "4.png"):
                     next(batches)
+
+    def test_copy_stream_stages_before_consumption_and_waits_only_for_misses(self):
+        stream, current = Mock(device=torch.device("cpu")), Mock()
+        with (patch.object(torch.cuda, "Stream", return_value=stream),
+              patch.object(torch.cuda, "current_stream", return_value=current),
+              patch.object(torch.cuda, "stream", return_value=nullcontext()),
+              patch.object(torch.Tensor, "pin_memory", lambda t: t.clone()),
+              patch.object(torch.Tensor, "record_stream") as lifetime):
+            self.check_uploads("cpu")
+        self.assertEqual(stream.record_event.call_count, 2)
+        self.assertEqual(current.wait_event.call_count, 2)
+        self.assertEqual(lifetime.call_count, 3)  # Compact RGB, composited RGB, and alpha.
+        stream.synchronize.assert_called_once()
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires a CUDA copy stream")
+    def test_cuda_next_batch_uploads(self):
+        self.check_uploads("cuda")
+
+    def check_uploads(self, device):
+        ready = Event()
+        upload = data_utils._read_ahead
+
+        def observe(*args):
+            self.assertIsNot(current_thread(), main_thread())
+            staged = upload(*args)
+            self.assertIsNotNone(staged.ready)
+            if device == "cuda":
+                self.assertNotEqual(args[3], torch.cuda.default_stream())
+                staged.ready.synchronize()  # Make the second submission deterministic even on a busy GPU.
+            ready.set()
+            return staged
+
+        with TemporaryDirectory() as tmp:
+            views = [SimpleNamespace(image_path=Path(tmp) / f"{i}.png", meta_only=True, is_true_image=i == 0,
+                                     resolution=(64, 32), image_width=64, image_height=32) for i in range(3)]
+            for i, view in enumerate(views):
+                mode, color = ("RGBA", (12, 24, 48, 127)) if i == 2 else ("RGB", (30 * i, 42, 60))
+                Image.new(mode, view.resolution, color).save(view.image_path)
+            data = SharedCameraDataset(views, False, None, None, cache_activate=False, rgb_cache_mib=1)
+            expected = [data[i] for i in range(3)]  # Start with host hits as well as an RGBA miss.
+            cache = data.device_cache = DeviceImageCache(device, views, prefetch=True)
+            cache.resize(1024**2)
+            cache.transfer_budget = 1024**2
+            loader = torch.utils.data.DataLoader(data, batch_size=2, collate_fn=list, sampler=[0, 0, 0, 1, 1, 2])
+            with (patch.object(data_utils, "_read_ahead", observe),
+                  training_batches(loader, None, 0, 0, 3, True) as batches,
+                  patch.object(cache, "_upload", wraps=cache._upload) as immediate):
+                first = next(batches)
+                self.assertTrue(ready.wait(5), "Next-batch H2D was delayed until consumption")
+                ready.clear()
+                second = next(batches)
+                self.assertEqual(len(cache.entries), 2)
+                self.assertFalse(data.rgb_cache)
+                self.assertTrue(ready.wait(5))
+                # Evict a hit between scheduling and consumption. The staged miss must
+                # still be delivered, but not admitted under the obsolete budget.
+                cache.resize(0)
+                third = next(batches)
+                self.assertEqual(immediate.call_count, 2)
+                self.assertEqual(cache.hits["staged"], 2)
+                self.assertEqual(cache.used, 0)
+                for item, i in zip(first + second + third, (0, 0, 0, 1, 1, 2), strict=True):
+                    self.assertIs(item[1], views[i])
+                    torch.testing.assert_close((item[0].cpu(), item[2].cpu()), (expected[i][0], expected[i][2]))
+
+    def test_transfer_oom_keeps_decoded_result_and_disables_speculation(self):
+        with TemporaryDirectory() as tmp:
+            view = SimpleNamespace(image_path=Path(tmp) / "input.png", resolution=(8, 8), meta_only=True,
+                                   is_true_image=True)
+            Image.new("RGB", view.resolution, (0, 255, 0)).save(view.image_path)
+            data = SharedCameraDataset([view], False, None, None, cache_activate=False)
+            cache = data.device_cache = DeviceImageCache("cpu", [view])
+            cache.transfer_budget = 1024
+            loader = torch.utils.data.DataLoader(data, batch_size=1, collate_fn=list, sampler=[0, 0, 0])
+            with (patch.object(torch.cuda, "Stream", return_value=Mock()),
+                  patch.object(torch.cuda, "stream", return_value=nullcontext()),
+                  patch.object(torch.Tensor, "pin_memory", side_effect=torch.cuda.OutOfMemoryError("busy")) as pin,
+                  patch.object(data, "decode_image", wraps=data.decode_image) as decode,
+                  training_batches(loader, None, 0, 0, 3, True) as batches):
+                first, second, third = batches
+                self.assertEqual(decode.call_count, 3)
+                self.assertEqual(cache.transfer_budget, 0)
+                pin.assert_called_once()
+                torch.testing.assert_close(first[0][0], second[0][0])
+                torch.testing.assert_close(second[0][0], third[0][0])
+
+    def test_transfer_limits_and_unexpected_errors(self):
+        cache = DeviceImageCache("cpu", [])
+        stream = cache.copy_stream = Mock()
+        cache.transfer_budget = 1024
+        stream.query.return_value = False
+        self.assertIsNone(cache.staging_stream())
+        stream.query.return_value = True
+        host = torch.zeros(3, 32, 32, dtype=torch.uint8)
+        with (patch.object(torch.cuda, "stream", return_value=nullcontext()),
+              patch.object(torch.Tensor, "pin_memory", side_effect=RuntimeError("bad transfer")) as pin):
+            staged = data_utils._read_ahead(None, None, host, cache.staging_stream(), cache.transfer_budget)
+            self.assertIs(staged.host[0], host)
+            self.assertIsNone(staged.ready)
+            pin.assert_not_called()
+            with self.assertRaisesRegex(RuntimeError, "bad transfer"):
+                data_utils._read_ahead(None, None, host, cache.staging_stream(), host.nbytes)
 
     def test_second_view_waits_once_and_reuses_uncached_or_resident_targets(self):
         stream, current = Mock(), Mock()
@@ -309,6 +414,11 @@ class TrainingTests(unittest.TestCase):
         self.assertFalse(cache.targets)
         uncached = loss(pred, target, mask=mask, cache=cache, view=view)
         torch.testing.assert_close(uncached, reference, rtol=0, atol=0)
+        expected_grad, = torch.autograd.grad(uncached.mean(), pred)
+        loss.requires_grad_(False)
+        loss(pred, target, mask=mask).mean().backward()
+        torch.testing.assert_close(pred.grad, expected_grad, rtol=0, atol=0)
+        self.assertTrue(all(p.grad is None for p in loss.parameters()))
         self.assertEqual(cache.used, 0)
         cache.resize(cache.demand)
         model.net.requires_grad_(True)
@@ -318,62 +428,73 @@ class TrainingTests(unittest.TestCase):
 
     def test_memory_plan_uses_scene_demand_reusable_blocks_and_observed_peaks(self):
         gib = 1024**3
+        phase = TrainingPhase(True, True, True)
         views = [SimpleNamespace(image_path=i, resolution=(832, 480), meta_only=True, is_true_image=i % 9 < 5)
                  for i in range(9 * 114)]
         cache = DeviceImageCache("cpu", views, ssim=True, lpips=True)
         self.assertLess(cache.rgb_demand, 2304 * 1024**2)
         self.assertGreater(cache.demand, 10 * gib)
         fields = [SimpleNamespace(chunk_size=0) for _ in range(2)]
-        model = SimpleNamespace(get_xyz=range(600_000), _distortion_list=fields)
+        model = SimpleNamespace(get_xyz=range(600_000), _distortion_list=fields, optimizer=SimpleNamespace(param_groups=[]))
         stats = {"active_bytes.all.current": 3 * gib, "allocated_bytes.all.current": 2 * gib,
                  "reserved_bytes.all.current": 5 * gib, "inactive_split_bytes.all.current": gib,
                  "active_bytes.all.peak": 7 * gib, "allocated_bytes.all.peak": 6 * gib}
         with (patch.object(torch.cuda, "mem_get_info", return_value=(18 * gib, 24 * gib)) as free,
               patch.object(torch.cuda, "memory_stats", return_value=stats) as memory,
               patch.object(torch.cuda, "reset_peak_memory_stats")):
-            adjust_training_memory(model, cache, warmup=True)
+            adjust_training_memory(model, cache, phase, warmup=True)
             self.assertEqual(cache.limit, cache.rgb_demand)
-            adjust_training_memory(model, cache)
+            adjust_training_memory(model, cache, phase)
             # Only 1 GiB of the 5 GiB reservation is idle and releasable.
             self.assertEqual(cache.limit, training_memory_plan(600_000, 19 * gib, cache.demand)[1])
             self.assertGreater(cache.limit, 6 * gib)
             self.assertTrue(all(f.chunk_size == 0 for f in fields))
             # Filling 4 GiB of the cache takes 4 GiB from the driver, not from training headroom.
-            resident = SimpleNamespace(device=cache.device, demand=cache.demand, used=4 * gib, concurrent=False,
-                                       limit=cache.limit, resize=Mock())
+            resident = copy(cache)
+            resident.used, resident.resize = 4 * gib, Mock()
             free.return_value = (14 * gib, 24 * gib)
             memory.return_value = {k: v + 4 * gib if not k.startswith("inactive_split") else v
                                    for k, v in stats.items()}
-            adjust_training_memory(model, resident)
+            adjust_training_memory(model, resident, phase)
             resident.resize.assert_called_once_with(cache.limit)
             free.return_value = (18 * gib, 24 * gib)
             memory.return_value = stats
             cache.concurrent = True
-            adjust_training_memory(model, cache)
+            adjust_training_memory(model, cache, phase)
             self.assertTrue(cache.overlap)
             self.assertEqual(cache.limit, training_memory_plan(600_000, 18 * gib, cache.demand)[1])
-            free.return_value = (11 * gib, 24 * gib)
-            adjust_training_memory(model, cache)
+            free.return_value = (10 * gib, 24 * gib)
+            adjust_training_memory(model, cache, phase)
             self.assertFalse(cache.overlap)
             self.assertTrue(all(f.chunk_size == 0 for f in fields))
             free.return_value = (18 * gib, 24 * gib)
             cache.concurrent = False
             stats["active_bytes.all.peak"] = 14 * gib
-            adjust_training_memory(model, cache)
-            self.assertEqual(cache.limit, 3 * gib)
+            adjust_training_memory(model, cache, phase)
+            spike_limit = cache.limit
+            self.assertLess(spike_limit, 5 * gib)
             stats["active_bytes.all.peak"] = 7 * gib
-            for available, chunk in ((9, 262144), (6, 131072)):
+            adjust_training_memory(model, cache, phase)
+            self.assertGreater(cache.limit, spike_limit)
+            self.assertLess(cache.limit, training_memory_plan(600_000, 19 * gib, cache.demand)[1])
+            cache.prefetch = True
+            for available, chunk in ((8, 262144), (4, 131072)):
                 free.return_value = available * gib, 24 * gib
-                adjust_training_memory(model, cache)
+                adjust_training_memory(model, cache, phase)
                 self.assertEqual(cache.limit, 0)
+                self.assertEqual(cache.transfer_budget, 0)
                 self.assertTrue(all(f.chunk_size == chunk for f in fields))
             free.return_value = (19 * gib, 24 * gib)
             stats["active_bytes.all.peak"] = stats["allocated_bytes.all.peak"] = 4 * gib
             model.get_xyz = range(100_000)
-            adjust_training_memory(model, cache)
+            for _ in range(5):
+                adjust_training_memory(model, cache, TrainingPhase(False, False, False))
+            self.assertGreater(cache.transfer_budget, 0)
             self.assertTrue(all(f.chunk_size == 0 for f in fields))
             self.assertEqual(cache.limit, cache.demand)
-        self.assertEqual(training_memory_plan(1_200_000, 13 * gib, cache.demand), (131072, 0))
+        chunk, limit = training_memory_plan(1_200_000, 13 * gib, cache.demand)
+        self.assertGreater(chunk, 0)
+        self.assertEqual(limit, 0)
         large = DeviceImageCache("cpu", [SimpleNamespace(image_path=i, meta_only=True, is_true_image=i % 9 < 5,
                                                          resolution=(1280, 720)) for i in range(9 * 210)],
                                  ssim=True, lpips=True)
@@ -382,6 +503,86 @@ class TrainingTests(unittest.TestCase):
         self.assertEqual(chunk, 0)
         self.assertLess(large.rgb_demand, limit)
         self.assertLess(limit, large.demand)
+
+    def test_training_phases_preserve_full_cloud_and_release_growth_reserve(self):
+        opt = SimpleNamespace(lambda_pose=1, cam_optim_from_iter=1000, cam_optim_until_iter=7000,
+                              densify_until_iter=15000, densify_until_num_points=600000)
+        hyper = SimpleNamespace(distortion_optim_from_iter=1000)
+        points, available, demand = 540_000, 19 * 1024**3, 64 * 1024**3
+
+        def plan(step, count=points, **kwargs):
+            phase = training_phase(step, count, opt, hyper)
+            chunk, limit = training_memory_plan(count, available, demand, phase=phase, **kwargs)
+            self.assertEqual(chunk, 0)
+            return limit
+
+        self.assertGreater(plan(1), plan(1001))
+        self.assertEqual(plan(1001), plan(7000))
+        self.assertGreater(plan(7001), plan(7000))
+        self.assertLess(plan(7001, growth=300_000), plan(7001))
+        self.assertGreater(plan(15000), plan(14999))
+        self.assertEqual(plan(15000), plan(30000))
+        self.assertGreater(plan(7001, 600_000), plan(7001, 599_999))
+        self.assertLess(plan(30000, peak_workspace=10 * 1024**3), plan(30000))
+        # Small recoveries in free memory should not keep toggling recomputation.
+        steady = training_phase(30000, points, opt, hyper)
+        edge = points * 8192 + (768 + 64) * 1024**2
+        self.assertEqual(training_memory_plan(points, edge, demand, phase=steady), (0, 0))
+        self.assertGreater(training_memory_plan(points, edge, demand, phase=steady, chunked=True)[0], 0)
+
+    def test_retire_only_permanently_frozen_groups_and_resume_without_promoting_them(self):
+        self.check_retirement("cpu")
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires a CUDA optimizer")
+    def test_retired_cuda_adam(self):
+        self.check_retirement("cuda")
+
+    def check_retirement(self, device):
+        names = ("xyz", "cam_rotation", "cam_translation", "grid_0", "deformation_0")
+        opt = SimpleNamespace(cam_optim_until_iter=7000, densify_until_iter=15000, densify_until_num_points=600000)
+        params = [torch.nn.Parameter(torch.ones(4, device=device)) for _ in names]
+
+        def optimizer():
+            return torch.optim.Adam([{"params": [p], "name": n} for p, n in zip(params, names)], lr=0.01)
+
+        adam = optimizer()
+        self.assertEqual(pending_adam_bytes(adam, TrainingPhase(False, False, True)), 2 * params[0].nbytes)
+        self.assertEqual(pending_adam_bytes(adam, TrainingPhase(True, True, True)), 2 * sum(p.nbytes for p in params))
+        sum(p.sum() for p in params).backward()
+        adam.step()
+        self.assertEqual(pending_adam_bytes(adam, TrainingPhase(True, True, True)), 0)
+        statistics = ("max_radii2D", "xyz_gradient_accum", "t_gradient_accum", "denom")
+        original = {key: torch.arange(4, device=device) for key in statistics}
+        model = SimpleNamespace(optimizer=adam, get_xyz=params[0], **original)
+        initial = [adam.state[p]["exp_avg"] for p in params]
+        for step, retired in ((100, ()), (7000, ()), (7001, (1, 2)), (15000, (1, 2, 3, 4))):
+            if device == "cpu":
+                with (patch.object(torch.Tensor, "is_cuda", new_callable=PropertyMock, return_value=True),
+                      patch.object(torch.Tensor, "cpu", lambda t: t.detach().clone())):
+                    retire_video_state(model, step, opt)
+            else:
+                retire_video_state(model, step, opt)
+            for i, p in enumerate(params):
+                state = adam.state[p]["exp_avg"]
+                self.assertEqual(state is not initial[i], i in retired)
+                self.assertEqual(p.grad is None, i in retired)
+                self.assertEqual(p.device.type, device)
+                self.assertEqual(state.device.type, "cpu" if i in retired else device)
+                torch.testing.assert_close(state.cpu(), initial[i].cpu())
+            for name in statistics:
+                self.assertEqual(getattr(model, name) is not original[name], step >= 15000)
+                torch.testing.assert_close(getattr(model, name).cpu(), original[name].cpu())
+        saved = adam.state_dict()
+        restored = optimizer()
+        with patch.object(restored, "load_state_dict", wraps=restored.load_state_dict) as load:
+            restore_video_optimizer(restored, saved, 15001, opt)
+        self.assertEqual(list(load.call_args.args[0]["state"]), [0])
+        torch.testing.assert_close(restored.state_dict()["state"], saved["state"])
+        self.assertEqual(restored.state_dict()["param_groups"], saved["param_groups"])
+        before = [p.detach().clone() for p in params]
+        restored.step()
+        self.assertFalse(torch.equal(before[0], params[0]))
+        torch.testing.assert_close(before[1:], params[1:])
 
     def test_compact_cache_covers_both_kinds_of_views_with_a_hard_byte_limit(self):
         with TemporaryDirectory() as tmp:

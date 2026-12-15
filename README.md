@@ -93,7 +93,7 @@ a fresh results parent, append a second path, e.g. `bash launch.sh ~/4DGS ~/new-
 
 ### Geometry and training options
 
-The usual command enables **automatic CUDA projection and asynchronous PNG
+The usual command enables **automatic CUDA projection and next-batch
 read-ahead**. To try the higher-detail geometry grid and both experimental
 training options on a **new** scene:
 
@@ -106,7 +106,7 @@ SPARSECAM4D_VGGT_EDGE=672 SPARSECAM4D_CONCURRENT_VIEWS=1 SPARSECAM4D_COMPILE=1 \
 |---|---|---|
 | `SPARSECAM4D_PROJECTION` | `auto` | Back-project and depth-test on CUDA in bounded batches when at least 1 GiB is free after VGGT, otherwise use the CPU reference. Set `cpu` or `cuda` to force either path. VGGT and Wan still require CUDA. |
 | `SPARSECAM4D_VGGT_EDGE` | `518` | For 16:9 footage, `672` changes VGGT's grid from 518×294 to 672×378. It costs more memory and may improve depth detail; Wan and training still use 1280×720. |
-| `SPARSECAM4D_PREFETCH` | `1` | Decode uncached images for the next training batch in CPU threads. Set `0` for synchronous loading. |
+| `SPARSECAM4D_PREFETCH` | `1` | Decode misses in CPU threads and, when memory permits, upload the next batch from pinned RAM on a separate CUDA stream. Set `0` to load on demand. |
 | `SPARSECAM4D_CONCURRENT_VIEWS` | `0` | Set `1` to overlap the second view's uncached, frozen SSIM or AlexNet targets with the first view on a separate CUDA stream when memory permits. Native rendering, gradients and optimizer updates stay serial. |
 | `SPARSECAM4D_COMPILE` | `0` | Set `1` to compile the spatial AlexNet LPIPS loss head. The first use checks outputs and gradients against eager execution and logs a fallback if compilation or parity fails. |
 
@@ -268,9 +268,16 @@ More frames also increase training memory and disk use.
 4. Write `capture.json`, `images/`, `preprocess/time_*/diffusion/`,
    `sfm_transforms_extend.json` and `train.yaml` under the scene directory.
    Run `train.py` with pose optimization and real/generated supervision.
-   The trainer prioritizes the full Gaussian cloud. It sizes the GPU cache
-   from scene demand, free VRAM, allocator usage, recent peaks and point
-   count, leaving headroom for training and cloud growth. It caches RGB
+   The trainer prioritizes the full Gaussian cloud. It adjusts GPU cache
+   space as training phases and point counts change, using free VRAM,
+   allocator usage, recent peaks and room for new Adam buffers and cloud
+   growth. It moves frozen camera Adam state to CPU after step 7,000,
+   distortion Adam state at 15,000 and densification statistics when
+   growth stops. Resume maps checkpoints on CPU first; rendering weights
+   stay on the GPU. Both color parameter groups share one contiguous
+   buffer, avoiding per-view assembly without changing their learning rates.
+
+   The trainer caches RGB
    bytes first to skip decoding and uploads. After warmup, spare VRAM
    can also hold fixed FP32 targets: SSIM means and variances for real
    views and normalized AlexNet features for generated views. A hit skips
@@ -278,13 +285,15 @@ More frames also increase training memory and disk use.
    normal backpropagation. Caches fill on demand and restart empty on resume.
    Under pressure the trainer evicts loss targets before RGB, then can
    recompute distortion activations in chunks. The CPU image cache stays
-   capped at 2.25 GiB. These estimates do not guarantee a fit or reduce
+   capped at 2.25 GiB. Uploads stage at most one batch (up to 32 MiB of
+   image data) ahead and fall back to on-demand copies under pressure.
+   These estimates do not guarantee a fit or reduce
    the resolution, number of frames, points or training steps.
    During densification the trainer reuses real-view RGB gradients from
    normal backpropagation. It computes grid smoothness once per batch with
    the same weight per generated view and reuses it once the grids freeze.
    The log reports steps/s, PyTorch peak allocated and reserved VRAM,
-   cache usage, budget and demand, and RGB, SSIM and LPIPS hits and misses
+   cache usage, budget and demand, staged uploads and RGB, SSIM and LPIPS hits and misses
    over 50-step windows after warmup and periodically during training.
    VGGT, Wan and training run in separate processes. This workflow skips
    optional depth/flow losses, RoMa and held-out benchmark evaluation.

@@ -18,9 +18,23 @@ from simple_knn._C import distCUDA2
 from utils.graphics_utils import BasicPointCloud
 from utils.general_utils import strip_symmetric, build_scaling_rotation
 from utils.sh_utils import sh_channels_4d
+from utils.video_training import densifying, restore_video_optimizer
 from scene.deformation import deform_network
 from loguru import logger
 import torch.nn.functional as F
+
+
+class _PackedSH(torch.autograd.Function):
+    """Expose the rasterizer's contiguous buffer while Adam owns two disjoint leaves."""
+
+    @staticmethod
+    def forward(ctx, buffer, dc, rest):
+        return buffer
+
+    @staticmethod
+    def backward(ctx, grad):
+        return None, grad[:, :1], grad[:, 1:]
+
 
 class MixGaussianModel:
 
@@ -78,12 +92,14 @@ class MixGaussianModel:
 
 
     def __init__(self, sh_degree : int, gaussian_dim : int = 3, time_duration: list = [-0.5, 0.5], rot_4d: bool = False, force_sh_3d: bool = False, sh_degree_t : int = 0,
-                 distortion_args = None, frame_ratio=1.0, Ntime=300.0):
+                 distortion_args = None, frame_ratio=1.0, Ntime=300.0, video_training=False):
         self.active_sh_degree = 0
         self.max_sh_degree = sh_degree
         self._xyz = torch.empty(0)
         self._features_dc = torch.empty(0)
         self._features_rest = torch.empty(0)
+        self.video_training = video_training
+        self._sh = None
         self._scaling = torch.empty(0)
         self._rotation = torch.empty(0)
         self._opacity = torch.empty(0)
@@ -209,6 +225,30 @@ class MixGaussianModel:
             self._distortion_meta,
             distort_dict) = model_args
 
+        if self.video_training:
+            device = (next(iter(differentiable_cameras.cameras.values())).T.device
+                      if differentiable_cameras is not None else self._xyz.device)
+            for name in ("_xyz", "_scaling", "_rotation", "_opacity", "_t", "_scaling_t", "_rotation_r"):
+                value = getattr(self, name)
+                if value.device != device:
+                    setattr(self, name, nn.Parameter(value.detach().to(device), requires_grad=value.requires_grad))
+            dc, rest = self._features_dc.detach(), self._features_rest.detach()
+            channels = 1 + rest.size(1)
+            stride = (channels * 3, 3, 1)
+            if (dc.untyped_storage().data_ptr() == rest.untyped_storage().data_ptr()
+                    and dc.stride() == rest.stride() == stride
+                    and dc.storage_offset() == 0 and rest.storage_offset() == 3):
+                buffer = dc.as_strided((len(dc), channels, 3), stride)
+            else:
+                # Older checkpoints have two independent allocations.
+                buffer = torch.cat((dc, rest), dim=1)
+            self._set_features(buffer.to(device))
+            if training_args is not None and densifying(iteration + 1, len(self._xyz), training_args):
+                self.max_radii2D = self.max_radii2D.to(device)
+                xyz_gradient_accum = xyz_gradient_accum.to(device)
+                t_gradient_accum = t_gradient_accum.to(device)
+                denom = denom.to(device)
+
         self._distortion_list = nn.ModuleList(
             deform_network(self.distortion_args).to(self._xyz.device) for _ in self._distortion_meta
         )
@@ -218,13 +258,16 @@ class MixGaussianModel:
             distortion.deformation_net.set_max_delta(extent, extent, torch.tensor(1.0))
 
         if training_args is not None:
-            self.training_setup(training_args, differentiable_cameras)
+            self.training_setup(training_args, differentiable_cameras, restoring=resume_training)
 
             if resume_training:
                 self.xyz_gradient_accum = xyz_gradient_accum
                 self.t_gradient_accum = t_gradient_accum if self.gaussian_dim==4 else None
                 self.denom = denom
-                self.optimizer.load_state_dict(opt_dict)
+                if self.video_training:
+                    restore_video_optimizer(self.optimizer, opt_dict, iteration + 1, training_args)
+                else:
+                    self.optimizer.load_state_dict(opt_dict)
         logger.info(f"Restoring Distortion Field from Iteration {iteration} with {len(self._distortion_list)} distortion fields")
         if training_args is not None:
             return opt_dict.get("sparsecam4d")
@@ -283,9 +326,18 @@ class MixGaussianModel:
 
     @property
     def get_features(self):
-        features_dc = self._features_dc
-        features_rest = self._features_rest
-        return torch.cat((features_dc, features_rest), dim=1)
+        if self._sh is not None:
+            return _PackedSH.apply(self._sh, self._features_dc, self._features_rest)
+        return torch.cat((self._features_dc, self._features_rest), dim=1)
+
+    def _set_features(self, features):
+        if self.video_training:
+            self._sh = features.detach()
+            self._features_dc = nn.Parameter(self._sh[:, :1])
+            self._features_rest = nn.Parameter(self._sh[:, 1:])
+        else:
+            self._features_dc = nn.Parameter(features[:, :1].contiguous())
+            self._features_rest = nn.Parameter(features[:, 1:].contiguous())
 
     @property
     def get_opacity(self):
@@ -343,9 +395,8 @@ class MixGaussianModel:
         self.spatial_lr_scale = spatial_lr_scale
         fused_point_cloud = torch.tensor(np.asarray(pcd.points)).float().cuda()
         fused_color = RGB2SH(torch.tensor(np.asarray(pcd.colors)).float().cuda())
-        features = torch.zeros((fused_color.shape[0], 3, self.get_max_sh_channels)).float().cuda()
-        features[:, :3, 0 ] = fused_color
-        features[:, 3:, 1:] = 0.0
+        features = fused_color.new_zeros((len(fused_color), self.get_max_sh_channels, 3))
+        features[:, 0] = fused_color
         opacities = inverse_sigmoid(0.1 * torch.ones((fused_point_cloud.shape[0], 1), dtype=torch.float, device="cuda"))
         if self.gaussian_dim == 4:
             if pcd.time is None:
@@ -354,7 +405,7 @@ class MixGaussianModel:
                 fused_times = torch.from_numpy(pcd.time).cuda().float()
         logger.info(f"Number of points at initialization: {fused_point_cloud.shape[0]}")
 
-        dist2 = torch.clamp_min(distCUDA2(torch.from_numpy(np.asarray(pcd.points)).float().cuda()), 0.0000001)
+        dist2 = torch.clamp_min(distCUDA2(fused_point_cloud), 0.0000001)
         scales = torch.log(torch.sqrt(dist2))[...,None].repeat(1, 3)
         rots = torch.zeros((fused_point_cloud.shape[0], 4), device="cuda")
         rots[:, 0] = 1
@@ -366,8 +417,7 @@ class MixGaussianModel:
                 rots_r[:, 0] = 1
 
         self._xyz = nn.Parameter(fused_point_cloud.requires_grad_(True))
-        self._features_dc = nn.Parameter(features[:,:,0:1].transpose(1, 2).contiguous().requires_grad_(True))
-        self._features_rest = nn.Parameter(features[:,:,1:].transpose(1, 2).contiguous().requires_grad_(True))
+        self._set_features(features)
         self._scaling = nn.Parameter(scales.requires_grad_(True))
         self._rotation = nn.Parameter(rots.requires_grad_(True))
         self._opacity = nn.Parameter(opacities.requires_grad_(True))
@@ -379,10 +429,13 @@ class MixGaussianModel:
             if self.rot_4d:
                 self._rotation_r = nn.Parameter(rots_r.requires_grad_(True))
 
-    def training_setup(self, training_args, differentiable_cameras=None):
+    def training_setup(self, training_args, differentiable_cameras=None, *, restoring=False):
         self.percent_dense = training_args.percent_dense
-        self.xyz_gradient_accum = self._xyz.new_zeros((self.get_xyz.shape[0], 1))
-        self.denom = torch.zeros_like(self.xyz_gradient_accum)
+        if not restoring:
+            self.xyz_gradient_accum = self._xyz.new_zeros((self.get_xyz.shape[0], 1))
+            self.denom = torch.zeros_like(self.xyz_gradient_accum)
+            if self.gaussian_dim == 4:
+                self.t_gradient_accum = torch.zeros_like(self.xyz_gradient_accum)
 
         #! Optimizable Parameters
         #* 4D Gaussian Parameters
@@ -397,7 +450,6 @@ class MixGaussianModel:
         if self.gaussian_dim == 4:
             if training_args.position_t_lr_init < 0:
                 training_args.position_t_lr_init = training_args.position_lr_init
-            self.t_gradient_accum = torch.zeros_like(self.xyz_gradient_accum)
             l.append({'params': [self._t], 'lr': training_args.position_t_lr_init * self.spatial_lr_scale, "name": "t"})
             l.append({'params': [self._scaling_t], 'lr': training_args.scaling_lr * 10.0, "name": "scaling_t"})
             if self.rot_4d:
@@ -531,26 +583,22 @@ class MixGaussianModel:
 
     def _prune_optimizer(self, mask):
         optimizable_tensors = {}
+        features = {}
+        if self._sh is not None:
+            self._set_features(self._sh[mask])
+            features = {"f_dc": self._features_dc, "f_rest": self._features_rest}
         for group in self.optimizer.param_groups:
             if group['name'] in ["cam_rotation", "cam_translation"] or len(group["params"]) > 1:
                 continue
-            stored_state = self.optimizer.state.get(group['params'][0], None)
+            old = group["params"][0]
+            stored_state = self.optimizer.state.pop(old, None)
+            name = group["name"]
+            param = features[name] if name in features else nn.Parameter(old[mask])
             if stored_state is not None:
-                try:
-                    stored_state["exp_avg"] = stored_state["exp_avg"][mask]
-                except:
-                    print(group['name'], stored_state["exp_avg"].shape, mask.shape)
-                    raise ValueError
+                stored_state["exp_avg"] = stored_state["exp_avg"][mask]
                 stored_state["exp_avg_sq"] = stored_state["exp_avg_sq"][mask]
-
-                del self.optimizer.state[group['params'][0]]
-                group["params"][0] = nn.Parameter((group["params"][0][mask].requires_grad_(True)))
-                self.optimizer.state[group['params'][0]] = stored_state
-
-                optimizable_tensors[group["name"]] = group["params"][0]
-            else:
-                group["params"][0] = nn.Parameter(group["params"][0][mask].requires_grad_(True))
-                optimizable_tensors[group["name"]] = group["params"][0]
+                self.optimizer.state[param] = stored_state
+            group["params"][0] = optimizable_tensors[name] = param
         return optimizable_tensors
 
     def prune_points(self, mask):
@@ -578,25 +626,29 @@ class MixGaussianModel:
 
     def cat_tensors_to_optimizer(self, tensors_dict):
         optimizable_tensors = {}
+        features = {}
+        if self._sh is not None:
+            n = len(self._sh)
+            extended = self._sh.new_empty((n + len(tensors_dict["f_dc"]), *self._sh.shape[1:]))
+            extended[:n] = self._sh
+            extended[n:, :1] = tensors_dict["f_dc"]
+            extended[n:, 1:] = tensors_dict["f_rest"]
+            self._set_features(extended)
+            features = {"f_dc": self._features_dc, "f_rest": self._features_rest}
         for group in self.optimizer.param_groups:
             if not group["name"] in tensors_dict:
                 continue
             assert len(group["params"]) == 1
-            extension_tensor = tensors_dict[group["name"]]
-            stored_state = self.optimizer.state.get(group['params'][0], None)
+            name = group["name"]
+            extension_tensor = tensors_dict[name]
+            old = group["params"][0]
+            stored_state = self.optimizer.state.pop(old, None)
+            param = features[name] if name in features else nn.Parameter(torch.cat((old, extension_tensor)))
             if stored_state is not None:
-
                 stored_state["exp_avg"] = torch.cat((stored_state["exp_avg"], torch.zeros_like(extension_tensor)), dim=0)
                 stored_state["exp_avg_sq"] = torch.cat((stored_state["exp_avg_sq"], torch.zeros_like(extension_tensor)), dim=0)
-
-                del self.optimizer.state[group['params'][0]]
-                group["params"][0] = nn.Parameter(torch.cat((group["params"][0], extension_tensor), dim=0).requires_grad_(True))
-                self.optimizer.state[group['params'][0]] = stored_state
-
-                optimizable_tensors[group["name"]] = group["params"][0]
-            else:
-                group["params"][0] = nn.Parameter(torch.cat((group["params"][0], extension_tensor), dim=0).requires_grad_(True))
-                optimizable_tensors[group["name"]] = group["params"][0]
+                self.optimizer.state[param] = stored_state
+            group["params"][0] = optimizable_tensors[name] = param
 
         return optimizable_tensors
 
@@ -630,11 +682,11 @@ class MixGaussianModel:
             self._scaling_t = optimizable_tensors['scaling_t']
             if self.rot_4d:
                 self._rotation_r = optimizable_tensors['rotation_r']
-            self.t_gradient_accum = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
+            self.t_gradient_accum = self._xyz.new_zeros((len(self._xyz), 1))
 
-        self.xyz_gradient_accum = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
-        self.denom = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
-        self.max_radii2D = torch.zeros((self.get_xyz.shape[0]), device="cuda")
+        self.xyz_gradient_accum = self._xyz.new_zeros((len(self._xyz), 1))
+        self.denom = torch.zeros_like(self.xyz_gradient_accum)
+        self.max_radii2D = self._xyz.new_zeros(len(self._xyz))
 
     def densify_and_split(self, grads, grad_threshold, scene_extent, grads_t, grad_t_threshold, N=2):
         n_init_points = self.get_xyz.shape[0]
@@ -736,7 +788,8 @@ class MixGaussianModel:
             self.denom = torch.zeros((self.get_xyz.shape[0], 1), device="cuda")
             self.max_radii2D = torch.zeros((self.get_xyz.shape[0]), device="cuda")
 
-        torch.cuda.empty_cache()
+        if not self.video_training:
+            torch.cuda.empty_cache()
 
     def add_densification_stats(self, viewspace_point_tensor, update_filter, avg_t_grad=None):
         self.xyz_gradient_accum[update_filter] += torch.norm(viewspace_point_tensor.grad[update_filter,:2], dim=-1, keepdim=True)

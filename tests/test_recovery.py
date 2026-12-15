@@ -112,11 +112,11 @@ class RecoveryTests(unittest.TestCase):
 
     def cpu_trainer(self):
         def rasterizer(raster_settings):
-            def rasterize(means3D, means2D, viewmatrix, ts, **kwargs):
+            def rasterize(means3D, means2D, viewmatrix, ts, shs, **kwargs):
                 frame = round(raster_settings.timestamp * 0.3)
                 radii = (torch.arange(len(ts)) + frame).remainder(3)
                 visible = radii > 0
-                value = (means3D[visible].mean() + means2D[visible].mean() + ts[visible].mean() / 100
+                value = (means3D[visible].mean() + means2D[visible].mean() + ts[visible].mean() / 100 + shs[visible].mean()
                          + viewmatrix[0, 1] + viewmatrix[3, 1])
                 image = (value + raster_settings.timestamp).expand(3, raster_settings.image_height,
                                                                      raster_settings.image_width) / 10
@@ -155,6 +155,110 @@ class RecoveryTests(unittest.TestCase):
             "reserved_bytes.all.current": 0, "inactive_split_bytes.all.current": 0}))
         self.enterContext(patch.object(torch.cuda, "reset_peak_memory_stats"))
         return train, gaussian_renderer, args
+
+    def test_packed_colors_match_split_adam_after_growth_pruning_and_legacy_reload(self):
+        train, _, args = self.cpu_trainer()
+
+        def create(packed):
+            return train.MixGaussianModel(args.sh_degree, gaussian_dim=4, rot_4d=True, sh_degree_t=2,
+                                          distortion_args=args, video_training=packed)
+
+        legacy, packed = create(False), create(True)
+        cloud = SimpleNamespace(points=np.arange(12, dtype=np.float32).reshape(4, 3),
+                                colors=np.full((4, 3), 0.25), time=np.ones((4, 1)))
+        for model in (legacy, packed):
+            model.create_from_pcd(cloud, 1.)
+            model.training_setup(args)
+
+        def update():
+            self.assertTrue(packed._features_dc.is_leaf and packed._features_rest.is_leaf)
+            pointer = packed.get_features.data_ptr()
+            self.assertEqual(packed._features_rest.data_ptr(), pointer + 3 * 4)
+            for _ in range(2):
+                reference = legacy.get_features
+                with patch.object(torch, "cat", side_effect=AssertionError("assembled SH for a render")):
+                    current = packed.get_features
+                    self.assertEqual(current.contiguous().data_ptr(), pointer)
+                    torch.testing.assert_close(current, reference, rtol=0, atol=0)
+                    weights = torch.linspace(-1, 1, current.numel()).reshape_as(current)
+                    (current * weights).sum().backward()
+                (reference * weights).sum().backward()
+            for idx in (1, 2):
+                first, second = [m.optimizer.param_groups[idx] for m in (legacy, packed)]
+                self.assertEqual(second["lr"], args.feature_lr if idx == 1 else args.feature_lr / 20)
+                torch.testing.assert_close(first["params"][0].grad, second["params"][0].grad, rtol=0, atol=0)
+            for model in (legacy, packed):
+                model.optimizer.step()
+                model.optimizer.zero_grad(set_to_none=True)
+            self.assertEqual(packed.get_features.data_ptr(), pointer)
+            torch.testing.assert_close(packed.get_features, legacy.get_features, rtol=0, atol=0)
+            torch.testing.assert_close(packed.optimizer.state_dict()["state"], legacy.optimizer.state_dict()["state"],
+                                       rtol=0, atol=0)
+            self.assertEqual(packed.optimizer.state_dict()["param_groups"], legacy.optimizer.state_dict()["param_groups"])
+
+        update()
+        with torch.no_grad():
+            for model in (legacy, packed):
+                model.densification_postfix(*(x[:2] for x in (
+                    model._xyz, model._features_dc, model._features_rest, model._opacity, model._scaling,
+                    model._rotation, model._t, model._scaling_t, model._rotation_r)))
+        update()
+        with torch.no_grad():
+            for model in (legacy, packed):
+                model.prune_points(torch.tensor([True, False, False, True, False, True]))
+        update()
+        for packed_source in (False, True):
+            source = packed if packed_source else legacy
+            path = self.root / "colors.pth"
+            torch.save(source.capture(), path)
+            saved = torch.load(path, weights_only=True, mmap=True)
+            packed = create(True)
+            packed.restore(saved, args, iteration=100)
+            if source.video_training:
+                self.assertEqual(saved[2].data_ptr(), packed.get_features.data_ptr())
+            update()
+
+    def test_restore_places_only_live_training_state_on_camera_device(self):
+        train, _, args = self.cpu_trainer()
+        device = "cuda" if torch.cuda.is_available() else "meta"
+
+        def cameras(where):
+            camera = SimpleNamespace(T=torch.ones(3, device=where, requires_grad=True),
+                                     q=torch.ones(4, device=where, requires_grad=True))
+            return SimpleNamespace(cameras={0: camera}, get_camera=lambda i: camera)
+
+        model = train.MixGaussianModel(args.sh_degree, gaussian_dim=4, rot_4d=True, distortion_args=args)
+        cloud = SimpleNamespace(points=np.ones((3, 3)), colors=np.full((3, 3), 0.4), time=np.ones((3, 1)))
+        model.create_from_pcd(cloud, 1.)
+        model.training_setup(args, cameras("cpu"))
+        sum(p.sum() for g in model.optimizer.param_groups for p in g["params"]).backward()
+        model.optimizer.step()
+        path = self.root / "legacy.pth"
+        torch.save(model.capture(), path)
+        for step in (2, 4):
+            saved = torch.load(path, weights_only=True, map_location="cpu", mmap=True)
+            resumed = train.MixGaussianModel(args.sh_degree, gaussian_dim=4, rot_4d=True, distortion_args=args,
+                                              video_training=True)
+            resumed.restore(saved, args, cameras(device), iteration=step)
+            self.assertTrue(resumed.get_features.is_contiguous())
+            self.assertEqual(resumed.get_features.device.type, device)
+            for group in resumed.optimizer.param_groups:
+                for param in group["params"]:
+                    self.assertTrue(param.is_leaf)
+                    self.assertEqual(param.device.type, device)
+                    retired = step == 4 and group["name"].startswith("cam_")
+                    moment = resumed.optimizer.state[param]["exp_avg"]
+                    self.assertEqual(moment.device.type, "cpu" if retired else device)
+            for t in resumed.capture()[7:11]:
+                self.assertEqual(t.device.type, "cpu" if step == 4 else device)
+            if device == "cuda" and step == 4:
+                reference = model.get_features
+                model.optimizer.zero_grad(set_to_none=True)
+                reference.sum().backward()
+                resumed.get_features.sum().backward()
+                model.optimizer.step()
+                resumed.optimizer.step()
+                torch.testing.assert_close(resumed.get_features.cpu(), model.get_features)
 
     def test_native_resume_replays_updates_without_extra_renders_or_video(self):
         train, gaussian_renderer, args = self.cpu_trainer()
@@ -196,7 +300,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertAlmostEqual(reader._distortion_list[0].deformation_net.max_dx.item(), original[12])
         self.assertGreater(original[10].sum().item(), 0)
         optimizer = original[11]
-        for name in ("xyz", "deformation_0", "grid_0", "cam_rotation", "cam_translation"):
+        for name in ("xyz", "f_dc", "f_rest", "deformation_0", "grid_0", "cam_rotation", "cam_translation"):
             group = next(g for g in optimizer["param_groups"] if g["name"] == name)
             self.assertTrue(any(i in optimizer["state"] for i in group["params"]), name)
         self.assertTrue(any(not torch.equal(q, torch.tensor([1., 0., 0., 0.]))
@@ -342,7 +446,7 @@ class RecoveryTests(unittest.TestCase):
             torch.testing.assert_close(count[:, 0], torch.tensor(denom))
         torch.testing.assert_close(stats[2], stats[3])  # Generated-only batch cannot densify.
         self.assertGreater(stats[2][2].abs().sum().item(), 0)
-        self.assertEqual(self.memory.call_count, 3)  # Startup, after warmup and after timing.
+        self.assertEqual(self.memory.call_count, 4)  # Startup, phase switch, after warmup and after timing.
         self.assertEqual(cuda.synchronize.call_count, 2)
         messages = "\n".join(c.args[0] for c in info.call_args_list)
         self.assertIn("steps 11-60 (3 points): 5.00 steps/s", messages)
