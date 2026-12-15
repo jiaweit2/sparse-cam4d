@@ -12,20 +12,18 @@ import tarfile
 from tempfile import TemporaryDirectory
 from urllib.request import urlopen
 
+from download_models import TORCH_HOME, WEIGHTS, download_weights
+
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = ROOT / ".sparsecam4d"
 ENV = RUNTIME / "wan22-5b-env"
 UV = RUNTIME / "bootstrap/bin/uv"
 SUBMODULES = ROOT / "preprocess/submodules"
-WEIGHTS = RUNTIME / "models"
 CAPTURE_SIZE = (832, 480)
 CLIP_FRAMES = 17
 TRAIN_ITERATIONS = 30_000
 VIDEO_DEPS = {"av": "15.1.0", "pillow": "11.2.1"}
-WAN_REPO = "Wan-AI/Wan2.2-TI2V-5B-Diffusers"
-WAN_REVISION = "b8fff7315c768468a5333511427288870b2e9635"
-WAN_DIR = WEIGHTS / WAN_REPO / WAN_REVISION
 
 
 def command(*args):
@@ -124,39 +122,11 @@ if gpu.total_memory < 23 * 1024**3:
     stamp = ENV / ".native-build"
     if not stamp.exists() or stamp.read_text() != digest.hexdigest():
         command(*install, "--no-build-isolation", "--no-deps", "--reinstall", native)
-    # This import builds the repository's JIT rasterizer. Fail before downloading Wan.
-    command(sys.executable, "-c", """
-import train
-from torchvision.models import AlexNet_Weights
-AlexNet_Weights.IMAGENET1K_V1.get_state_dict(progress=True, check_hash=True)
-""")
+    os.environ["SPARSECAM4D_MODEL_DIR"] = str(WEIGHTS)
+    os.environ["TORCH_HOME"] = str(TORCH_HOME)
+    # Build the JIT rasterizer before downloading the models.
+    command(sys.executable, "-c", "import train")
     stamp.write_text(digest.hexdigest())
     os.environ["PYTHONPATH"] = str(SUBMODULES / "VGGT")
     command(sys.executable, "-c", "from preprocess.wan import WanRefiner; from vggt.models.vggt import VGGT")
     download_weights()
-
-
-def download_weights():
-    from huggingface_hub import hf_hub_download
-
-    models = {
-        "facebook/VGGT-1B": ("860abec7937da0a4c03c41d3c269c366e82abdf9", WEIGHTS / "facebook/VGGT-1B", ["model.pt"]),
-        WAN_REPO: (WAN_REVISION, WAN_DIR, [
-            "model_index.json", "scheduler/scheduler_config.json",
-            "tokenizer/special_tokens_map.json", "tokenizer/spiece.model",
-            "tokenizer/tokenizer.json", "tokenizer/tokenizer_config.json",
-            "text_encoder/config.json", "text_encoder/model.safetensors.index.json",
-            *(f"text_encoder/model-{i:05d}-of-00003.safetensors" for i in range(1, 4)),
-            "transformer/config.json", "transformer/diffusion_pytorch_model.safetensors.index.json",
-            *(f"transformer/diffusion_pytorch_model-{i:05d}-of-00005.safetensors" for i in range(1, 6)),
-            "vae/config.json", "vae/diffusion_pytorch_model.safetensors",
-        ]),
-    }
-    cached = sum(p.stat().st_size for _, folder, files in models.values()
-                 for name in files if (p := folder / name).is_file())
-    if shutil.disk_usage(RUNTIME).free + cached < 44_000_000_000:
-        raise RuntimeError("Insufficient disk for official weights and working space; see README")
-    for repo, (revision, folder, files) in models.items():
-        print(f"Checking {repo} weights under {folder}", flush=True)
-        for filename in files:
-            hf_hub_download(repo, filename, revision=revision, local_dir=folder)

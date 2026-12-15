@@ -41,8 +41,9 @@ class LauncherTests(unittest.TestCase):
         self.git("init", "-b", "main")
         (self.source / "preprocess").mkdir()
         (self.source / "preprocess/wan.py").touch()
+        (self.source / "download_models.py").touch()
         (self.source / "run.py").write_text("import json, sys\nprint(json.dumps(sys.argv[1:]))\n")
-        self.git("add", "run.py", "preprocess/wan.py")
+        self.git("add", "run.py", "preprocess/wan.py", "download_models.py")
         self.git("commit", "-m", "fixture")
 
     def git(self, *args):
@@ -67,7 +68,7 @@ class LauncherTests(unittest.TestCase):
         for options in (["--preset", "turbo"], ["--steps", "4"], ["--preset"]):
             self.assertNotEqual(self.launch(*options, check=False).returncode, 0)
         self.assertFalse(self.clone.exists())
-        self.git("rm", "preprocess/wan.py")
+        self.git("rm", "download_models.py")
         self.git("commit", "-m", "incompatible fork")
         result = self.launch(check=False)
         self.assertNotEqual(result.returncode, 0)

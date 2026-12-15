@@ -47,7 +47,8 @@ fi
 # A checked-out launcher must run its own revision, not fetch different code from main.
 here=$(dirname "$(realpath "${BASH_SOURCE[0]}")")
 if [[ -e $here/.git && $(basename "${BASH_SOURCE[0]}") == launch.sh ]]; then
-    [[ -f $here/run.py && -f $here/preprocess/wan.py ]] || stop "Incomplete Wan2.2 5B checkout at $here."
+    [[ -f $here/run.py && -f $here/preprocess/wan.py && -f $here/download_models.py ]] ||
+        stop "Incomplete Wan2.2 5B + LoRA checkout at $here."
     exec 9< "$here"
     flock -n 9 || stop "Unable to lock $here. Check for another active launcher."
     exec /usr/bin/python3 "$here/run.py" "$input" --batch --output "$results"
@@ -81,5 +82,6 @@ if [[ $fresh == false ]]; then
     git -C "$repo" merge --ff-only --no-overwrite-ignore FETCH_HEAD
 fi
 
-[[ -f $repo/preprocess/wan.py ]] || stop "The managed clone does not contain the Wan2.2 5B workflow."
+[[ -f $repo/preprocess/wan.py && -f $repo/download_models.py ]] ||
+    stop "The managed clone does not contain the Wan2.2 5B + LoRA workflow."
 exec /usr/bin/python3 "$repo/run.py" "$input" --batch --output "$results"

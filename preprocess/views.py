@@ -11,7 +11,8 @@ from scipy.ndimage import distance_transform_edt
 from scipy.spatial.transform import Rotation, Slerp
 from tqdm import tqdm
 
-from .runtime import CLIP_FRAMES, TRAIN_ITERATIONS, WAN_REPO, WAN_REVISION, WEIGHTS
+from download_models import LORA_REPO, LORA_REVISION, VGGT_DIR, WAN_REPO, WAN_REVISION
+from .runtime import CLIP_FRAMES, TRAIN_ITERATIONS
 from .utils.sfm_utils import store_ply_with_time
 from .utils.transforms_utils import extend_anchor_to_all_timestamps
 
@@ -75,7 +76,7 @@ def load_vggt():
     from vggt.models.vggt import VGGT
 
     model = VGGT()
-    model.load_state_dict(torch.load(WEIGHTS / "facebook/VGGT-1B/model.pt", map_location="cpu", weights_only=True))
+    model.load_state_dict(torch.load(VGGT_DIR / "model.pt", map_location="cpu", weights_only=True))
     model.point_head = None  # Only camera-space depth is used; the rig stays fixed.
     return model.cuda().eval()
 
@@ -285,8 +286,9 @@ def main():
     args = parser.parse_args()
     scene = args.scene.resolve()
     capture = json.loads((scene / "capture.json").read_text())
-    if capture.get("model") != WAN_REPO or capture.get("revision") != WAN_REVISION:
-        raise ValueError(f"Expected a fresh Wan2.2 TI2V-5B capture: {scene / 'capture.json'}")
+    if (capture.get("model") != WAN_REPO or capture.get("revision") != WAN_REVISION
+            or capture.get("lora") != LORA_REPO or capture.get("lora_revision") != LORA_REVISION):
+        raise ValueError(f"Expected a fresh Wan2.2 TI2V-5B + NonAR DMD LoRA capture: {scene / 'capture.json'}")
     frames = capture["frames"]
     files = {f"cam{i:02d}": [scene / f"images/cam{i:02d}_{t:04d}.png" for t in range(frames)]
              for i in range(len(capture["videos"]))}

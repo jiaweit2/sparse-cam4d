@@ -1,4 +1,5 @@
-"""Run the pinned Wan APIs on CPU with miniature, locally initialized components."""
+"""Run the pinned Wan and adapter APIs on CPU with miniature, locally initialized components."""
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -6,11 +7,12 @@ from unittest.mock import patch
 
 from diffusers import AutoencoderKLWan, UniPCMultistepScheduler, WanPipeline, WanTransformer3DModel
 import numpy as np
+from safetensors.torch import save_file
 from tokenizers import Tokenizer, models
 import torch
 from transformers import T5TokenizerFast, UMT5Config, UMT5EncoderModel
 
-from preprocess import runtime, wan
+from preprocess import wan
 
 
 def tiny_pipeline():
@@ -28,20 +30,52 @@ def tiny_pipeline():
     )
     transformer = WanTransformer3DModel(
         num_attention_heads=2, attention_head_dim=16, in_channels=48, out_channels=48,
-        ffn_dim=32, num_layers=1, text_dim=32, freq_dim=16,
+        ffn_dim=48, num_layers=30, text_dim=32, freq_dim=16,
     )
     scheduler = UniPCMultistepScheduler(use_flow_sigmas=True, flow_shift=5.0, prediction_type="flow_prediction")
     return WanPipeline(tokenizer=tokenizer, text_encoder=text, vae=vae, scheduler=scheduler,
                        transformer=transformer, expand_timesteps=True)
 
 
+def tiny_adapter(folder):
+    names, tensors = [], {}
+    for i in range(30):
+        for j, suffix in enumerate(["self_attn.q", "self_attn.k", "self_attn.v", "self_attn.o",
+                                    "cross_attn.q", "cross_attn.k", "cross_attn.v", "cross_attn.o",
+                                    "ffn.0", "ffn.2"]):
+            name = f"blocks.{i}.{suffix}"
+            names.append(name)
+            a = torch.zeros(64, 48 if suffix == "ffn.2" else 32)
+            b = torch.zeros(48 if suffix == "ffn.0" else 32, 64)
+            a[0, 1], b[2, 0] = (i + 1) / 32, (j + 1) / 16
+            tensors[f"base_model.model.{name}.lora_A.weight"] = a
+            tensors[f"base_model.model.{name}.lora_B.weight"] = b
+    (folder / "adapter_config.json").write_text(json.dumps({
+        "base_model_name_or_path": "Wan-AI/Wan2.2-TI2V-5B", "peft_type": "LORA",
+        "r": 64, "lora_alpha": 64, "bias": "none", "use_dora": False, "use_rslora": False,
+        "fan_in_fan_out": False, "rank_pattern": {}, "alpha_pattern": {}, "target_modules": names,
+    }))
+    (folder / "inference_overrides.yaml").write_text(
+        "algorithm: {generator_is_causal: false}\nmodel_kwargs: {local_attn_size: -1, timestep_shift: 5.0}\n"
+        "inference: {sampling_steps: 4}\n"
+    )
+    save_file(tensors, folder / "adapter_model.safetensors")
+    return tensors
+
+
 class WanTests(unittest.TestCase):
     def test_local_pipeline_conditions_on_the_entire_clip_and_freezes_observations(self):
         self.addCleanup(torch.set_num_threads, torch.get_num_threads())
         torch.set_num_threads(1)
-        with TemporaryDirectory() as directory, patch.object(wan, "WAN_DIR", Path(directory)):
-            tiny_pipeline().save_pretrained(directory, max_shard_size="32KB")
+        with (TemporaryDirectory() as directory, patch.object(wan, "WAN_DIR", Path(directory)),
+              patch.object(wan, "LORA_DIR", Path(directory))):
+            pipe = tiny_pipeline()
+            pipe.save_pretrained(directory, max_shard_size="512KB")
+            tiny_adapter(Path(directory))
             refine = wan.WanRefiner(device="cpu")
+            base = pipe.transformer.blocks[29].attn2.to_out[0].weight.detach().bfloat16().float()
+            base[2, 1] += 30 / 32 * 8 / 16
+            torch.testing.assert_close(refine.transformer.blocks[29].attn2.to_out[0].weight, base.bfloat16())
         video = np.zeros((5, 32, 64, 3), dtype=np.uint8)
         video[1:] = 155
         observed = np.ones(video.shape[:3], dtype=bool)
@@ -53,13 +87,13 @@ class WanTests(unittest.TestCase):
             output = refine(video, observed)
         self.assertEqual(output.shape, video.shape)
         self.assertEqual(output.dtype, np.uint8)
-        self.assertEqual(forward.call_count, 10)
+        self.assertEqual([call.kwargs["timestep"][0, 3].item() for call in forward.call_args_list],
+                         [999, 937, 833, 624])
         for call in forward.call_args_list:
             values, ts = call.kwargs["hidden_states"], call.kwargs["timestep"]
             self.assertEqual(values.shape, (1, 48, 2, 2, 4))
             self.assertEqual(ts.shape, (1, 4))
             self.assertTrue((ts[0, :3] == 0).all())
-            self.assertTrue(0 < ts[0, 3] < 600)
             torch.testing.assert_close(values[:, :, 0], reference[:, :, 0])
             torch.testing.assert_close(values[:, :, 1, :, :2], reference[:, :, 1, :, :2])
             self.assertFalse(torch.equal(values[:, :, 1, :, 2:], reference[:, :, 1, :, 2:]))
@@ -76,26 +110,39 @@ class WanTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Incompatible Wan2.2"):
                 wan.WanRefiner(device="cpu")
 
-    def test_download_only_pinned_vggt_and_complete_5b_snapshot(self):
-        with (patch("huggingface_hub.hf_hub_download") as download,
-              patch.object(runtime.shutil, "disk_usage") as disk):
-            disk.return_value.free = 0
-            with self.assertRaisesRegex(RuntimeError, "Insufficient disk"):
-                runtime.download_weights()
-            download.assert_not_called()
-            disk.return_value.free = 50_000_000_000
-            runtime.download_weights()
-        self.assertEqual({c.args[0] for c in download.call_args_list}, {"facebook/VGGT-1B", runtime.WAN_REPO})
-        files = set()
-        for call in download.call_args_list:
-            if call.args[0] == runtime.WAN_REPO:
-                self.assertEqual(call.kwargs["revision"], runtime.WAN_REVISION)
-                self.assertEqual(call.kwargs["local_dir"], runtime.WEIGHTS / runtime.WAN_REPO / runtime.WAN_REVISION)
-                files.add(call.args[1])
-        self.assertIn("vae/diffusion_pytorch_model.safetensors", files)
-        self.assertIn("tokenizer/spiece.model", files)
-        self.assertIn("scheduler/scheduler_config.json", files)
-        self.assertEqual(len([f for f in files if f.endswith(".safetensors")]), 9)
+    def test_native_attention_and_ffn_pairs_fuse_once_without_overwriting_base_files(self):
+        transformer = tiny_pipeline().transformer
+        with TemporaryDirectory() as directory, patch.object(wan, "LORA_DIR", Path(directory)):
+            tiny_adapter(Path(directory))
+            block = transformer.blocks[0]
+            layers = [block.attn1.to_q, block.attn1.to_k, block.attn1.to_v, block.attn1.to_out[0],
+                      block.attn2.to_q, block.attn2.to_k, block.attn2.to_v, block.attn2.to_out[0],
+                      block.ffn.net[0].proj, block.ffn.net[2]]
+            originals = [layer.weight.detach().clone() for layer in layers]
+            path = Path(directory) / "adapter_model.safetensors"
+            original_file = path.read_bytes()
+            wan.merge_lora(transformer)
+            self.assertEqual(path.read_bytes(), original_file)
+            for i, (layer, expected) in enumerate(zip(layers, originals)):
+                expected[2, 1] += (i + 1) / 512
+                torch.testing.assert_close(layer.weight, expected)
+
+    def test_malformed_adapter_cannot_silently_leave_a_partial_merge(self):
+        transformer = tiny_pipeline().transformer
+        first = transformer.blocks[0].attn1.to_q.weight.detach().clone()
+        with TemporaryDirectory() as directory, patch.object(wan, "LORA_DIR", Path(directory)):
+            tensors = tiny_adapter(Path(directory))
+            last = "base_model.model.blocks.29.ffn.2.lora_B.weight"
+            path = Path(directory) / "adapter_model.safetensors"
+            for bad in (torch.full((32, 64), torch.nan), torch.zeros(32, 1), None):
+                if bad is None:
+                    tensors.pop(last)
+                else:
+                    tensors[last] = bad
+                save_file(tensors, path)
+                with self.assertRaisesRegex(ValueError, "LoRA"):
+                    wan.merge_lora(transformer)
+                torch.testing.assert_close(transformer.blocks[0].attn1.to_q.weight, first)
 
 
 if __name__ == "__main__":

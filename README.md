@@ -10,9 +10,35 @@
 This fork of [SparseCam4D](https://github.com/inspatio/sparse-cam4d) projects
 synchronized footage into virtual cameras and uses
 [Wan2.2 TI2V-5B](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B-Diffusers)
-to complete missing regions. This is the only generator for your own videos.
+with the [Perflow-Shuai NonAR DMD four-step LoRA](https://huggingface.co/Perflow-Shuai/Wan2.2-5B-NonAR-DMD-4Step-LoRA-r64-iter1600/tree/3e23ff0e949cec32c3dce7213fc55e182c9f142c)
+to complete missing regions. The adapter is required, not an optional preset.
 It trains **one native 4D Gaussian scene per recording folder** with SparseCam4D's
 distortion fields, not separate splats per frame.
+
+## Download models only (optional)
+
+Save [download_models.py](download_models.py) from this revision on Ubuntu
+and run this **in the folder containing that one file**:
+
+```bash
+python3 download_models.py
+```
+
+No checkout, packages, GPU, videos or training are needed. This uses Python
+3.8+ and HTTPS to fetch **25 files (40.12 GB)**: the 5B Diffusers model
+including UMT5, tokenizer and VAE, the rank-64 iteration-1600 adapter and
+settings, VGGT and Torchvision AlexNet for the training loss. It does not
+download the duplicate native LoRA, install the training environment or
+start training. `python3 download_models.py --list` previews paths and sizes.
+
+The downloader and training share `~/.cache/sparsecam4d/models` across
+checkouts. Use the same Linux user and persistent disk. To choose another
+location, set `export SPARSECAM4D_MODEL_DIR=/absolute/persistent/path`
+before **both** commands. Rerun the same command after an interruption:
+it resumes `.part` files where supported and verifies SHA-256 before reuse.
+If verification fails, move the indicated file aside and rerun. A complete
+model cache needs no model downloads, though training still needs the code,
+dependencies and toolkit. An older `main` checkout cannot use this workflow.
 
 ## Train from videos (Ubuntu, one RTX 4090)
 
@@ -34,8 +60,9 @@ branch. It does not switch to `main`.
 bash launch.sh ~/4DGS
 ```
 
-**Without a checkout:** this standalone command always takes the version
-**published on `main`**, not an unmerged branch:
+**Without a checkout:** only use the following training command **after
+the 5B + LoRA workflow is published on `main`**. It always fetches `main`,
+not the branch or the standalone model downloader:
 
 ```bash
 (f=$(mktemp) && trap 'rm -f "$f"' EXIT && curl -fsSL https://raw.githubusercontent.com/jiaweit2/sparse-cam4d/main/launch.sh -o "$f" && bash "$f" ~/4DGS)
@@ -63,7 +90,7 @@ a fresh results parent, append a second path, e.g. `bash launch.sh ~/4DGS ~/new-
 NVIDIA driver for CUDA 12.4 (550.54.15 or newer recommended), Bash, curl and HTTPS access,
 a free 24 GB GPU with BF16 support, and enough system RAM for staged inference
 (plan for 64 GB or more). Budget **at least 80 GB free** for the environment,
-caches and about 40 GB of model files, **plus space for all scenes' images,
+caches and about 41 GB of model files, **plus space for all scenes' images,
 projections and checkpoints**. These are planning estimates, not measured
 peak memory or throughput on a 4090.
 
@@ -77,8 +104,8 @@ Use a writable checkout path without spaces for CUDA builds.
 No preinstalled CUDA toolkit, Conda, FFmpeg CLI or COLMAP is required. The
 launcher does not install or change the driver. First run needs internet
 access to GitHub, PyPI, NVIDIA, Hugging Face and PyTorch's download host.
-The selected repositories are public; if your network requires authenticated
-Hub access, configure it externally, not in the repo. Review the original
+The model downloader uses public HTTPS endpoints on Hugging Face and
+PyTorch's download host. Review the original
 project and weight licenses, including [VGGT's noncommercial terms](https://huggingface.co/facebook/VGGT-1B).
 
 **Recording requirements.** Use the same constant frame rate, start, frame
@@ -103,11 +130,15 @@ that will be copied unchanged. A target with less than 20% coverage stops the ru
 
 Only holes and low-confidence regions use the generated RGB. The wrapper
 seeds holes from nearby observed pixels in the same frame and encodes the
-**entire projected clip for one camera**. It runs the last 10 of 50 UniPC
-steps on partially noised latents, holding fully observed patches fixed.
-It then restores every trusted pixel exactly. The extracted real images
-never pass through Wan. This is a custom completion method, not a pretrained
-multi-view or inpainting mode. Depth errors, thin objects, reflections and
+**entire projected clip for one camera**. It uses the adapter's four
+full-sequence Flow-UniPC steps (shift 5, scale 1, no classifier-free guidance).
+Fully observed patches stay fixed. Mixed regions get the projected latent
+back at every step in proportion to their observed coverage. The wrapper
+then restores every trusted pixel exactly. Real anchors are never regenerated.
+
+**The adapter was published for text-to-video, not masked refinement or
+camera control.** The four-step schedule starts near pure noise, so unseen
+areas can contain invented content. Depth errors, thin objects, reflections and
 poor overlap can cause ghosts or incorrect occlusion. Completed regions
 can flicker, disagree across cameras or bias training. Inspect the projections
 and `diffusion/` images before treating reconstructed details as observations.
@@ -132,12 +163,14 @@ More frames also increase training memory and disk use.
    initialize only VGGT at its Git pin, verify local NVIDIA
    compiler/runtime/header archives by SHA-256, and build `simple-knn` and the
    project's JIT rasterizer. Existing installs and downloads are reused.
-   `.sparsecam4d/` holds the `wan22-5b-env` environment, toolkit, extension
-   cache and model files; uv and Torch also use their normal user caches.
-2. Fetch VGGT, the [pinned 5B Diffusers conversion](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B-Diffusers/tree/b8fff7315c768468a5333511427288870b2e9635)
-   (transformer, VAE, UMT5, tokenizer and scheduler) and AlexNet perceptual-loss
-   weights. The Wan cache is revision-specific. Record the model and revision
-   in `capture.json` and build `vggt.ply` from the first synchronized images.
+   `.sparsecam4d/` holds the `wan22-5b-env` environment, toolkit and extension
+   cache. Model files live separately in the [shared cache](#download-models-only-optional).
+2. Verify or fetch the pinned models with the same downloader. Record the
+   [5B conversion](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B-Diffusers/tree/b8fff7315c768468a5333511427288870b2e9635)
+   and adapter revisions in `capture.json`. Build `vggt.ply` from the first
+   synchronized images. For refinement, validate and fuse all 300 native Wan
+   attention and feed-forward LoRA pairs into the Diffusers transformer on
+   CPU without modifying cached weights. Missing or incompatible assets stop the run.
 3. Project the fitted, uncropped images (up to 832×480) at their original
    frame cadence. This uses a lower resolution than Wan's native 1280×704
    setting; there is no resampling to its nominal 24 fps. For inference only,

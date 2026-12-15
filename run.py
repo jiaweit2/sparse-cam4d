@@ -8,9 +8,8 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-from preprocess.runtime import (
-    CAPTURE_SIZE, ROOT, RUNTIME, TRAIN_ITERATIONS, WAN_REPO, WAN_REVISION, ensure_python, prepare_runtime,
-)
+from download_models import LORA_REPO, LORA_REVISION, WAN_REPO, WAN_REVISION, WEIGHTS
+from preprocess.runtime import CAPTURE_SIZE, ROOT, RUNTIME, TRAIN_ITERATIONS, ensure_python, prepare_runtime
 
 
 VIDEO_TYPES = {".mp4", ".mov", ".mkv", ".avi", ".m4v", ".webm"}
@@ -110,8 +109,9 @@ def decode(videos, limit, destination=None):
 
 def run(args):
     directory = args.videos.resolve()
-    if RUNTIME == directory or directory in RUNTIME.parents or RUNTIME in directory.parents:
-        raise ValueError(f"Keep recordings separate from the runtime at {RUNTIME}")
+    for cache in (RUNTIME, WEIGHTS):
+        if cache == directory or directory in cache.parents or cache in directory.parents:
+            raise ValueError(f"Keep recordings separate from the runtime and models at {cache}")
     if args.batch:
         parent = (args.output or ROOT / "output").resolve()
         targets = [(folder, parent / folder.name) for folder in scene_directories(directory)]
@@ -127,8 +127,9 @@ def run(args):
                 raise ValueError("Use a separate output directory outside the recordings")
             if output.exists() or output.is_symlink():
                 raise ValueError(f"{output} already exists; choose a fresh --output path")
-            if output == RUNTIME or RUNTIME in output.parents:
-                raise ValueError(f"Keep outputs separate from the runtime at {RUNTIME}")
+            for cache in (RUNTIME, WEIGHTS):
+                if output == cache or cache in output.parents or output in cache.parents:
+                    raise ValueError(f"Keep outputs separate from the runtime and models at {cache}")
             if "${" in str(output):
                 raise ValueError("Choose an output path without OmegaConf interpolation syntax (${)")
         scenes.append((output, discover(folder)))
@@ -148,10 +149,11 @@ def run(args):
             images = Path(tmp) / str(i)
             images.mkdir()
             manifest = decode(videos, args.frames, images)
-            manifest.update(views_per_gap=args.views_per_gap, model=WAN_REPO, revision=WAN_REVISION)
+            manifest.update(views_per_gap=args.views_per_gap, model=WAN_REPO, revision=WAN_REVISION,
+                            lora=LORA_REPO, lora_revision=LORA_REVISION)
             staged.append((output, images, manifest))
 
-        print("Experimental: calibrated projections with Wan2.2 5B completion. "
+        print("Experimental: calibrated projections with Wan2.2 5B + four-step NonAR DMD LoRA. "
               "Generated pixels are not measurements.", flush=True)
         prepare_runtime()
         for i, (output, images, manifest) in enumerate(staged, 1):

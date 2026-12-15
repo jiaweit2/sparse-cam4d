@@ -14,8 +14,9 @@ from PIL import Image
 from plyfile import PlyData
 from scipy.spatial.transform import Rotation
 
+import download_models as models
 import run
-from preprocess import runtime, views
+from preprocess import views
 
 
 def record(path, camera, length=3, rate=6):
@@ -149,8 +150,10 @@ class VideoTests(unittest.TestCase):
             capture = json.loads((output / "capture.json").read_text())
             self.assertEqual(capture["videos"], [str(p) for p in sorted(folder.iterdir())])
             self.assertEqual((capture["frames"], capture["views_per_gap"]), (3, 1))
-            self.assertEqual(capture["model"], runtime.WAN_REPO)
-            self.assertEqual(capture["revision"], runtime.WAN_REVISION)
+            self.assertEqual(capture["model"], models.WAN_REPO)
+            self.assertEqual(capture["revision"], models.WAN_REVISION)
+            self.assertEqual(capture["lora"], models.LORA_REPO)
+            self.assertEqual(capture["lora_revision"], models.LORA_REVISION)
             self.assertEqual(len(list((output / "images").glob("*.png"))), 15)
 
     def test_wrapper_to_native_trainer(self):

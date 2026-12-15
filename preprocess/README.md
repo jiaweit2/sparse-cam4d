@@ -3,7 +3,9 @@
 **For your own videos, use the [one-command Wan2.2 5B quick start](../README.md#train-from-videos-ubuntu-one-rtx-4090)**
 for a single scene or a folder of scenes.
 That workflow uses `views.py` for per-timestamp VGGT projections and `wan.py`
-for experimental temporal completion. Do not install the legacy dependencies
+for experimental temporal completion with the four-step NonAR DMD LoRA.
+The [standalone downloader](../README.md#download-models-only-optional)
+prefetches just that workflow's models. Do not install the legacy dependencies
 or run the stages below first.
 
 ## Legacy benchmark preprocessing (ViewCrafter)

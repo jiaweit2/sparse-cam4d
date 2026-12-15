@@ -1,12 +1,65 @@
-"""Masked video-to-video refinement with the pinned Wan2.2 TI2V-5B components."""
+"""Masked video refinement with Wan2.2 TI2V-5B and the four-step NonAR DMD LoRA."""
 from contextlib import contextmanager
+import json
 
 from diffusers import AutoencoderKLWan, UniPCMultistepScheduler, WanPipeline
 import numpy as np
+from safetensors import safe_open
 import torch
 import torch.nn.functional as F
+import yaml
 
-from .runtime import CLIP_FRAMES, WAN_DIR
+from download_models import LORA_DIR, WAN_DIR
+from .runtime import CLIP_FRAMES
+
+
+LORA_TARGETS = {
+    "self_attn.q": "attn1.to_q", "self_attn.k": "attn1.to_k",
+    "self_attn.v": "attn1.to_v", "self_attn.o": "attn1.to_out.0",
+    "cross_attn.q": "attn2.to_q", "cross_attn.k": "attn2.to_k",
+    "cross_attn.v": "attn2.to_v", "cross_attn.o": "attn2.to_out.0",
+    "ffn.0": "ffn.net.0.proj", "ffn.2": "ffn.net.2",
+}
+
+
+@torch.no_grad()
+def merge_lora(transformer):
+    """Validate every native Wan adapter pair before fusing one CPU layer at a time."""
+    config = json.loads((LORA_DIR / "adapter_config.json").read_text())
+    overrides = yaml.safe_load((LORA_DIR / "inference_overrides.yaml").read_text())
+    targets = {f"blocks.{i}.{source}": f"blocks.{i}.{dest}"
+               for i in range(30) for source, dest in LORA_TARGETS.items()}
+    if (len(transformer.blocks) != 30 or config["base_model_name_or_path"] != "Wan-AI/Wan2.2-TI2V-5B"
+            or config["peft_type"] != "LORA" or config["r"] != 64 or config["lora_alpha"] != 64
+            or config["bias"] != "none" or config["use_dora"] or config["use_rslora"]
+            or config["fan_in_fan_out"] or config["rank_pattern"] or config["alpha_pattern"]
+            or sorted(config["target_modules"]) != sorted(targets)):
+        raise ValueError(f"Incompatible Wan2.2 5B rank-64 LoRA configuration in {LORA_DIR}")
+    if (overrides["algorithm"]["generator_is_causal"] is not False
+            or overrides["model_kwargs"]["local_attn_size"] != -1
+            or overrides["model_kwargs"]["timestep_shift"] != 5.0
+            or overrides["inference"]["sampling_steps"] != 4):
+        raise ValueError("Expected full-sequence NonAR DMD, four Flow-UniPC steps with shift 5")
+
+    expected = {f"base_model.model.{name}.lora_{side}.weight" for name in targets for side in ("A", "B")}
+    with safe_open(LORA_DIR / "adapter_model.safetensors", framework="pt", device="cpu") as adapter:
+        if set(adapter.keys()) != expected:
+            raise ValueError("Expected exactly 300 native Wan LoRA A/B pairs")
+        layers = []
+        for name, dest in targets.items():
+            layer = transformer.get_submodule(dest)
+            a, b = (adapter.get_tensor(f"base_model.model.{name}.lora_{side}.weight") for side in ("A", "B"))
+            if (not isinstance(layer, torch.nn.Linear) or layer.weight.device.type != "cpu"
+                    or a.shape != (64, layer.in_features) or b.shape != (layer.out_features, 64)
+                    or a.dtype != torch.float32 or b.dtype != torch.float32
+                    or not torch.isfinite(a).all() or not torch.isfinite(b).all()):
+                raise ValueError(f"Invalid LoRA tensors or destination: {name} -> {dest}")
+            layers.append((layer.weight, a, b))
+        for weight, a, b in layers:
+            merged = torch.addmm(weight.float(), b, a, alpha=config["lora_alpha"] / config["r"]).to(weight.dtype)
+            if not torch.isfinite(merged).all():
+                raise ValueError("Non-finite weights after Wan2.2 LoRA fusion")
+            weight.copy_(merged)
 
 
 @contextmanager
@@ -47,6 +100,7 @@ class WanRefiner:
         if stats.shape != (2, 48) or not torch.isfinite(stats).all() or (stats[1] <= 0).any():
             raise RuntimeError("Invalid Wan2.2 VAE latent normalization")
         self.mean, self.std = stats.view(2, 1, 48, 1, 1, 1)
+        merge_lora(self.transformer)
         with on_device(pipe.text_encoder, self.device):
             self.prompt, _ = pipe.encode_prompt(
                 prompt="Continuous real footage from a fixed camera, natural detail and consistent motion.",
@@ -72,26 +126,24 @@ class WanRefiner:
         # alone, then groups of four. Fully observed patches stay clean at t=0.
         known = torch.from_numpy(observed).to(self.device, torch.float32)
         known = torch.cat((known[:1].expand(3, -1, -1), known))
-        editable = F.avg_pool3d(known[None, None], (4, 32, 32)) < 1
-        mask = editable.repeat_interleave(2, -2).repeat_interleave(2, -1)
-        tokens = editable.flatten(1).float()
+        missing = F.avg_pool3d(1 - known[None, None], (4, 16, 16))
+        tokens = (F.max_pool3d(missing, (1, 2, 2)) > 0).flatten(1).float()
 
-        # Use only the low-noise tail (~0.56 initial flow sigma), never a
-        # random video or a single image as the source for later timestamps.
-        self.scheduler.set_timesteps(50, device=self.device)
-        self.scheduler.set_begin_index(40)
-        timesteps = self.scheduler.timesteps[self.scheduler.begin_index:]
+        # The DMD schedule starts near pure noise. Reinject the aligned projection
+        # in proportion to observed coverage, even within partially missing patches.
+        self.scheduler.set_timesteps(4, device=self.device)
+        timesteps = self.scheduler.timesteps
         noise = torch.randn(clean.shape, device=self.device, generator=self.generator)
         latents = self.scheduler.add_noise(clean, noise, timesteps[:1])
         with on_device(self.transformer, self.device):
             for t in timesteps:
-                latents = torch.where(mask, latents, clean)
+                latents = torch.lerp(clean, latents, missing)
                 velocity = self.transformer(
                     hidden_states=latents.to(self.transformer.dtype), timestep=tokens * t,
                     encoder_hidden_states=self.prompt, return_dict=False,
                 )[0]
                 latents = self.scheduler.step(velocity.float(), t, latents, return_dict=False)[0]
-        latents = torch.where(mask, latents, clean)
+        latents = torch.lerp(clean, latents, missing)
         if not torch.isfinite(latents).all():
             raise RuntimeError("Non-finite Wan2.2 denoising result")
         with on_device(self.vae, self.device):
