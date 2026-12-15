@@ -2,6 +2,7 @@
 from argparse import ArgumentParser
 from contextlib import ExitStack
 import json
+import os
 from pathlib import Path
 import random
 import sys
@@ -177,7 +178,8 @@ class RecoveryTests(unittest.TestCase):
 
         # No depth priors here: enable the conservative RGB-only autograd pass for comparison.
         args.lambda_depth = 1.
-        with patch.object(torch.autograd, "grad", wraps=torch.autograd.grad) as extra:
+        with (patch.dict(os.environ, SPARSECAM4D_PREFETCH="0"),
+              patch.object(torch.autograd, "grad", wraps=torch.autograd.grad) as extra):
             run()
         self.assertGreater(extra.call_count, 0)
         self.assertEqual(len(samples), 12)
@@ -202,7 +204,8 @@ class RecoveryTests(unittest.TestCase):
 
         args.lambda_depth = 0.
         samples.clear()
-        with patch.object(torch.autograd, "grad", side_effect=AssertionError("second rasterizer backward")):
+        with (patch.dict(os.environ, SPARSECAM4D_PREFETCH="1"),
+              patch.object(torch.autograd, "grad", side_effect=AssertionError("second rasterizer backward"))):
             run(self.model / "chkpnt2.pth")
         self.assertEqual(samples, expected_samples)
         self.assertTrue(all(s[-2:] == (True, True) for s in samples[:4]))

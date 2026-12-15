@@ -1,5 +1,6 @@
 """CPU integration tests: real video I/O and scene creation, no model downloads."""
 import json
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -197,6 +198,16 @@ class VideoTests(unittest.TestCase):
             self.assertEqual(len(list((output / "images").glob("*.png"))), 15)
 
     def test_720p_wrapper_to_native_trainer(self):
+        self.check_720p_scene(518)
+
+    def test_high_detail_720p_wrapper_uses_patch_aligned_grid_and_tensor_projection(self):
+        with (patch.dict(os.environ, SPARSECAM4D_VGGT_EDGE="672", SPARSECAM4D_PROJECTION="cuda"),
+              patch.object(views, "projection_device", return_value="cpu") as select,
+              patch.object(views, "project", side_effect=AssertionError("NumPy rasterizer ran"))):
+            self.check_720p_scene(672)
+            select.assert_called_once_with("cuda")
+
+    def check_720p_scene(self, edge):
         for i, path in enumerate(sorted(self.videos.iterdir())):
             record(path, i, size=(1280, 720))
         originals = {p: p.read_bytes() for p in self.videos.iterdir()}
@@ -235,12 +246,15 @@ class VideoTests(unittest.TestCase):
             with self.assertRaisesRegex(SystemExit, "without the final checkpoint"):
                 run.main()
 
+        capture = json.loads((self.scene / "capture.json").read_text())
+        self.assertEqual(capture["vggt_edge"], edge)
+        self.assertEqual(capture["projection"], "cuda" if edge == 672 else "auto")
         self.assertEqual(stages, ["project", "refine", "train"])
         prepare.assert_called_once_with()
         load.assert_called_once_with()
         self.assertEqual(predict.call_count, 2)
         for t, call in enumerate(predict.call_args_list):
-            self.assertEqual(call.args[1].shape, (3, 294, 518, 3))
+            self.assertEqual(call.args[1].shape, (3, 378 if edge == 672 else 294, edge, 3))
             np.testing.assert_allclose(call.args[1][:, 0, 0, 1], [80 * t] * 3, atol=6)
         self.assertEqual(refiner.return_value.call_count, 2)
         for call in refiner.return_value.call_args_list:
@@ -338,11 +352,44 @@ class VideoTests(unittest.TestCase):
             prepare.assert_not_called()
             train.assert_not_called()
 
+    def test_geometry_resume_reuses_recorded_choices_and_rejects_conflicts_before_gpu_setup(self):
+        args = ["run.py", str(self.videos), "--output", str(self.scene)]
+        with (patch.object(sys, "argv", args), patch.object(run, "ensure_python"),
+              patch.object(run, "prepare_runtime") as prepare, patch.object(run, "train_scene") as train):
+            for option, value in (("VGGT_EDGE", "640"), ("PROJECTION", "gpu"), ("PREFETCH", "2"),
+                                  ("CONCURRENT_VIEWS", "yes"), ("COMPILE", "on")):
+                with patch.dict(os.environ, {"SPARSECAM4D_" + option: value}), self.assertRaisesRegex(SystemExit, option):
+                    run.main()
+            prepare.assert_not_called()
+            with patch.dict(os.environ, SPARSECAM4D_VGGT_EDGE="672", SPARSECAM4D_PROJECTION="cpu"):
+                run.main()
+            manifest = self.scene / "capture.json"
+            original = manifest.read_bytes()
+            args.append("--resume")
+            run.main()
+            train.assert_called_with(self.scene, "project", None)
+            self.assertEqual(views.geometry_options(json.loads(original)), {"projection": "cpu", "vggt_edge": 672})
+            prepare.reset_mock()
+            for option, value in (("VGGT_EDGE", "518"), ("PROJECTION", "auto")):
+                with (patch.dict(os.environ, {"SPARSECAM4D_" + option: value}),
+                      self.assertRaisesRegex(SystemExit, "geometry overrides")):
+                    run.main()
+            self.assertEqual(original, manifest.read_bytes())
+            prepare.assert_not_called()
+
     def test_resume_skips_finished_stages_and_rejects_changed_input_or_views(self):
         args = ["run.py", str(self.videos), "--output", str(self.scene)]
         with (patch.object(sys, "argv", args), patch.object(run, "ensure_python"),
               patch.object(run, "prepare_runtime") as prepare, patch.object(run, "train_scene") as train):
             run.main()
+            # A pre-options 720p scene must keep its exact original checkpoint digest.
+            manifest = self.scene / "capture.json"
+            capture = json.loads(manifest.read_text())
+            del capture["projection"], capture["vggt_edge"]
+            manifest.write_text(json.dumps(capture))
+            original = manifest.read_bytes()
+            run.finish_stage(self.scene, run.EXTRACTED)
+            self.assertEqual(views.geometry_options(capture), {"projection": "cpu", "vggt_edge": 518})
             args.append("--resume")
             with patch.object(run, "decode", side_effect=AssertionError("decoded twice")):
                 run.main()
@@ -363,6 +410,7 @@ class VideoTests(unittest.TestCase):
                 run.finish_stage(self.scene, run.PREPARED)
                 run.main()
                 train.assert_called_with(self.scene, "train", None)
+                self.assertEqual(manifest.read_bytes(), original)
                 prepare.assert_called_with(training_only=True)
                 model = self.scene / "model"
                 model.mkdir()
@@ -450,6 +498,9 @@ class ProjectionTests(unittest.TestCase):
         depth[2, 2] = 4
         points, colors, trusted = views.unproject(source, rgb, depth, np.ones_like(depth))
         np.testing.assert_allclose(points, [[5, 3, 1]])
+        cloud, pixels, mask = views.unproject(source, rgb, depth, np.ones_like(depth), "cpu")
+        np.testing.assert_array_equal(cloud[mask], points)
+        np.testing.assert_array_equal(pixels[mask], colors)
         target = dict(width=7, height=5, fx=6, fy=8, cx=2, cy=3,
                       transform_matrix=[[0, -1, 0, 4], [1, 0, 0, 1], [0, 0, 1, -3], [0, 0, 0, 1]])
         # Same target ray at twice the distance, a point behind and one outside.
@@ -459,10 +510,46 @@ class ProjectionTests(unittest.TestCase):
         rgba = views.project(target, points, colors, trusted)
         self.assertEqual(np.count_nonzero(rgba[..., 3]), 1)
         np.testing.assert_array_equal(rgba[1, 5], [5, 80, 255, 255])
+        np.testing.assert_array_equal(views.project_tensor(target, cloud, pixels, mask, chunk=2), rgba)
         trusted[0] = False
         self.assertFalse(views.project(target, points, colors, trusted).any())
         with self.assertRaisesRegex(ValueError, "No valid VGGT depth"):
             views.unproject(source, rgb, depth, np.zeros_like(depth))
+
+    def test_projection_device_selection(self):
+        with patch.object(torch.cuda, "is_available", return_value=False):
+            self.assertIsNone(views.projection_device("auto"))
+            with self.assertRaisesRegex(RuntimeError, "requires CUDA"):
+                views.projection_device("cuda")
+        with (patch.object(torch.cuda, "is_available", return_value=True),
+              patch.object(torch.cuda, "mem_get_info", return_value=(2**29, 24 * 2**30)) as memory):
+            self.assertIsNone(views.projection_device("auto"))
+            self.assertEqual(views.projection_device("cuda"), "cuda")
+            memory.return_value = 2**32, 24 * 2**30
+            self.assertEqual(views.projection_device("auto"), "cuda")
+            self.assertIsNone(views.projection_device("cpu"))
+
+    def test_tensor_occluders_ties_and_pixel_rounding(self):
+        self.check_tensor_projection("cpu")
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA scatter-reduce")
+    def test_cuda_occluders_ties_and_pixel_rounding(self):
+        self.check_tensor_projection("cuda")
+
+    def check_tensor_projection(self, device):
+        camera = dict(width=5, height=2, fx=1, fy=1, cx=0, cy=0, transform_matrix=np.eye(4).tolist())
+        points = np.array([[0, 0, 2], [1, 0, 1], [0, 0, 1], [1.5, 0, 1], [1, 0, 1],
+                           [1, 0, 1], [0, 1, -1], [0, 1, 0], [np.nan, 1, 1], [5, 1, 1],
+                           [3.5, 0, 1], [4, 0, 1.00001]], dtype=np.float32)
+        colors = np.arange(len(points) * 3, dtype=np.uint8).reshape(-1, 3)
+        trusted = np.ones(len(points), dtype=bool)
+        trusted[[2, 5]] = False
+        expected = views.project(camera, points, colors, trusted)
+        self.assertEqual(expected[0, :, 3].tolist(), [0, 255, 255, 0, 255])
+        np.testing.assert_array_equal(expected[0, [1, 2, 4], :3], colors[[4, 3, 10]])
+        inputs = [torch.as_tensor(x, device=device) for x in (points, colors, trusted)]
+        for chunk in (1, 3, 17):
+            np.testing.assert_array_equal(views.project_tensor(camera, *inputs, chunk=chunk), expected)
 
     def test_independent_depth_scales_align_to_fixed_baselines(self):
         poses, k, *_ = geometry(None, np.zeros((3, 10, 10, 3)))

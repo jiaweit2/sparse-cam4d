@@ -17,7 +17,7 @@ from pathlib import Path
 from time import perf_counter
 import torch
 from torch import nn
-from utils.loss_utils import l1_loss, ssim, PerceptualLoss, l2_loss
+from utils.loss_utils import l1_loss, ssim, PerceptualLoss, l2_loss, queue_second_target
 from utils.general_utils import get_expon_lr_func
 from gaussian_renderer import differentiable_render_with_hexplane
 import sys
@@ -32,8 +32,9 @@ from torchvision.utils import make_grid
 import numpy as np
 from omegaconf import OmegaConf
 from omegaconf.dictconfig import DictConfig
-from utils.data_utils import DeviceImageCache, generate_dataloader
+from utils.data_utils import DeviceImageCache, generate_dataloader, training_batches
 from utils import checkpoints
+from utils.video_options import training_options
 from utils.video_training import adjust_training_memory, restore_training_state, set_trainable, training_state
 from utils.log_utils import TimeLogger
 import json
@@ -137,6 +138,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     first_iter = 1
     continuation = None
     scene_id = None
+    options = training_options() if dataset.video_recovery else {}
     if dataset.video_recovery:
         if gaussian_dim != 4 or not dataset.weighted_sample or dataset.loader_workers or pipe.env_map_res:
             raise ValueError("Video recovery requires the generated 4D scene, stratified sampler and in-process loader")
@@ -199,7 +201,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
     #! Init Loss Function and Loss Weight
     logger.info(f"Init Perceptual Loss with {dataset.lpips_net}")
-    perceptual_loss = PerceptualLoss(dataset.lpips_net, device=f'cuda:0', spatial=dataset.lpips_spatial)
+    perceptual_loss = PerceptualLoss(dataset.lpips_net, device=f'cuda:0', spatial=dataset.lpips_spatial,
+                                     compile_head=options.get("compile", False))
     flow_l1_weight = get_expon_lr_func(opt.flow_l1_weight_init, opt.flow_l1_weight_final, max_steps=opt.iterations)     # initialized but not used
     depth_l1_weight = get_expon_lr_func(opt.depth_l1_weight_init, opt.depth_l1_weight_final, max_steps=opt.iterations)  # initialized but not used
     if dataset.lpips_decay: # disabled by default setting
@@ -223,9 +226,11 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
     cache = None
     if dataset.video_recovery:
+        logger.info(f"Video training options: {options}")
         cache = training_dataset.device_cache = DeviceImageCache(
             gaussians.get_xyz.device, training_dataset.viewpoint_stack, ssim=bool(opt.lambda_dssim),
-            lpips=opt.lambda_lpips > 0 and dataset.lpips_net == "alex" and dataset.lpips_spatial)
+            lpips=opt.lambda_lpips > 0 and dataset.lpips_net == "alex" and dataset.lpips_spatial,
+            concurrent=options["concurrent_views"])
         adjust_training_memory(gaussians, cache, warmup=True)
         memory_points = len(gaussians.get_xyz)
         timed_from = first_iter + 9
@@ -238,13 +243,9 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 hyper.distortion_optim_from_iter + 1, opt.densify_until_iter}
     iteration = first_iter
     #! Training Loop
-    while iteration < opt.iterations + 1:
-        if sampler is not None:
-            sampler.set_epoch(epoch, offset)
-            offset = 0
-        epoch += 1
-
-        for batch_data in training_dataloader:
+    with training_batches(training_dataloader, sampler, epoch, offset, max(0, opt.iterations + 1 - first_iter),
+                          options.get("prefetch", False)) as batches:
+        for batch_data in batches:
             if iteration in switches:
                 set_trainable(iteration, gaussians, training_differentiable_cams, opt, hyper)
 
@@ -277,6 +278,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                           and iteration > hyper.distortion_optim_from_iter)
             tv_count = sum(not view.is_true_image for _, view, _ in batch_data) if regularize and dataset.video_recovery else 0
             shared_tv = None
+            queue_second_target(batch_data, cache, perceptual_loss)
             for batch_idx in range(batch_size):
                 #! Load Data
                 gt_image, viewpoint_cam, alpha_mask = batch_data[batch_idx]
@@ -564,8 +566,6 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
             #! update iteration
             iteration += 1
-            if iteration > opt.iterations:
-                break
 
     if not dataset.video_recovery:
         scene.save(gaussians, opt.iterations)

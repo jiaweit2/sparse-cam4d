@@ -11,6 +11,7 @@
 
 import torch
 from functools import lru_cache
+from loguru import logger
 import torch.nn.functional as F
 from torch.autograd import Variable
 from math import exp
@@ -113,10 +114,12 @@ Reference:
 import lpips
 import torch.nn as nn
 class PerceptualLoss(nn.Module):
-    def __init__(self, net='alex', device='cuda', spatial=False):
+    def __init__(self, net='alex', device='cuda', spatial=False, *, compile_head=False):
         super().__init__()
         self.model = lpips.LPIPS(net=net, verbose=False, spatial=spatial).to(device)
         self.device = device
+        self.compile_head = compile_head
+        self.compiled = None
 
     def get_device(self, default_device=None):
         """
@@ -131,14 +134,45 @@ class PerceptualLoss(nn.Module):
         scaled = self.model.scaling_layer(2 * image - 1)
         return tuple(lpips.normalize_tensor(x) for x in self.model.net(scaled))
 
-    def _spatial_alex(self, pred, reference):
-        # lpips 0.1.4, version 0.1: only the fixed target trunk is reusable.
-        prediction = self._features(pred)
+    def fixed_alex(self, target, cache, view):
+        return (_fixed_target(target, cache, view) and target.shape[0] == 1
+                and self.model.pnet_type == "alex" and self.model.spatial
+                and self.model.lpips and self.model.version == "0.1"
+                and not self.model.training and not self.model.net.training
+                and not any(p.requires_grad for p in self.model.net.parameters()))
+
+    def _distance(self, prediction, reference, size):
         distance = 0
         for i, layer in enumerate(self.model.lins):
-            difference = (prediction[i] - reference[i]) ** 2
-            distance += lpips.upsample(layer(difference), out_HW=pred.shape[2:])
+            difference = (lpips.normalize_tensor(prediction[i]) - reference[i]) ** 2
+            distance += F.interpolate(layer(difference), size=size, mode="bilinear", align_corners=False)
         return distance
+
+    def _checked_head(self, prediction, reference, size):
+        # Compile outside the rasterizer and check lazy backward before training uses it.
+        compiled = torch.compile(self._distance, fullgraph=True, dynamic=False)
+        inputs = tuple(x.detach().requires_grad_() for x in prediction)
+        eager = self._distance(inputs, reference, size)
+        actual = compiled(inputs, reference, size)
+        torch.testing.assert_close(actual, eager, rtol=1e-4, atol=1e-5)
+        torch.testing.assert_close(torch.autograd.grad(actual.sum(), inputs), torch.autograd.grad(eager.sum(), inputs),
+                                   rtol=1e-4, atol=1e-5)
+        logger.info("Compiled spatial AlexNet LPIPS head; forward and gradient checks passed")
+        return compiled
+
+    def _spatial_alex(self, pred, reference):
+        prediction = tuple(self.model.net(self.model.scaling_layer(2 * pred - 1)))
+        size = pred.shape[2:]
+        if self.compile_head and pred.requires_grad and torch.is_grad_enabled():
+            try:
+                if self.compiled is None:
+                    self.compiled = self._checked_head(prediction, reference, size)
+                return self.compiled(prediction, reference, size)
+            except (RuntimeError, AssertionError, ImportError, OSError) as error:
+                self.compile_head = False
+                self.compiled = None
+                logger.warning(f"LPIPS compilation or parity check failed; using eager operations: {error}")
+        return self._distance(prediction, reference, size)
 
     def __call__(self, pred, target, normalize=True, mask=None, *, cache=None, view=None):
         """
@@ -152,12 +186,11 @@ class PerceptualLoss(nn.Module):
             target = target.permute(0, 3, 1, 2)
         device = self.device
         reference = None
-        if (_fixed_target(target, cache, view) and normalize and target.shape[0] == 1
-                and pred.dtype == torch.float32 and pred.device == cache.device and self.model.pnet_type == "alex"
-                and self.model.spatial and self.model.lpips and self.model.version == "0.1"
-                and not self.model.training and not self.model.net.training
-                and not any(p.requires_grad for p in self.model.net.parameters())):
+        if (normalize and self.fixed_alex(target, cache, view)
+                and pred.dtype == torch.float32 and pred.device == cache.device):
             reference = cache.target("LPIPS", view, lambda: self._features(target))
+            if reference is None and self.compile_head:
+                reference = self._features(target)
         if reference is not None:
             dist = self._spatial_alex(pred, reference).squeeze(0)
         else:
@@ -173,6 +206,23 @@ class PerceptualLoss(nn.Module):
             dist = dist * mask
 
         return dist.to(device)
+
+
+def queue_second_target(batch, cache, perceptual_loss):
+    """Overlap only frozen target work, never the default-stream rasterizer or backward."""
+    if cache is None or not cache.overlap or len(batch) != 2:
+        return
+    _, first, _ = batch[0]
+    image, view, _ = batch[1]
+    if not _fixed_target(image, cache, view) or first.image_path == view.image_path:
+        return
+    if view.is_true_image:
+        # Initialize the shared window on the main stream before recording the dependency.
+        window = _ssim_window(11, 3, image.device, image.dtype)
+        cache.queue_target("SSIM", view, image, lambda: _ssim_target(image, window, 11, 3))
+    elif perceptual_loss.fixed_alex(image[None], cache, view):
+        cache.queue_target("LPIPS", view, image, lambda: perceptual_loss._features(image[None]))
+
 
 import matplotlib.pyplot as plt
 def visualize_loss(loss_map, gt_image):

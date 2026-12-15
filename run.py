@@ -14,6 +14,7 @@ from preprocess.runtime import (CAPTURE_SIZE, ROOT, RUNTIME, TRAIN_ITERATIONS, c
                                 ensure_python, prepare_runtime)
 from utils.checkpoints import (EXTRACTED, PREPARED, PROJECTED, checkpoint_path, finish_stage,
                                latest_checkpoint, sha256, stage_digest)
+from utils.video_options import geometry_options, training_options
 
 
 VIDEO_TYPES = {".mp4", ".mov", ".mkv", ".avi", ".m4v", ".webm"}
@@ -128,6 +129,7 @@ def resume_scene(output, expected):
             raise ValueError(f"Refusing linked files in a resumed scene: {path}")
     capture = json.loads((output / "capture.json").read_text())
     check_capture_size(capture, output)
+    geometry_options(capture)
     if any(capture.get(k) != value for k, value in expected.items()):
         raise ValueError(f"Recordings, paths or settings changed for {output}; use a fresh --output path")
     model = output / "model"
@@ -183,6 +185,9 @@ def run(args):
 
     if args.resume and not any(output.exists() for output, _ in scenes):
         raise ValueError("No scene to resume at this output path; omit --resume to start a fresh run")
+    if not args.check_input:
+        geometry = geometry_options()
+        training_options()
     ensure_python(args.check_input)
     if args.check_input:
         for _, videos in scenes:
@@ -210,6 +215,7 @@ def run(args):
             (scene / "images").mkdir(parents=True)
             manifest = decode(videos, args.frames, scene / "images")
             manifest.update(expected)
+            manifest.update(geometry)
             (scene / "capture.json").write_text(json.dumps(manifest, indent=2))
             finish_stage(scene, EXTRACTED)
             lock_scene(stack, scene)

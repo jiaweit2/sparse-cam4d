@@ -1,8 +1,11 @@
 """CPU checks for the video loader and the trainer's optional densification work."""
 from argparse import ArgumentParser
+from contextlib import nullcontext
+from functools import partial
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
+from threading import Event, current_thread, main_thread
 from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, Mock, patch
@@ -13,8 +16,8 @@ from PIL import Image
 import torch
 
 from arguments import ModelHiddenParams, ModelParams, OptimizationParams, PipelineParams
-from utils.data_utils import DeviceImageCache, SharedCameraDataset, storage_bytes
-from utils.loss_utils import PerceptualLoss, ssim
+from utils.data_utils import DeviceImageCache, SharedCameraDataset, storage_bytes, training_batches
+from utils.loss_utils import PerceptualLoss, queue_second_target, ssim
 from utils.video_training import adjust_training_memory, training_memory_plan
 
 
@@ -86,6 +89,154 @@ class TrainingTests(unittest.TestCase):
             torch.testing.assert_close(data[0][0], expected[0][0], rtol=0, atol=0)
             with patch.object(Image, "open", side_effect=AssertionError("host fallback missed")):
                 torch.testing.assert_close(data[1][0], expected[1][0], rtol=0, atol=0)
+
+    def test_prefetch_stages_only_next_misses_and_surfaces_errors_on_consumption(self):
+        with TemporaryDirectory() as tmp:
+            views = [SimpleNamespace(image_path=Path(tmp) / f"{i}.png", meta_only=True, is_true_image=i % 2 == 0,
+                                     resolution=(16, 16), image_width=16, image_height=16) for i in range(5)]
+            for i, v in enumerate(views[:-1]):
+                Image.new("RGBA" if i == 3 else "RGB", v.resolution, (i, 1, 2, 127) if i == 3 else (i, 1, 2)).save(v.image_path)
+            data = SharedCameraDataset(views, False, None, None, cache_activate=False, rgb_cache_mib=1)
+            expected = [data[i] for i in range(4)]
+            cache = data.device_cache = DeviceImageCache("cpu", views)
+            cache.resize(3 * 16 * 16)
+            loader = torch.utils.data.DataLoader(data, batch_size=2, collate_fn=list, sampler=[0, 1, 0, 3, 1, 2, 4, 4])
+            started, release = Event(), Event()
+            workers = []
+            decode, upload = data.decode_image, cache._upload
+
+            def read(view, compact):
+                workers.append(current_thread())
+                self.assertIsNot(current_thread(), main_thread())
+                if view is views[3]:
+                    started.set()
+                    self.assertTrue(release.wait(5))
+                return decode(view, compact)
+
+            def transfer(image):
+                self.assertIs(current_thread(), main_thread())
+                return upload(image)
+
+            with (patch.object(data, "decode_image", side_effect=read) as reads,
+                  patch.object(cache, "_upload", side_effect=transfer),
+                  training_batches(loader, None, 0, 0, 3, True) as batches):
+                first = next(batches)
+                self.assertTrue(started.wait(5))
+                self.assertEqual(reads.call_count, 1)
+                self.assertEqual(len(cache.entries), 1)
+                release.set()
+                samples = first + next(batches) + next(batches)
+                self.assertEqual(reads.call_count, 1)  # No read beyond step 3.
+                for (rgb, view, alpha), i in zip(samples, [0, 1, 0, 3, 1, 2], strict=True):
+                    self.assertIs(view, views[i])
+                    torch.testing.assert_close((rgb, alpha), (expected[i][0], expected[i][2]), rtol=0, atol=0)
+            self.assertTrue(all(not worker.is_alive() for worker in workers))
+            with training_batches(loader, None, 0, 0, 4, True) as batches:
+                for _ in range(3):
+                    next(batches)
+                with self.assertRaisesRegex(FileNotFoundError, "4.png"):
+                    next(batches)
+
+    def test_second_view_waits_once_and_reuses_uncached_or_resident_targets(self):
+        stream, current = Mock(), Mock()
+        with (patch.object(torch.cuda, "Stream", return_value=stream),
+              patch.object(torch.cuda, "current_stream", return_value=current),
+              patch.object(torch.cuda, "stream", return_value=nullcontext()),
+              patch.object(torch.Tensor, "record_stream") as record):
+            self.check_second_view("cpu")
+        self.assertEqual(stream.wait_stream.call_count, 2)
+        stream.wait_stream.assert_called_with(current)
+        self.assertEqual(current.wait_event.call_count, 2)
+        current.wait_event.assert_called_with(stream.record_event.return_value)
+        self.assertEqual(record.call_count, 2 + 2 + 5)  # Two inputs and all SSIM/AlexNet outputs.
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires real CUDA streams")
+    def test_second_view_cuda(self):
+        self.check_second_view("cuda")
+
+    def test_second_view_skips_duplicates_and_reverts_to_serial_after_allocation_failure(self):
+        views = [SimpleNamespace(image_path=i, meta_only=True, is_true_image=True, resolution=(19, 15))
+                 for i in range(2)]
+        cache = DeviceImageCache("cpu", views, ssim=True)
+        cache.concurrent = cache.overlap = True
+        batch = [(torch.rand(3, 15, 19), v, None) for v in views]
+        with patch.object(torch.cuda, "Stream", side_effect=torch.cuda.OutOfMemoryError("pressure")) as stream:
+            queue_second_target([batch[0], batch[0]], cache, None)
+            stream.assert_not_called()
+            queue_second_target(batch, cache, None)
+            queue_second_target(batch, cache, None)
+            stream.assert_called_once()
+        self.assertFalse(cache.concurrent)
+        self.assertIsNone(cache.pending)
+        pred, target = batch[0][0], batch[1][0]
+        torch.testing.assert_close(ssim(pred, target, cache=cache, view=views[1]), ssim(pred, target))
+
+    def check_second_view(self, device):
+        model = lpips.LPIPS(net="alex", spatial=True, pnet_rand=True, verbose=False)
+        with patch.object(lpips, "LPIPS", return_value=model):
+            loss = PerceptualLoss(device=device, spatial=True)
+        views = [SimpleNamespace(image_path=i, meta_only=True, is_true_image=not i, resolution=(79, 64))
+                 for i in range(2)]
+        cache = DeviceImageCache(device, views, ssim=True, lpips=True)
+        batch = [(torch.rand(3, 64, 79, device=device), v, None) for v in views]
+        for real in (True, False):
+            batch.reverse()
+            target, view, _ = batch[1]
+            pred = torch.rand_like(target, requires_grad=True)
+            cache.resize(cache.demand if real else 0)
+            cache.overlap = False
+            queue_second_target(batch, cache, loss)
+            self.assertIsNone(cache.pending)
+            cache.overlap = True
+            queue_second_target(batch, cache, loss)
+            self.assertIsNotNone(cache.pending)
+            self.assertFalse(any(t.requires_grad for t in cache.pending[1]))
+            self.assertFalse(cache.targets)
+            if real:
+                reference = ssim(pred, target)
+                with patch("utils.loss_utils._ssim_target", side_effect=AssertionError("duplicate target")):
+                    actual = ssim(pred, target, cache=cache, view=view)
+                queue_second_target(batch, cache, loss)
+                self.assertEqual(len(cache.targets), 1)
+            else:
+                reference = loss(pred[None], target[None]).mean()
+                with patch.object(loss, "_features", side_effect=AssertionError("duplicate target")):
+                    actual = loss(pred[None], target[None], cache=cache, view=view).mean()
+                self.assertEqual(cache.used, 0)
+            self.assertIsNone(cache.pending)
+            torch.testing.assert_close(actual, reference)
+            torch.testing.assert_close(torch.autograd.grad(actual, pred), torch.autograd.grad(reference, pred))
+
+    def test_compiled_lpips_head_matches_values_and_gradients_and_rejects_bad_backward(self):
+        model = lpips.LPIPS(net="alex", spatial=True, pnet_rand=True, verbose=False)
+        with patch.object(lpips, "LPIPS", return_value=model):
+            loss = PerceptualLoss(device="cpu", spatial=True, compile_head=True)
+        view = SimpleNamespace(image_path="generated", meta_only=True, is_true_image=False, resolution=(79, 64))
+        cache = DeviceImageCache("cpu", [view], lpips=True)
+        target, mask = torch.rand(1, 3, 64, 79), torch.rand(1, 64, 79)
+        with patch.object(torch, "compile", side_effect=partial(torch.compile, backend="aot_eager")) as compile_fn:
+            for limit in (0, cache.demand, cache.demand):
+                cache.resize(limit)
+                pred = torch.rand_like(target, requires_grad=True)
+                expected = loss(pred, target, mask=mask)
+                actual = loss(pred, target, mask=mask, cache=cache, view=view)
+                self.assertIsNotNone(loss.compiled)
+                params = [pred, *model.lins.parameters()]
+                torch.testing.assert_close(actual, expected)
+                torch.testing.assert_close(torch.autograd.grad(actual.mean(), params),
+                                           torch.autograd.grad(expected.mean(), params))
+            compile_fn.assert_called_once()
+        loss.compiled = None
+
+        def wrong_backward(*args):
+            value = loss._distance(*args)
+            return value.detach() + value * 0
+
+        with patch.object(torch, "compile", return_value=wrong_backward):
+            actual = loss(pred, target, mask=mask, cache=cache, view=view)
+            self.assertFalse(loss.compile_head)
+            torch.testing.assert_close(actual, expected)
+            self.assertGreater(torch.autograd.grad(actual.mean(), pred)[0].abs().max().item(), 0)
 
     def test_ssim_hits_skip_two_convolutions_and_evict_before_rgb(self):
         with TemporaryDirectory() as tmp:
@@ -188,7 +339,7 @@ class TrainingTests(unittest.TestCase):
             self.assertGreater(cache.limit, 6 * gib)
             self.assertTrue(all(f.chunk_size == 0 for f in fields))
             # Filling 4 GiB of the cache takes 4 GiB from the driver, not from training headroom.
-            resident = SimpleNamespace(device=cache.device, demand=cache.demand, used=4 * gib,
+            resident = SimpleNamespace(device=cache.device, demand=cache.demand, used=4 * gib, concurrent=False,
                                        limit=cache.limit, resize=Mock())
             free.return_value = (14 * gib, 24 * gib)
             memory.return_value = {k: v + 4 * gib if not k.startswith("inactive_split") else v
@@ -197,6 +348,16 @@ class TrainingTests(unittest.TestCase):
             resident.resize.assert_called_once_with(cache.limit)
             free.return_value = (18 * gib, 24 * gib)
             memory.return_value = stats
+            cache.concurrent = True
+            adjust_training_memory(model, cache)
+            self.assertTrue(cache.overlap)
+            self.assertEqual(cache.limit, training_memory_plan(600_000, 18 * gib, cache.demand)[1])
+            free.return_value = (11 * gib, 24 * gib)
+            adjust_training_memory(model, cache)
+            self.assertFalse(cache.overlap)
+            self.assertTrue(all(f.chunk_size == 0 for f in fields))
+            free.return_value = (18 * gib, 24 * gib)
+            cache.concurrent = False
             stats["active_bytes.all.peak"] = 14 * gib
             adjust_training_memory(model, cache)
             self.assertEqual(cache.limit, 3 * gib)

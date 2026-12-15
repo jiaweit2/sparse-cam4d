@@ -1,4 +1,7 @@
 from collections import Counter, defaultdict
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager, nullcontext
+from itertools import islice
 
 import torch
 from torch.utils.data import Dataset, DataLoader
@@ -27,7 +30,7 @@ def storage_bytes(tensors):
 class DeviceImageCache:
     """One device's immutable RGB and loss targets, populated by normal training."""
 
-    def __init__(self, device, views, *, ssim=False, lpips=False):
+    def __init__(self, device, views, *, ssim=False, lpips=False, concurrent=False):
         unique = {(v.image_path, v.resolution): v.is_true_image for v in views if v.meta_only}
         self.rgb_demand = sum(3 * w * h for _, (w, h) in unique)
         self.target_sizes = {}
@@ -44,6 +47,9 @@ class DeviceImageCache:
         self.limit = self.used = self.target_used = 0
         self.opaque = torch.ones((), device=device)
         self.device = self.opaque.device
+        self.concurrent = concurrent and self.device.type == "cuda"
+        self.overlap = False
+        self.stream = self.pending = None
         # Use division rather than multiplying by a rounded FP32 reciprocal.
         self.divisor = torch.full((), 255., device=device)
 
@@ -57,6 +63,22 @@ class DeviceImageCache:
             _, (_, _, size) = self.entries.popitem()
             self.used -= size
 
+    def queue_target(self, kind, view, image, compute):
+        key = (kind, view.image_path, view.resolution)
+        if not self.overlap or key not in self.target_sizes or key in self.targets:
+            return
+        try:
+            if self.stream is None:
+                self.stream = torch.cuda.Stream(device=self.device)
+            self.stream.wait_stream(torch.cuda.current_stream(self.device))
+            image.record_stream(self.stream)
+            with torch.cuda.stream(self.stream), torch.no_grad():
+                values = compute()
+                self.pending = key, values, self.stream.record_event()
+        except torch.cuda.OutOfMemoryError as error:
+            self.concurrent = self.overlap = False
+            logger.warning(f"Disabling parallel target work after allocation failure: {error}")
+
     def target(self, kind, view, compute):
         """Keep only fixed targets, never predictions, graphs or extra copies on a miss."""
         key = (kind, view.image_path, view.resolution)
@@ -67,10 +89,20 @@ class DeviceImageCache:
         # Reserve the complete RGB working set before admitting larger loss targets.
         room = self.limit - max(self.used, self.rgb_demand + self.target_used)
         required = self.target_sizes.get(key)
-        if required is None or room < required:
+        if self.pending is not None and self.pending[0] == key:
+            _, values, ready = self.pending
+            self.pending = None
+            current = torch.cuda.current_stream(self.device)
+            current.wait_event(ready)
+            for tensor in values:
+                tensor.record_stream(current)
+            if room < required:
+                return values
+        elif required is None or room < required:
             return None
-        with torch.no_grad():
-            values = compute()
+        else:
+            with torch.no_grad():
+                values = compute()
         size = storage_bytes(values)
         if size <= room and all(t.device == self.device and t.dtype == torch.float32
                                 and not t.requires_grad and not t.is_inference() for t in values):
@@ -91,14 +123,14 @@ class DeviceImageCache:
             tensor = tensor.pin_memory()
         return tensor.to(self.device, non_blocking=True)
 
-    def sample(self, dataset, view):
+    def sample(self, dataset, view, decoded=None):
         key = (view.image_path, view.resolution)
         if key in self.entries:
             self.hits["RGB"] += 1
             image, mask, _ = self.entries[key]
         else:
             self.misses["RGB"] += 1
-            image, mask = dataset.load_image(view, device_budget=self.limit - self.used)
+            image, mask = dataset.load_image(view, device_budget=self.limit - self.used, decoded=decoded)
             image = self._upload(image)
             if mask is not None:
                 mask = self._upload(mask)
@@ -180,7 +212,7 @@ class SharedCameraDataset(Dataset):
     def __len__(self):
         return len(self.viewpoint_stack)
 
-    def load_image(self, viewpoint_cam, *, device_budget=None):
+    def load_image(self, viewpoint_cam, *, device_budget=None, decoded=None):
         path = viewpoint_cam.image_path
         key = (path, viewpoint_cam.resolution)
         compact = device_budget is not None
@@ -189,23 +221,26 @@ class SharedCameraDataset(Dataset):
             del self.rgb_cache[key]
             self.rgb_cache_free += rgb.nbytes
         if rgb is None:
-            with Image.open(path) as image_load:
-                # Video training uses opaque RGB PNGs. Keep alpha compositing for other inputs.
-                if (compact or self.rgb_cache is not None) and image_load.mode == "RGB" and "transparency" not in image_load.info:
-                    if image_load.size != viewpoint_cam.resolution:
-                        image_load = image_load.resize(viewpoint_cam.resolution)
-                    rgb = torch.from_numpy(np.array(image_load)).permute(2, 0, 1)
-                    # Retain bytes in host RAM only when they won't be kept on the GPU.
-                    if (self.rgb_cache is not None and rgb.nbytes <= self.rgb_cache_free
-                            and (not compact or rgb.nbytes > device_budget)):
-                        self.rgb_cache[key] = rgb
-                        self.rgb_cache_free -= rgb.nbytes
-                else:
-                    im_data = np.array(image_load.convert("RGBA"))
-        if rgb is not None:
-            if compact:
-                return rgb, None
-            return rgb / 255.0, torch.ones((1, *rgb.shape[1:]))
+            rgb, mask = decoded if decoded is not None else self.decode_image(viewpoint_cam, compact)
+            if mask is not None:
+                return rgb, mask
+            # Retain bytes in host RAM only when they won't be kept on the GPU.
+            if (self.rgb_cache is not None and rgb.nbytes <= self.rgb_cache_free
+                    and (not compact or rgb.nbytes > device_budget)):
+                self.rgb_cache[key] = rgb
+                self.rgb_cache_free -= rgb.nbytes
+        if compact:
+            return rgb, None
+        return rgb / 255.0, torch.ones((1, *rgb.shape[1:]))
+
+    def decode_image(self, viewpoint_cam, compact):
+        with Image.open(viewpoint_cam.image_path) as image_load:
+            # Video training uses opaque RGB PNGs. Keep alpha compositing for other inputs.
+            if (compact or self.rgb_cache is not None) and image_load.mode == "RGB" and "transparency" not in image_load.info:
+                if image_load.size != viewpoint_cam.resolution:
+                    image_load = image_load.resize(viewpoint_cam.resolution)
+                return torch.from_numpy(np.array(image_load)).permute(2, 0, 1), None
+            im_data = np.array(image_load.convert("RGBA"))
 
         norm_data = im_data / 255.0
         arr = norm_data[:,:,:3] * norm_data[:, :, 3:4] + self.bg * (1 - norm_data[:, :, 3:4])
@@ -225,6 +260,53 @@ class SharedCameraDataset(Dataset):
             gt_alpha_mask = torch.ones((1, viewpoint_cam.image_height, viewpoint_cam.image_width))
 
         return viewpoint_image, gt_alpha_mask
+
+
+def _prefetch(dataset, batches, pool):
+    """Stage only the next batch's misses. Only the trainer touches either cache."""
+    pending = {}
+    indices = next(batches, None)
+    while indices is not None:
+        batch = []
+        for i in indices:
+            if i in pending:
+                batch.append(dataset.device_cache.sample(dataset, dataset.viewpoint_stack[i], pending[i].result()))
+            else:
+                batch.append(dataset[i])
+        pending.clear()
+        indices = next(batches, None)
+        for i in indices or ():
+            view = dataset.viewpoint_stack[i]
+            if not view.meta_only or i in pending:
+                continue
+            key = (view.image_path, view.resolution)
+            if key not in dataset.device_cache.entries and (dataset.rgb_cache is None or key not in dataset.rgb_cache):
+                pending[i] = pool.submit(dataset.decode_image, view, True)
+        yield batch
+
+
+@contextmanager
+def training_batches(loader, sampler, epoch, offset, steps, prefetch):
+    def epochs(pool):
+        current, remaining = epoch, steps
+        while remaining:
+            if sampler is not None:
+                sampler.set_epoch(current, offset if current == epoch else 0)
+            # Keep read-ahead within this epoch's private sampler iterator and step limit.
+            before = remaining
+            batches = (_prefetch(loader.dataset, islice(loader.batch_sampler, remaining), pool)
+                       if prefetch else islice(loader, remaining))
+            for batch in batches:
+                remaining -= 1
+                yield batch
+            if remaining == before:
+                raise ValueError(f"No complete training batch in epoch {current}; check the scene and batch size")
+            current += 1
+
+    workers = ThreadPoolExecutor(max_workers=2, thread_name_prefix="video-decode") if prefetch else nullcontext()
+    with workers as pool:
+        yield epochs(pool)
+
 
 def generate_dataloader(dataset, scene, gaussians, batch_size, train_target_time, test_target_time):
     training_dataset = scene.getTrainCameras(target_time=train_target_time)

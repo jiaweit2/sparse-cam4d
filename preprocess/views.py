@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 
 import numpy as np
+import torch
 from omegaconf import OmegaConf
 from PIL import Image
 from scipy.ndimage import distance_transform_edt
@@ -13,6 +14,7 @@ from tqdm import tqdm
 
 from download_models import LORA_REPO, LORA_REVISION, VGGT_DIR, WAN_REPO, WAN_REVISION
 from utils.checkpoints import PROJECTED, PREPARED, finish_stage
+from utils.video_options import geometry_options
 from .runtime import CLIP_FRAMES, TRAIN_ITERATIONS, check_capture_size
 from .utils.sfm_utils import store_ply_with_time
 from .utils.transforms_utils import extend_anchor_to_all_timestamps
@@ -73,7 +75,6 @@ def camera_path(c2w, intrinsics, prediction_size, size, views_per_gap):
 
 
 def load_vggt(device="cuda"):
-    import torch
     from accelerate import init_empty_weights
     from vggt.models.vggt import VGGT
 
@@ -87,10 +88,9 @@ def load_vggt(device="cuda"):
 
 
 def predict_geometry(model, rgb):
-    import torch
     from vggt.utils.pose_enc import pose_encoding_to_extri_intri
 
-    images = torch.from_numpy(rgb).permute(0, 3, 1, 2).float().cuda() / 255
+    images = torch.from_numpy(rgb).permute(0, 3, 1, 2).cuda().float() / 255
     with torch.no_grad():
         with torch.autocast("cuda", dtype=torch.bfloat16):
             prediction = model(images)
@@ -117,7 +117,13 @@ def depth_scale(anchors, poses):
     return scale
 
 
-def unproject(camera, rgb, depth, confidence):
+def rotate(points, matrix):
+    # Three full-precision columns; do not route calibration through a TF32 GEMM.
+    x, y, z = points.split(1, dim=1)
+    return torch.addcmul(torch.addcmul(x * matrix[0], y, matrix[1]), z, matrix[2])
+
+
+def unproject(camera, rgb, depth, confidence, device=None):
     """Back-project RGB pixels using the fixed source K and pose, preserving depth edges."""
     size = (camera["width"], camera["height"])
     valid = np.isfinite(depth) & (depth > 0)
@@ -128,6 +134,19 @@ def unproject(camera, rgb, depth, confidence):
     trusted = reliable & (confidence >= threshold)
     z = np.asarray(Image.fromarray(depth.astype(np.float32)).resize(size, Image.Resampling.NEAREST))
     mask = np.asarray(Image.fromarray(trusted).resize(size, Image.Resampling.NEAREST))
+    if device is not None:
+        # Keep the same percentile and Pillow nearest-neighbor grid as the CPU reference.
+        z = torch.tensor(z, device=device)
+        valid = torch.isfinite(z) & (z > 0)
+        z.masked_fill_(~valid, float("nan"))
+        x = torch.arange(size[0], dtype=torch.float64, device=device) - camera["cx"]
+        y = torch.arange(size[1], dtype=torch.float64, device=device) - camera["cy"]
+        xyz = torch.stack(((x * z / camera["fx"]).float(), (y[:, None] * z / camera["fy"]).float(),
+                           z), dim=-1).view(-1, 3)
+        pose = torch.tensor(camera["transform_matrix"], dtype=torch.float32, device=device)
+        points = rotate(xyz, pose[:3, :3].T) + pose[:3, 3]
+        trusted = torch.tensor(mask, device=device) & valid
+        return points, torch.tensor(rgb, device=device).view(-1, 3), trusted.flatten()
     y, x = np.nonzero(np.isfinite(z) & (z > 0))
     z = z[y, x]
     xyz = np.column_stack(((x - camera["cx"]) * z / camera["fx"],
@@ -152,10 +171,58 @@ def project(camera, points, colors, trusted):
     np.minimum.at(nearest, pixel, z)
     indices = visible[inside]
     keep = (z == nearest[pixel]) & trusted[indices]
+    winner = np.full(width * height, -1, dtype=np.intp)
+    np.maximum.at(winner, pixel[keep], indices[keep])
     rgba = np.zeros((height * width, 4), dtype=np.uint8)
-    rgba[pixel[keep], :3] = colors[indices[keep]]
-    rgba[pixel[keep], 3] = 255
+    observed = winner >= 0
+    rgba[observed, :3] = colors[winner[observed]]
+    rgba[observed, 3] = 255
     return rgba.reshape(height, width, 4)
+
+
+def project_tensor(camera, points, colors, trusted, chunk=262144):
+    """One target at a time, with fixed-size scratch and no per-chunk host sync."""
+    width, height = camera["width"], camera["height"]
+    pose = points.new_tensor(camera["transform_matrix"])
+    count = len(points)
+    empty = torch.iinfo(torch.int64).max
+    nearest = torch.full((width * height,), empty, dtype=torch.int64, device=points.device)
+    for start in range(0, count, chunk):
+        xyz = rotate(points[start:start + chunk] - pose[:3, 3], pose[:3, :3])
+        x, y, z = xyz.unbind(1)
+        u = (camera["fx"] * x / z + camera["cx"]).round()
+        v = (camera["fy"] * y / z + camera["cy"]).round()
+        valid = torch.isfinite(z) & (z > 1e-6) & (u >= 0) & (u < width) & (v >= 0) & (v < height)
+        pixel = v.long() * width + u.long()
+        # Positive float32 depth bits sort as integers. At identical Z select the last
+        # trusted source, or a transparent occluder if no nearest source was trusted.
+        index = torch.arange(start, start + len(z), device=points.device)
+        tie = torch.where(trusted[start:start + chunk], count - 1 - index, count)
+        packed = (z.contiguous().view(torch.int32).long() << 32) | tie
+        # Spread ignored writes instead of contending on pixel zero for all offscreen points.
+        pixel = torch.where(valid, pixel, index % nearest.numel())
+        nearest.scatter_reduce_(0, pixel, packed.masked_fill(~valid, empty), "amin")
+    winner = count - 1 - (nearest & 0xffffffff)
+    observed = winner >= 0
+    rgba = colors.new_zeros((width * height, 4))
+    if count:
+        rgba[:, :3] = torch.where(observed[:, None], colors[winner.clamp_min(0)], 0)
+        rgba[:, 3] = observed.byte() * 255
+    return rgba.view(height, width, 4).cpu().numpy()
+
+
+def projection_device(mode):
+    if mode == "cpu":
+        return None
+    if not torch.cuda.is_available():
+        if mode == "cuda":
+            raise RuntimeError("SPARSECAM4D_PROJECTION=cuda requires CUDA")
+        return None
+    # Even six 720p sources occupy <90 MiB; allow for concatenation, workspaces and VGGT.
+    if mode == "auto" and torch.cuda.mem_get_info()[0] < 1024**3:
+        print("Less than 1 GiB free after VGGT; projecting this scene on CPU.", flush=True)
+        return None
+    return "cuda"
 
 
 def save_calibration(scene, cameras, points, colors):
@@ -172,12 +239,11 @@ def projection_path(scene, t, camera):
     return scene / "preprocess" / f"time_{t:04d}" / "projected" / Path(camera["file_path"]).name
 
 
-def project_scene(scene, files, views_per_gap):
+def project_scene(scene, files, views_per_gap, *, vggt_edge=518, projection="auto"):
     model = load_vggt()
     with Image.open(next(iter(files.values()))[0]) as first:
         size = first.size
-    # VGGT uses 14-pixel patches; fit the long edge to 518 without cropping.
-    prediction_size = tuple(max(1, round(37 * dim / max(size))) * 14 for dim in size)
+    prediction_size = tuple(max(1, round((vggt_edge // 14) * dim / max(size))) * 14 for dim in size)
     frames = zip(*files.values(), strict=True)
     count = len(next(iter(files.values())))
     for t, paths in enumerate(tqdm(frames, total=count, desc="VGGT projections")):
@@ -190,28 +256,37 @@ def project_scene(scene, files, views_per_gap):
                 inputs.append(np.asarray(image.resize(prediction_size, Image.Resampling.BICUBIC)))
         poses, intrinsics, depth, confidence = predict_geometry(model, np.stack(inputs))
         if t == 0:
+            device = projection_device(projection)
+            print(f"VGGT grid {prediction_size}, projection: {device or 'cpu'} ({projection})", flush=True)
             cameras = camera_path(poses, intrinsics, prediction_size, size, views_per_gap)
             anchors = [c for c in cameras if c["is_true_image"]]
             targets = [c for c in cameras if not c["is_true_image"]]
         scale = depth_scale(anchors, poses)
-        clouds = [unproject(cam, rgb, z * scale, conf)
+        clouds = [unproject(cam, rgb, z * scale, conf, device)
                   for cam, rgb, z, conf in zip(anchors, images, depth, confidence, strict=True)]
-        points, colors, trusted = (np.concatenate(parts) for parts in zip(*clouds))
+        concatenate = torch.cat if device else np.concatenate
+        points, colors, trusted = (concatenate(parts) for parts in zip(*clouds))
         del clouds
         if t == 0:
-            save_calibration(scene, cameras, points[trusted], colors[trusted])
+            cloud, rgb = points[trusted], colors[trusted]
+            if device:
+                cloud, rgb = cloud.cpu().numpy(), rgb.cpu().numpy()
+            save_calibration(scene, cameras, cloud, rgb)
+            del cloud, rgb
         workspace = scene / "preprocess" / f"time_{t:04d}"
         (workspace / "diffusion").mkdir(parents=True, exist_ok=True)
         (workspace / "projected").mkdir(exist_ok=True)
         for path, cam in zip(paths, anchors, strict=True):
             shutil.copyfile(path, workspace / cam["file_path"])
+        rasterize = project_tensor if device else project
         for target in targets:
-            rgba = project(target, points, colors, trusted)
+            rgba = rasterize(target, points, colors, trusted)
             coverage = (rgba[..., 3] > 0).mean()
             if coverage < MIN_COVERAGE:
                 raise ValueError(f"Insufficient projection coverage ({coverage:.1%}) at time {t}, "
                                  f"camera {target['id']}; check calibration and overlap")
             Image.fromarray(rgba).save(projection_path(scene, t, target))
+        del points, colors, trusted
 
 
 def read_projection(scene, t, camera):
@@ -293,6 +368,7 @@ def main():
     scene = args.scene.resolve()
     capture = json.loads((scene / "capture.json").read_text())
     check_capture_size(capture, scene)
+    geometry = geometry_options(capture)
     if (capture.get("model") != WAN_REPO or capture.get("revision") != WAN_REVISION
             or capture.get("lora") != LORA_REPO or capture.get("lora_revision") != LORA_REVISION):
         raise ValueError(f"Expected a fresh Wan2.2 TI2V-5B + NonAR DMD LoRA capture: {scene / 'capture.json'}")
@@ -300,7 +376,7 @@ def main():
     files = {f"cam{i:02d}": [scene / f"images/cam{i:02d}_{t:04d}.png" for t in range(frames)]
              for i in range(len(capture["videos"]))}
     if args.stage == "project":
-        project_scene(scene, files, capture["views_per_gap"])
+        project_scene(scene, files, capture["views_per_gap"], **geometry)
         finish_stage(scene, PROJECTED)
     else:
         from .wan import WanRefiner
@@ -315,8 +391,6 @@ def main():
 
 
 if __name__ == "__main__":
-    import torch
-
     try:
         main()
     except torch.cuda.OutOfMemoryError as error:

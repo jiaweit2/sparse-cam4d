@@ -103,6 +103,7 @@ def cuda_toolkit():
     os.environ["CPATH"] = ":".join(map(str, [target / "include", *sorted(nvidia.glob("*/include"))]))
     os.environ["TORCH_EXTENSIONS_DIR"] = str(RUNTIME / "extensions")
     os.environ.setdefault("MAX_JOBS", "1")
+    os.environ.setdefault("TORCHINDUCTOR_COMPILE_THREADS", "1")
     command(target / "bin/nvcc", "--version")
 
 

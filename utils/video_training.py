@@ -35,6 +35,16 @@ def adjust_training_memory(model, cache, *, warmup=False):
     points = len(model.get_xyz)
     demand = cache.rgb_demand if warmup else cache.demand
     chunk, limit = training_memory_plan(points, available, demand, workspace)
+    if cache.concurrent:
+        # Reserve transient AlexNet activations and stream workspaces without
+        # trading away a full-cloud forward or the RGB working set.
+        parallel_chunk, parallel_limit = training_memory_plan(points, available - 1024**3, demand, workspace)
+        overlap = not warmup and not parallel_chunk and parallel_limit >= cache.rgb_demand
+        if overlap != cache.overlap:
+            logger.info(f"Second-view CUDA target overlap: {'enabled' if overlap else 'sequential (memory pressure)'}")
+        cache.overlap = overlap
+        if overlap:
+            limit = parallel_limit
     fields = model._distortion_list
     if limit != cache.limit or (fields and chunk != fields[0].chunk_size):
         mode = f"recompute in chunks of {chunk}" if chunk else "full cloud"

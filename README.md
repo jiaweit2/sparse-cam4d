@@ -91,6 +91,32 @@ weights, not the trained scenes. It stops on the first error, never edits the
 recordings and refuses existing scene outputs unless you pass `--resume`. To use
 a fresh results parent, append a second path, e.g. `bash launch.sh ~/4DGS ~/new-results`.
 
+### Geometry and training options
+
+The usual command enables **automatic CUDA projection and asynchronous PNG
+read-ahead**. To try the higher-detail geometry grid and both experimental
+training options on a **new** scene:
+
+```bash
+SPARSECAM4D_VGGT_EDGE=672 SPARSECAM4D_CONCURRENT_VIEWS=1 SPARSECAM4D_COMPILE=1 \
+  bash launch.sh ~/4DGS ~/new-results
+```
+
+| Variable | Default | Behavior |
+|---|---|---|
+| `SPARSECAM4D_PROJECTION` | `auto` | Back-project and depth-test on CUDA in bounded batches when at least 1 GiB is free after VGGT, otherwise use the CPU reference. Set `cpu` or `cuda` to force either path. VGGT and Wan still require CUDA. |
+| `SPARSECAM4D_VGGT_EDGE` | `518` | For 16:9 footage, `672` changes VGGT's grid from 518×294 to 672×378. It costs more memory and may improve depth detail; Wan and training still use 1280×720. |
+| `SPARSECAM4D_PREFETCH` | `1` | Decode uncached images for the next training batch in CPU threads. Set `0` for synchronous loading. |
+| `SPARSECAM4D_CONCURRENT_VIEWS` | `0` | Set `1` to overlap the second view's uncached, frozen SSIM or AlexNet targets with the first view on a separate CUDA stream when memory permits. Native rendering, gradients and optimizer updates stay serial. |
+| `SPARSECAM4D_COMPILE` | `0` | Set `1` to compile the spatial AlexNet LPIPS loss head. The first use checks outputs and gradients against eager execution and logs a fallback if compilation or parity fails. |
+
+`capture.json` records `vggt_edge` and `projection`. Leave both geometry
+overrides unset on `--resume` to reuse the recorded settings. Earlier 720p
+scenes without these fields keep 518 and CPU projection. Changing geometry
+requires a new results directory. You can change the three training switches
+on resume. Compilation adds startup cost; compare the logged steps/s and
+peak memory on your own hardware.
+
 ### Checkpoints and resume
 
 **Moving from a lower-resolution run:** start in a new results directory, e.g.
