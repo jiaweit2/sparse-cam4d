@@ -93,7 +93,7 @@ a fresh results parent, append a second path, e.g. `bash launch.sh ~/4DGS ~/new-
 
 ### Checkpoints and resume
 
-**Moving from an older run:** start in a new results directory, e.g.
+**Moving from a lower-resolution run:** start in a new results directory, e.g.
 `bash launch.sh ~/4DGS ~/4DGS-results-720p` without `--resume`. The launcher
 preserves the input dimensions in `capture.json` as `size` and records the
 fitting box as `"capture_size": [1280, 720]`. It rejects missing or different
@@ -118,16 +118,19 @@ batch. An interrupted projection or Wan stage restarts **that stage**, not an
 individual window. If all remaining scenes are ready to train, no Wan or VGGT
 weights are needed. If nothing was extracted yet, use the original fresh command.
 
-Under each scene's `model/`, **`chkpnt7000.pth`, `chkpnt15000.pth` and
-`chkpnt30000.pth`** are permanent milestones. Every other 1,000 iterations
-the trainer writes `recovery-<step>.pth`, keeping the newest two rolling saves.
-Allow space for these files and a temporary checkpoint. Keep the `.sha256` files:
-the launcher skips incomplete or corrupt saves and picks the newest verified
-one. It restores the optimizer, distortion fields, poses, sampler and random
-states, then continues on the next iteration. Before the first save, training
-starts at step 1. If checkpoints exist but none validate, the launcher stops
-rather than silently restarting. Legacy runs without recovery metadata require
-a fresh output path; GPU kernels need not reproduce bit-identical results.
+The video trainer writes only **`chkpnt7000.pth`, `chkpnt15000.pth` and the
+final `chkpnt30000.pth`** under each scene's `model/`. Keep their `.sha256`
+receipts. Each file is published atomically. No rolling checkpoints are
+created or pruned. Existing `recovery-<step>.pth` files from matching 720p
+runs remain eligible for resume.
+
+`--resume` skips corrupt or incomplete saves and continues after the newest
+verified one, restoring the optimizer, distortion fields, poses, sampler and
+random states. Work since that save is repeated. If a new run stops before
+7,000 with no save, training restarts at step 1 using the prepared scene.
+If saves exist but none validate, the launcher stops rather than silently
+restarting. Legacy runs without recovery metadata require a fresh output
+path; GPU kernels need not reproduce bit-identical results.
 
 **Host requirements.** Use x86-64 Ubuntu 22.04 or 24.04 with a working
 NVIDIA driver for CUDA 12.4 (550.54.15 or newer recommended), Bash, curl, HTTPS access

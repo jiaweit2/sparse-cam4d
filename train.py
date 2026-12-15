@@ -33,7 +33,7 @@ import numpy as np
 from omegaconf import OmegaConf
 from omegaconf.dictconfig import DictConfig
 from utils.data_utils import DeviceImageCache, generate_dataloader
-from utils.checkpoints import PREPARED, SAVE_EVERY, atomic_output
+from utils import checkpoints
 from utils.video_training import adjust_training_memory, restore_training_state, set_trainable, training_state
 from utils.log_utils import TimeLogger
 import json
@@ -95,7 +95,7 @@ def save_pose(path, train_differentiable_cameras, transformsfile):
         cam_infos = sorted(cam_infos, key = lambda x: int(x["id"]))
         tbar.close()
         logger.info(f"Save {len(cam_infos)} poses")
-        with atomic_output(path) as tmp, tmp.open("w") as f:
+        with checkpoints.atomic_output(path) as tmp, tmp.open("w") as f:
             json.dump(cam_infos, f, indent=4)
 
 def initialize_gaussians(gaussians, scene, opt, hyper, target_ts_train):
@@ -140,7 +140,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     if dataset.video_recovery:
         if gaussian_dim != 4 or not dataset.weighted_sample or dataset.loader_workers or pipe.env_map_res:
             raise ValueError("Video recovery requires the generated 4D scene, stratified sampler and in-process loader")
-        scene_id = (Path(dataset.source_path) / PREPARED).read_text().strip()
+        scene_id = (Path(dataset.source_path) / checkpoints.PREPARED).read_text().strip()
     tb_writer = prepare_output_and_logger(dataset)
     #! Backup Config File
     cfg_bkp_path = os.path.join(args.model_path, 'configs.yaml')
@@ -530,7 +530,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                     env_map_optimizer.zero_grad(set_to_none = True)
                 time_logger.update(f"Optimize")
 
-            if dataset.video_recovery and iteration % SAVE_EVERY == 0:
+            if dataset.video_recovery and iteration in checkpoints.MILESTONES:
                 if iteration == opt.cam_optim_until_iter:
                     save_pose(os.path.join(pose_path, f'pose_{iteration}_final.json'), training_differentiable_cams,
                               os.path.join(dataset.source_path, dataset.transforms_file))

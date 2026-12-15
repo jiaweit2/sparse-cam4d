@@ -8,7 +8,6 @@ import sys
 from tempfile import NamedTemporaryFile
 
 
-SAVE_EVERY = 1_000
 MILESTONES = (7_000, 15_000, 30_000)
 EXTRACTED = "extracted.sha256"
 PROJECTED = "projected.sha256"
@@ -89,6 +88,8 @@ def checkpoint_path(model, step):
 def save_checkpoint(path, parameters, step, scene_id=None):
     import torch
 
+    if scene_id is not None and step not in MILESTONES:
+        raise ValueError(f"Video checkpoints can only be saved at {MILESTONES}, got step {step}")
     with atomic_output(path) as tmp:
         torch.save((parameters, step), tmp)
         if scene_id is not None:
@@ -100,18 +101,14 @@ def save_checkpoint(path, parameters, step, scene_id=None):
     if scene_id is not None:
         with atomic_output(path.with_suffix(".sha256")) as tmp:
             tmp.write_text(f"{scene_id} {step} {checksum}\n")
-        if step not in MILESTONES:
-            previous = [checkpoint_path(path.parent, i) for i in range(step - SAVE_EVERY, 0, -SAVE_EVERY)
-                        if i not in MILESTONES]
-            for old in [p for p in previous if p.is_file()][1:]:
-                old.unlink(missing_ok=True)
-                old.with_suffix(".sha256").unlink(missing_ok=True)
 
 
 def latest_checkpoint(model, scene_id):
     """Only accept complete files published by the trainer for this exact scene."""
     found = False
-    for step in range(MILESTONES[-1], 0, -SAVE_EVERY):
+    # Earlier video runs also wrote rolling recovery files between milestones.
+    legacy_steps = range(1_000, MILESTONES[-1], 1_000)
+    for step in sorted(set(MILESTONES).union(legacy_steps), reverse=True):
         path = checkpoint_path(model, step)
         receipt = path.with_suffix(".sha256")
         if path.is_symlink() or receipt.is_symlink():
