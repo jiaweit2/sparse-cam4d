@@ -6,9 +6,12 @@ import numpy as np
 from loguru import logger
 
 class SharedCameraDataset(Dataset):
-    def __init__(self, viewpoint_stack, white_background, shared_cache, cache_lock, target_time=[-1], cache_activate=True):
-        self.cache_activate = cache_activate
-        if cache_activate:
+    def __init__(self, viewpoint_stack, white_background, shared_cache, cache_lock, target_time=[-1], cache_activate=True,
+                 rgb_cache_mib=0):
+        self.cache_activate = cache_activate and not rgb_cache_mib
+        self.rgb_cache = {} if rgb_cache_mib else None
+        self.rgb_cache_free = rgb_cache_mib * 1024**2
+        if self.cache_activate:
             self.shared_cached_image = shared_cache
             self.cache_lock = cache_lock  # 多线程安全保护
         self.target_time = target_time
@@ -69,8 +72,23 @@ class SharedCameraDataset(Dataset):
         return len(self.viewpoint_stack)
 
     def load_image(self, viewpoint_cam):
-        with Image.open(viewpoint_cam.image_path) as image_load:
-            im_data = np.array(image_load.convert("RGBA"))
+        path = viewpoint_cam.image_path
+        rgb = self.rgb_cache.get(path) if self.rgb_cache is not None else None
+        if rgb is None:
+            with Image.open(path) as image_load:
+                # Video training uses opaque RGB PNGs. Keep alpha compositing for other inputs.
+                if self.rgb_cache is not None and image_load.mode == "RGB" and "transparency" not in image_load.info:
+                    if image_load.size != viewpoint_cam.resolution:
+                        image_load = image_load.resize(viewpoint_cam.resolution)
+                    rgb = torch.from_numpy(np.array(image_load)).permute(2, 0, 1)
+                    if rgb.nbytes <= self.rgb_cache_free:
+                        self.rgb_cache[path] = rgb
+                        self.rgb_cache_free -= rgb.nbytes
+                else:
+                    im_data = np.array(image_load.convert("RGBA"))
+        if rgb is not None:
+            return rgb / 255.0, torch.ones((1, *rgb.shape[1:]))
+
         norm_data = im_data / 255.0
         arr = norm_data[:,:,:3] * norm_data[:, :, 3:4] + self.bg * (1 - norm_data[:, :, 3:4])
         #! process alpha channel

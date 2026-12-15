@@ -96,15 +96,17 @@ class Scene:
         logger.info(f"{len(self.test_differentiable_cameras[1.0].unique_camera_ids)} testing differentiable cameras loaded")
 
         #! Generate Dataset
-        # # 创建共享缓存（在主进程中完成）
-        manager = Manager()
-        self.shared_cache = manager.dict()
-        self.cache_lock = Lock()
-        self.cached_dataset = cached_dataset
+        rgb_cache_mib = args.rgb_cache_mib if cached_dataset else 0
+        if rgb_cache_mib and (rgb_cache_mib < 0 or not args.dataloader or args.loader_workers):
+            raise ValueError("A positive rgb_cache_mib requires dataloader=true and loader_workers=0")
+        self.cached_dataset = cached_dataset and not rgb_cache_mib
+        self.shared_cache = Manager().dict() if self.cached_dataset else None
+        self.cache_lock = Lock() if self.cached_dataset else None
         self.train_camera_dataset = SharedCameraDataset(
             self.train_cameras[1.0].copy(), self.white_background,
             shared_cache=self.shared_cache, cache_lock=self.cache_lock,
-            target_time=self.target_time_train, cache_activate=self.cached_dataset
+            target_time=self.target_time_train, cache_activate=self.cached_dataset,
+            rgb_cache_mib=rgb_cache_mib,
         )
         self.test_camera_dataset = SharedCameraDataset(
             self.test_cameras[1.0].copy(), self.white_background,

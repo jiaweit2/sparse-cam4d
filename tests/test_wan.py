@@ -4,6 +4,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
+import weakref
 
 from diffusers import AutoencoderKLWan, UniPCMultistepScheduler, WanPipeline, WanTransformer3DModel
 import numpy as np
@@ -71,8 +72,36 @@ class WanTests(unittest.TestCase):
               patch.object(wan, "LORA_DIR", Path(directory))):
             pipe = tiny_pipeline()
             pipe.save_pretrained(directory, max_shard_size="512KB")
+            (Path(directory) / "text_encoder/model.safetensors").unlink()
+            pipe.text_encoder.save_pretrained(Path(directory) / "text_encoder", max_shard_size="16KB")
             tiny_adapter(Path(directory))
-            refine = wan.WanRefiner(device="cpu")
+            loaded = {}
+            load = wan.load_component
+
+            def track(cls, folder, device, dtype):
+                if folder != "text_encoder":
+                    self.assertIsNone(loaded["text_encoder"]())
+                model = load(cls, folder, device, dtype)
+                self.assertEqual(model.hf_device_map, {"": device})
+                loaded[folder] = weakref.ref(model)
+                return model
+
+            with (patch.object(wan, "load_component", track),
+                  patch.object(wan, "encode_prompt", wraps=wan.encode_prompt) as encode):
+                refine = wan.WanRefiner(device="cpu")
+            encode.assert_called_once()
+            self.assertIs(loaded["transformer"](), refine.transformer)
+            self.assertIs(loaded["vae"](), refine.vae)
+            self.assertEqual(refine.transformer.dtype, torch.bfloat16)
+            self.assertEqual(refine.vae.dtype, torch.float32)
+            with torch.inference_mode():
+                pipe.text_encoder.eval().bfloat16()
+                expected, _ = pipe.encode_prompt(
+                    prompt="Continuous real footage from a fixed camera, natural detail and consistent motion.",
+                    do_classifier_free_guidance=False, max_sequence_length=512,
+                    device=torch.device("cpu"), dtype=torch.bfloat16,
+                )
+                torch.testing.assert_close(refine.prompt, expected, rtol=0, atol=0)
             base = pipe.transformer.blocks[29].attn2.to_out[0].weight.detach().bfloat16().float()
             base[2, 1] += 30 / 32 * 8 / 16
             torch.testing.assert_close(refine.transformer.blocks[29].attn2.to_out[0].weight, base.bfloat16())
@@ -83,13 +112,18 @@ class WanTests(unittest.TestCase):
         with torch.inference_mode():
             pixels = torch.from_numpy(video).float().permute(3, 0, 1, 2)[None] / 127.5 - 1
             reference = ((refine.vae.encode(pixels).latent_dist.mode() - 0.25) / 0.5).bfloat16()
-        with patch.object(refine.transformer, "forward", wraps=refine.transformer.forward) as forward:
+        with (patch.object(refine.transformer, "forward", wraps=refine.transformer.forward) as forward,
+              patch.object(torch.nn.Module, "to", side_effect=AssertionError("module moved between windows")),
+              patch.object(torch.cuda, "empty_cache", side_effect=AssertionError("allocator cache flushed"))):
             output = refine(video, observed)
+            longer = np.repeat(video[:1], 17, axis=0)
+            self.assertEqual(refine(longer, np.repeat(observed[-1:], 17, axis=0)).shape, longer.shape)
         self.assertEqual(output.shape, video.shape)
         self.assertEqual(output.dtype, np.uint8)
         self.assertEqual([call.kwargs["timestep"][0, 3].item() for call in forward.call_args_list],
-                         [999, 937, 833, 624])
-        for call in forward.call_args_list:
+                         [999, 937, 833, 624] * 2)
+        self.assertTrue(all(c.kwargs["encoder_hidden_states"] is refine.prompt for c in forward.call_args_list))
+        for call in forward.call_args_list[:4]:
             values, ts = call.kwargs["hidden_states"], call.kwargs["timestep"]
             self.assertEqual(values.shape, (1, 48, 2, 2, 4))
             self.assertEqual(ts.shape, (1, 4))

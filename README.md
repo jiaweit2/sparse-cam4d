@@ -87,12 +87,14 @@ recordings and refuses existing scene outputs, including partial runs. To use
 a fresh results parent, append a second path, e.g. `bash launch.sh ~/4DGS ~/new-results`.
 
 **Host requirements.** Use x86-64 Ubuntu 22.04 or 24.04 with a working
-NVIDIA driver for CUDA 12.4 (550.54.15 or newer recommended), Bash, curl and HTTPS access,
-a free 24 GB GPU with BF16 support, and enough system RAM for staged inference
-(plan for 64 GB or more). Budget **at least 80 GB free** for the environment,
-caches and about 41 GB of model files, **plus space for all scenes' images,
-projections and checkpoints**. These are planning estimates, not measured
-peak memory or throughput on a 4090.
+NVIDIA driver for CUDA 12.4 (550.54.15 or newer recommended), Bash, curl, HTTPS access
+and a free 24 GB GPU with BF16 support. The launcher targets hosts with about
+15 GiB of system RAM by mapping checkpoints from disk and limiting the training
+image cache. **Peak RAM, VRAM and runtime have not been measured on a 4090.**
+Leave headroom for CUDA builds, model activations and Gaussian growth. Store
+models and results on disk, not a RAM-backed filesystem. Budget **at least
+80 GB free** for the environment, caches and about 41 GB of model files,
+**plus space for all scenes' images, projections and checkpoints**.
 
 The [launcher](launch.sh) uses apt as root or via sudo **only for missing** `git`, `python3`,
 `python3-venv`, `build-essential` and `ca-certificates`. It starts with
@@ -167,21 +169,28 @@ More frames also increase training memory and disk use.
    cache. Model files live separately in the [shared cache](#download-models-only-optional).
 2. Verify or fetch the pinned models with the same downloader. Record the
    [5B conversion](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B-Diffusers/tree/b8fff7315c768468a5333511427288870b2e9635)
-   and adapter revisions in `capture.json`. Build `vggt.ply` from the first
-   synchronized images. For refinement, validate and fuse all 300 native Wan
-   attention and feed-forward LoRA pairs into the Diffusers transformer on
-   CPU without modifying cached weights. Missing or incompatible assets stop the run.
+   and adapter revisions in `capture.json`. Memory-map VGGT, transfer only the
+   model parts needed for pose and depth, and build `vggt.ply` from the first
+   synchronized images. Missing or incompatible assets stop the run.
 3. Project the fitted, uncropped images (up to 832×480) at their original
    frame cadence. This uses a lower resolution than Wan's native 1280×704
    setting; there is no resampling to its nominal 24 fps. For inference only,
    edge-pad to multiples of 32 and repeat the final frame to reach `4k+1`
    frames. The 48-channel VAE compresses space by 16 and time by 4.
    Clips span at most 17 frames, sharing the previous completed endpoint.
-   Drop padding and write each timestamp once. Stage the text encoder,
-   FP32 VAE and BF16 transformer separately on the GPU.
+   Drop padding and write each timestamp once. Wan loads one checkpoint shard
+   at a time onto the GPU. It encodes the prompt once per scene and releases
+   UMT5 before loading the transformer. It validates all 300 LoRA pairs and
+   fuses them one layer at a time on the GPU without changing the cached files.
+   The BF16 transformer and FP32 VAE stay on the GPU across clips and cameras.
 4. Write `capture.json`, `images/`, `preprocess/time_*/diffusion/`,
    `sfm_transforms_extend.json` and `train.yaml` under the scene directory.
    Run `train.py` with pose optimization and real/generated supervision.
+   The trainer caches up to 2.25 GiB of decoded RGB bytes in one process,
+   enough for five real and four virtual views at 832×480 for 210 frames.
+   Additional images are read on demand, not dropped. Once densification
+   stops (iteration 15,000 or the 600,000-point limit), the trainer skips its
+   extra gradient pass but continues normal backpropagation.
    VGGT, Wan and training run in separate processes. This workflow skips
    optional depth/flow losses, RoMa and held-out benchmark evaluation.
    Training logs and optimized poses are under `model/log/` and `model/pose/`.

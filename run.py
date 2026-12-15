@@ -195,7 +195,12 @@ def main():
         parser.error("--views-per-gap must be positive")
     try:
         run(args)
-    except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:
+    except subprocess.CalledProcessError as error:
+        if error.returncode == -9:
+            sys.exit(f"SparseCam4D process killed: {error}. Check host/container memory limits and OOM logs; "
+                     "free host RAM before retrying with a new results directory.")
+        sys.exit(f"SparseCam4D stopped: {error}")
+    except (OSError, ValueError, RuntimeError) as error:
         sys.exit(f"SparseCam4D stopped: {error}")
 
 

@@ -71,14 +71,18 @@ def camera_path(c2w, intrinsics, prediction_size, size, views_per_gap):
     return cameras
 
 
-def load_vggt():
+def load_vggt(device="cuda"):
     import torch
+    from accelerate import init_empty_weights
     from vggt.models.vggt import VGGT
 
-    model = VGGT()
-    model.load_state_dict(torch.load(VGGT_DIR / "model.pt", map_location="cpu", weights_only=True))
-    model.point_head = None  # Only camera-space depth is used; the rig stays fixed.
-    return model.cuda().eval()
+    # Keep generated normalization buffers real; bind parameters to the mapped checkpoint.
+    with init_empty_weights(include_buffers=False):
+        model = VGGT()
+    model.load_state_dict(torch.load(VGGT_DIR / "model.pt", map_location="cpu", weights_only=True, mmap=True),
+                          assign=True)
+    model.point_head = model.track_head = None
+    return model.to(device).eval()
 
 
 def predict_geometry(model, rgb):
@@ -259,7 +263,7 @@ def finish_scene(scene, files, frames, num_views):
             "transforms_file": TRANSFORMS_FILE, "ply_file": CLOUD_FILE,
             "experiment_name": "wan22_5b", "Ntime": frames, "frame_ratio": 0.1,
             "resolution": 1, "camera_downsample": 1, "eval": True, "dataloader": True,
-            "loader_workers": 2,
+            "loader_workers": 0, "rgb_cache_mib": 2304,
         },
         "PipelineParams": {"eval_shfs_4d": True},
         "OptimizationParams": {
@@ -306,4 +310,10 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    import torch
+
+    try:
+        main()
+    except torch.cuda.OutOfMemoryError as error:
+        raise SystemExit(f"GPU memory exhausted during preprocessing. Free other GPU workloads and retry "
+                         f"on a dedicated 24 GB or larger GPU with a new results directory.\n{error}") from error

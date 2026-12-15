@@ -4,6 +4,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -13,10 +14,11 @@ from omegaconf import OmegaConf
 from PIL import Image
 from plyfile import PlyData
 from scipy.spatial.transform import Rotation
+import torch
 
 import download_models as models
 import run
-from preprocess import views
+from preprocess import views, wan
 
 
 def record(path, camera, length=3, rate=6):
@@ -70,6 +72,12 @@ class VideoTests(unittest.TestCase):
             with self.subTest(path=path), patch.object(sys, "argv", ["run.py", str(self.videos), "--output", str(path)]):
                 with self.assertRaisesRegex(SystemExit, "separate output|already exists"):
                     run.main()
+
+    def test_killed_stage_points_to_host_memory_diagnostics(self):
+        killed = subprocess.CalledProcessError(-9, ["python", "-m", "preprocess.views", "refine"])
+        with (patch.object(sys, "argv", ["run.py", str(self.videos)]), patch.object(run, "run", side_effect=killed),
+              self.assertRaisesRegex(SystemExit, "host/container memory limits and OOM logs")):
+            run.main()
 
     def test_check_input_never_prepares_models_and_rejects_old_sampling_options(self):
         args = ["run.py", str(self.videos), "--check-input"]
@@ -183,7 +191,7 @@ class VideoTests(unittest.TestCase):
         with (patch.object(sys, "argv", args), patch.object(run, "ensure_python"),
               patch.object(run, "prepare_runtime") as prepare, patch.object(run.subprocess, "run", launch),
               patch.object(views, "load_vggt") as load, patch.object(views, "predict_geometry", side_effect=geometry) as predict,
-              patch("preprocess.wan.WanRefiner") as refiner):
+              patch.object(wan, "WanRefiner") as refiner):
             refiner.return_value.side_effect = complete
             with self.assertRaisesRegex(SystemExit, "without the final checkpoint"):
                 run.main()
@@ -202,6 +210,9 @@ class VideoTests(unittest.TestCase):
         self.assertEqual(cfg.ModelParams.Ntime, 2)
         self.assertEqual(cfg.target_ts_train, [0, 1])
         self.assertEqual(cfg.ModelParams.camera_downsample, 1)
+        self.assertTrue(cfg.ModelParams.dataloader)
+        self.assertEqual(cfg.ModelParams.loader_workers, 0)
+        self.assertGreaterEqual(cfg.ModelParams.rgb_cache_mib * 1024**2, 9 * 210 * 832 * 480 * 3)
         cloud = PlyData.read(self.scene / cfg.ModelParams.ply_file)["vertex"]
         self.assertGreater(len(cloud), 0)
         self.assertLessEqual(len(cloud), cfg.num_pts)
@@ -250,6 +261,31 @@ class VideoTests(unittest.TestCase):
 
 
 class ProjectionTests(unittest.TestCase):
+    def test_mapped_vggt_load_keeps_generated_buffers_and_only_required_heads(self):
+        class TinyVGGT(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.camera_head = torch.nn.Linear(3, 2)
+                self.depth_head = torch.nn.Linear(3, 1)
+                self.point_head = torch.nn.Linear(3, 3)
+                self.track_head = torch.nn.Linear(3, 4)
+                self.register_buffer("mean", torch.tensor([0.5]), persistent=False)
+
+        with (tempfile.TemporaryDirectory() as tmp, patch.object(views, "VGGT_DIR", Path(tmp)),
+              patch.dict(sys.modules, {"vggt.models.vggt": SimpleNamespace(VGGT=TinyVGGT)}),
+              patch.object(torch, "load", wraps=torch.load) as load):
+            original = TinyVGGT()
+            torch.save(original.state_dict(), Path(tmp) / "model.pt")
+            model = views.load_vggt(device="cpu")
+            self.assertTrue(load.call_args.kwargs["mmap"])
+            self.assertFalse(model.training)
+            self.assertIsNone(model.point_head)
+            self.assertIsNone(model.track_head)
+            torch.testing.assert_close(model.mean, original.mean)
+            x = torch.ones(2, 3)
+            torch.testing.assert_close(model.camera_head(x), original.camera_head(x))
+            torch.testing.assert_close(model.depth_head(x), original.depth_head(x))
+
     def test_source_and_target_intrinsics_rotations_and_z_buffer(self):
         source = dict(width=3, height=3, fx=2, fy=4, cx=1, cy=1, id=0,
                       transform_matrix=[[0, 0, 1, 1], [0, 1, 0, 2], [-1, 0, 0, 3], [0, 0, 0, 1]])

@@ -95,7 +95,7 @@ def cuda_toolkit():
     nvidia = Path(sysconfig.get_path("purelib")) / "nvidia"
     os.environ["CPATH"] = ":".join(map(str, [target / "include", *sorted(nvidia.glob("*/include"))]))
     os.environ["TORCH_EXTENSIONS_DIR"] = str(RUNTIME / "extensions")
-    os.environ.setdefault("MAX_JOBS", "2")
+    os.environ.setdefault("MAX_JOBS", "1")
     command(target / "bin/nvcc", "--version")
 
 
@@ -124,6 +124,8 @@ if gpu.total_memory < 23 * 1024**3:
         command(*install, "--no-build-isolation", "--no-deps", "--reinstall", native)
     os.environ["SPARSECAM4D_MODEL_DIR"] = str(WEIGHTS)
     os.environ["TORCH_HOME"] = str(TORCH_HOME)
+    # Diffusers reads this at import. Map one checkpoint shard at a time.
+    os.environ["HF_ENABLE_PARALLEL_LOADING"] = "0"
     # Build the JIT rasterizer before downloading the models.
     command(sys.executable, "-c", "import train")
     stamp.write_text(digest.hexdigest())
