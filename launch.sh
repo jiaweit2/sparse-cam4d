@@ -7,18 +7,35 @@ stop() {
     exit 1
 }
 
-usage="Usage: bash launch.sh VIDEO_DIRECTORY [RESULTS_DIRECTORY] [--resume]"
+usage="Usage: bash launch.sh VIDEO_DIRECTORY [RESULTS_DIRECTORY] [--resume] | --kaggle [--restore SCENE_DIRECTORY]"
 [[ $# -ge 1 ]] || stop "$usage"
-[[ -d $1 ]] || stop "Not a video directory: $1"
-videos=$1
-shift
-results=${HOME}/4DGS-results-t4
-if [[ $# -gt 0 && $1 != --* ]]; then
-    results=$1
-    shift
-fi
-[[ $# == 0 || ( $# == 1 && $1 == --resume ) ]] || stop "$usage"
 [[ $(uname -sm) == "Linux x86_64" ]] || stop "Training requires x86-64 Ubuntu with an NVIDIA GPU."
+kaggle=false
+if [[ $1 == --kaggle ]]; then
+    kaggle=true
+    shift
+    [[ $# == 0 || ( $# == 2 && $1 == --restore ) ]] || stop "$usage"
+    python=$(command -v python3) || stop "Expected Kaggle's Python 3 on PATH."
+    repo=/kaggle/temp/sparsecam4d-t4
+    [[ -d /kaggle/working ]] || stop "Use --kaggle inside a Kaggle Notebook."
+    mkdir -p /kaggle/temp
+    export SPARSECAM4D_MODEL_DIR=/kaggle/temp/sparsecam4d-models
+    export TMPDIR=/kaggle/temp XDG_CACHE_HOME=/kaggle/temp/cache
+    export UV_CACHE_DIR=/kaggle/temp/cache/uv UV_PYTHON_INSTALL_DIR=/kaggle/temp/python
+    export MAX_JOBS=1 OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 TOKENIZERS_PARALLELISM=false
+    unset UV_SYSTEM_PYTHON UV_PYTHON UV_PROJECT_ENVIRONMENT PIP_TARGET PIP_PREFIX
+else
+    [[ -d $1 ]] || stop "Not a video directory: $1"
+    input=$(realpath "$1")
+    shift
+    results=${HOME}/4DGS-results-t4
+    if [[ $# -gt 0 && $1 != --* ]]; then
+        results=$1
+        shift
+    fi
+    [[ $# == 0 || ( $# == 1 && $1 == --resume ) ]] || stop "$usage"
+    repo="$(realpath "$HOME")/.sparsecam4d-launcher-t4"
+fi
 
 # Prefer distro tools over an activated provider environment. Keep the driver on PATH.
 export PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH:/usr/local/nvidia/bin"
@@ -29,21 +46,24 @@ for driver in /usr/local/nvidia/lib64 /usr/lib64-nvidia; do
 done
 unset PYTHONHOME PYTHONPATH VIRTUAL_ENV CONDA_PREFIX CC CXX GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
 export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
-input=$(realpath "$videos")
-home=$(realpath "$HOME")
-repo="$home/.sparsecam4d-launcher-t4"
 branch=jiaweit2-sparsecam4d-t4
 url=https://github.com/jiaweit2/sparse-cam4d.git
 command -v nvidia-smi >/dev/null && nvidia-smi -L | grep -q '^GPU ' ||
     stop "No NVIDIA GPU visible to nvidia-smi. Check the host driver and GPU access (CUDA 12.4)."
 
-command -v dpkg-query >/dev/null || stop "Expected Ubuntu with dpkg-query."
 missing=()
-for pkg in git python3 python3-venv build-essential ca-certificates; do
-    if [[ $(dpkg-query -W -f='${db:Status-Status}' "$pkg" 2>/dev/null) != installed ]]; then
-        missing+=("$pkg")
-    fi
-done
+if [[ $kaggle == true ]]; then
+    for tool in git gcc g++ flock; do
+        command -v "$tool" >/dev/null || stop "Missing $tool in the Kaggle image."
+    done
+else
+    command -v dpkg-query >/dev/null || stop "Expected Ubuntu with dpkg-query."
+    for pkg in git python3 python3-venv build-essential ca-certificates; do
+        if [[ $(dpkg-query -W -f='${db:Status-Status}' "$pkg" 2>/dev/null) != installed ]]; then
+            missing+=("$pkg")
+        fi
+    done
+fi
 if (( ${#missing[@]} )); then
     command -v apt-get >/dev/null || stop "Missing ${missing[*]}; apt-get is unavailable."
     apt=(apt-get)
@@ -58,7 +78,7 @@ fi
 
 # A checked-out launcher must run its own revision, not fetch different code from main.
 here=$(dirname "$(realpath "${BASH_SOURCE[0]}")")
-if [[ -e $here/.git && $(basename "${BASH_SOURCE[0]}") == launch.sh ]]; then
+if [[ $kaggle == false && -e $here/.git && $(basename "${BASH_SOURCE[0]}") == launch.sh ]]; then
     [[ $(git -C "$here" symbolic-ref --short HEAD) == "$branch" ]] ||
         stop "Run this launcher from a dedicated $branch checkout, not $here."
     [[ -f $here/run.py && -f $here/preprocess/wan.py && -f $here/download_models.py ]] ||
@@ -69,7 +89,8 @@ if [[ -e $here/.git && $(basename "${BASH_SOURCE[0]}") == launch.sh ]]; then
 fi
 
 [[ $repo != *" "* ]] || stop "The CUDA build requires a home directory without spaces."
-[[ $input != / && $repo/ != "$input/"* && $input/ != "$repo/"* ]] || stop "Keep videos separate from $repo."
+[[ $kaggle == true || ( $input != / && $repo/ != "$input/"* && $input/ != "$repo/"* ) ]] ||
+    stop "Keep videos separate from $repo."
 [[ ! -L $repo ]] || stop "Refusing a symlink at $repo."
 fresh=false
 if [[ ! -e $repo ]]; then
@@ -98,4 +119,9 @@ fi
 
 [[ -f $repo/preprocess/wan.py && -f $repo/download_models.py ]] ||
     stop "The managed clone does not contain the Wan2.2 5B + LoRA workflow."
+if [[ $kaggle == true ]]; then
+    cd "$repo"
+    # Keep notebook site packages out of the stdlib-only bootstrap.
+    exec "$python" -S kaggle_t4.py "$@"
+fi
 exec /usr/bin/python3 "$repo/run.py" "$input" --batch --output "$results" "$@"

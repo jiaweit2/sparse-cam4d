@@ -4,8 +4,13 @@ import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
+from unittest.mock import patch
+
+import kaggle_t4 as kaggle
+import run
 
 
 LAUNCH = Path(__file__).resolve().parents[1] / "launch.sh"
@@ -116,6 +121,94 @@ class LauncherTests(unittest.TestCase):
         result = self.launch(check=False)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Local commits", result.stderr)
+
+    def test_kaggle_uses_named_scratch_checkout_and_preserves_device_mask_on_rerun(self):
+        self.launcher.write_text(LAUNCH.read_text().replace("/kaggle/", f"{self.home}/"))
+        self.videos = "--kaggle"
+        self.env["CUDA_VISIBLE_DEVICES"] = "2,0"
+        (self.home / "working").mkdir()
+        (self.source / "kaggle_t4.py").write_text(
+            'import json, os, sys\nprint(json.dumps([os.getcwd(), os.environ["SPARSECAM4D_MODEL_DIR"], '
+            'os.environ["CUDA_VISIBLE_DEVICES"], sys.argv[1:]]))\n'
+        )
+        self.git("add", "kaggle_t4.py")
+        self.git("commit", "-m", "Kaggle entry")
+        repo = self.home / "temp/sparsecam4d-t4"
+        for args in ([], ["--restore", "/kaggle/input/a previous run/cookie_03_toy"]):
+            result = self.launch(*args, missing="python3-venv")
+            self.assertNotIn("apt-get", result.stdout)
+            self.assertEqual(json.loads(result.stdout.splitlines()[-1]), [
+                str(repo), str(self.home / "temp/sparsecam4d-models"), "2,0", args,
+            ])
+        self.assertFalse(self.clone.exists())
+        self.git("-C", repo, "switch", "--detach")
+        self.assertIn("Not a launcher-managed clone", self.launch(check=False).stderr)
+
+
+class KaggleTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.repo = self.root / "temp/sparsecam4d-t4"
+        self.repo.mkdir(parents=True)
+        self.working = self.root / "working"
+        self.working.mkdir()
+        self.scene = self.working / "cookie_03_toy"
+
+    def test_only_cookie_toy_then_resume_a_complete_writable_copy_without_overwrite(self):
+        original = self.root / "input/previous/cookie_03_toy"
+        (original / "images").mkdir(parents=True)
+        manifest = {"output": str(self.scene), "frames": 1, "videos": ["a.mp4"]}
+        (original / "capture.json").write_text(json.dumps(manifest))
+        image = original / "images/cam00_0000.png"
+        image.write_bytes(b"frame")
+        image.chmod(0o444)
+        run.finish_stage(original, run.EXTRACTED)
+        args = ["kaggle_t4.py"]
+        with (patch.object(sys, "argv", args), patch.object(kaggle, "KAGGLE", self.root),
+              patch.object(kaggle, "ROOT", self.repo), patch.object(kaggle, "check_memory"),
+              patch.object(kaggle, "command"), patch.object(shutil, "disk_usage") as disk,
+              patch.object(os, "execv") as execute):
+            disk.return_value.free = 100 * kaggle.GB
+            kaggle.main()
+            fresh = [sys.executable, "-S", str(self.repo / "run.py"), str(self.repo / "4DGS/cookie_03_toy"),
+                     "--output", str(self.scene)]
+            execute.assert_called_once_with(sys.executable, fresh)
+            args.extend(["--restore", str(original)])
+            with patch.object(shutil, "copyfile", side_effect=OSError("interrupted")):
+                with self.assertRaisesRegex(OSError, "interrupted"):
+                    kaggle.main()
+            self.assertFalse(self.scene.exists())
+            kaggle.main()
+            execute.assert_called_with(sys.executable, [*fresh, "--resume"])
+            self.assertEqual(run.resume_scene(self.scene, manifest), ("project", None))
+            self.assertTrue((self.scene / "images" / image.name).stat().st_mode & 0o200)
+            with self.assertRaisesRegex(ValueError, "Refusing to replace"):
+                kaggle.main()
+            del args[1:]
+            kaggle.main()
+            self.assertEqual(execute.call_count, 3)
+            execute.assert_called_with(sys.executable, [*fresh, "--resume"])
+
+    def test_disk_checks_include_shared_volume_and_existing_output_budget(self):
+        with (patch.object(shutil, "disk_usage") as disk, patch.object(kaggle, "ENV", self.repo),
+              patch.object(kaggle, "ASSETS", [kaggle.ASSETS[0]._replace(path=self.repo / "model", size=40 * kaggle.GB)])):
+            disk.return_value.free = 60 * kaggle.GB
+            with self.assertRaisesRegex(RuntimeError, "volume"):
+                kaggle.prepare_scene(self.repo.parent, self.working, None)
+            self.scene.mkdir()
+            (self.scene / run.PREPARED).touch()
+            kaggle.prepare_scene(self.repo.parent, self.working, None)  # No Wan download on training resume.
+            with patch.object(kaggle, "tree_size", side_effect=[0, 5 * kaggle.GB]):
+                with self.assertRaisesRegex(RuntimeError, "output budget"):
+                    kaggle.prepare_scene(self.repo.parent, self.working, None)
+
+    def test_limited_container_ram_stops_before_setup(self):
+        with (patch.object(Path, "is_file", return_value=True),
+              patch.object(Path, "read_text", side_effect=["MemAvailable: 30000000 kB", str(8 * 2**30)])):
+            with self.assertRaisesRegex(RuntimeError, "host memory"):
+                kaggle.check_memory()
 
 
 if __name__ == "__main__":

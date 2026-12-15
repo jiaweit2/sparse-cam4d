@@ -7,7 +7,7 @@ import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 import av
 import numpy as np
@@ -20,6 +20,7 @@ import torch
 import download_models as models
 import run
 from preprocess import runtime, views, wan
+from preprocess.views import refine_worker
 
 
 def record(path, camera, length=3, rate=6):
@@ -45,6 +46,22 @@ def geometry(model, rgb):
 
 
 class T4RuntimeTests(unittest.TestCase):
+    def test_preflight_checks_each_visible_worker_but_training_only_needs_the_first(self):
+        gpu = SimpleNamespace(name="Tesla T4", major=7, minor=5, total_memory=15360 * 1024**2)
+        with (patch.object(torch.cuda, "is_available", return_value=True),
+              patch.object(torch.cuda, "device_count", return_value=2) as count,
+              patch.object(torch.cuda, "get_device_properties", return_value=gpu) as props,
+              patch.object(torch.cuda, "mem_get_info", side_effect=lambda i: ((14 - 3 * i) * 1024**3, gpu.total_memory))):
+            with self.assertRaisesRegex(RuntimeError, "cuda:1"):
+                runtime.preflight_cuda(training_only=False)
+            self.assertEqual(props.call_args_list, [call(0), call(1)])
+            runtime.preflight_cuda(training_only=True)
+            count.return_value = 1
+            runtime.preflight_cuda(training_only=False)
+            count.return_value = 0
+            with self.assertRaisesRegex(RuntimeError, "CUDA_VISIBLE_DEVICES"):
+                runtime.preflight_cuda(training_only=False)
+
     def test_visible_t4_memory_and_architecture_checks(self):
         gpu = SimpleNamespace(name="Tesla T4", major=7, minor=5, total_memory=15360 * 1024**2)
         with (patch.object(torch.cuda, "is_available", return_value=True),
@@ -252,12 +269,15 @@ class VideoTests(unittest.TestCase):
         with (patch.object(sys, "argv", args), patch.object(run, "ensure_python"),
               patch.object(run, "prepare_runtime") as prepare, patch.object(run.subprocess, "run", launch),
               patch.object(views, "load_vggt") as load, patch.object(views, "predict_geometry", side_effect=geometry) as predict,
+              patch.object(views, "refinement_workers", return_value=1), patch.object(views, "check_cuda"),
+              patch.object(torch.cuda, "set_device"),
               patch.object(wan, "WanRefiner") as refiner):
             refiner.return_value.side_effect = complete
             with self.assertRaisesRegex(SystemExit, "without the final checkpoint"):
                 run.main()
 
         self.assertEqual(stages, ["project", "refine", "train"])
+        refiner.assert_called_once_with(device="cuda:0")
         prepare.assert_called_once_with()
         load.assert_called_once_with()
         self.assertEqual(predict.call_count, 2)
@@ -380,7 +400,77 @@ class VideoTests(unittest.TestCase):
             views.camera_poses(np.tile(np.eye(4)[:3], (4, 1, 1)), k)
 
 
+def cpu_worker(rank, scene, groups, frames, load_lock):
+    """Run the real worker in a spawned CPU process with only CUDA and inference replaced."""
+    generator = torch.Generator()
+
+    def complete(video, mask):
+        return torch.randint(256, video.shape, dtype=torch.uint8, generator=generator).numpy()
+
+    with (patch.object(torch.cuda, "set_device") as select, patch.object(views, "check_cuda") as check,
+          patch.object(wan, "WanRefiner", return_value=Mock(generator=generator, side_effect=complete)) as load):
+        refine_worker(rank, scene, groups, frames, load_lock)
+        select.assert_called_once_with(rank)
+        check.assert_called_once_with(rank)
+        load.assert_called_once_with(device=f"cuda:{rank}")
+        (scene / f"worker-{rank}").write_text(json.dumps({
+            "mask": os.environ["CUDA_VISIBLE_DEVICES"], "ids": [c["id"] for c in groups[rank]],
+        }))
+
+
 class ProjectionTests(unittest.TestCase):
+    def test_two_workers_fail_closed_then_replay_the_same_views_as_one_worker(self):
+        poses, k, *_ = geometry(None, np.zeros((5, 8, 8, 3)))
+        cameras = views.camera_path(poses, k, (8, 8), (8, 8), 1)
+        frames = 204  # Cookie Toy: 13 overlapping windows per virtual camera, including a padded tail
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CUDA_VISIBLE_DEVICES="GPU-b,GPU-a"):
+            scene = Path(tmp).resolve()
+            capture = dict(model=models.WAN_REPO, revision=models.WAN_REVISION, lora=models.LORA_REPO,
+                           lora_revision=models.LORA_REVISION, videos=list(range(5)), frames=frames, views_per_gap=1)
+            (scene / "capture.json").write_text(json.dumps(capture))
+            (scene / "vggt.ply").write_bytes(b"cloud")
+            (scene / "images").mkdir()
+            rgba = Image.new("RGBA", (8, 8), (12, 34, 56, 255))
+            rgba.putpixel((0, 0), (0, 0, 0, 0))
+            for t in range(frames):
+                workspace = scene / f"preprocess/time_{t:04d}"
+                (workspace / "diffusion").mkdir(parents=True)
+                (workspace / "projected").mkdir()
+                for cam in cameras:
+                    if cam["is_true_image"]:
+                        (scene / f"images/cam{cam['id']//2:02d}_{t:04d}.png").write_bytes(b"anchor")
+                    else:
+                        rgba.save(views.projection_path(scene, t, cam))
+            (scene / views.ANCHOR_FILE).write_text(json.dumps(cameras))
+            run.finish_stage(scene, run.PROJECTED)
+            broken = views.projection_path(scene, 17, cameras[7])
+            broken.write_bytes(b"corrupt")
+            with (patch.object(sys, "argv", ["views", "refine", str(scene)]),
+                  patch.object(views, "refinement_workers", return_value=2),
+                  patch.object(views, "refine_worker", cpu_worker),
+                  patch.object(views, "finish_scene", wraps=views.finish_scene) as finish):
+                with self.assertRaisesRegex(torch.multiprocessing.ProcessRaisedException, "cannot identify image"):
+                    views.main()
+                finish.assert_not_called()
+                self.assertFalse((scene / run.PREPARED).exists())
+                rgba.save(broken)
+                self.assertEqual(run.resume_scene(scene, capture), ("refine", None))
+                views.main()
+                finish.assert_called_once()
+            for rank, ids in enumerate(([1, 5], [3, 7])):
+                self.assertEqual(json.loads((scene / f"worker-{rank}").read_text()),
+                                 {"mask": "GPU-b,GPU-a", "ids": ids})
+            dual = (scene / run.PREPARED).read_text().strip()
+            files = sorted(scene.glob("preprocess/*/diffusion/*.png"))
+            self.assertEqual(len(files), 4 * frames)
+            self.assertEqual(len({run.sha256(p) for p in files[:4]}), 4)
+            for path in files:
+                path.unlink()
+            with (patch.object(views, "refinement_workers", return_value=1),
+                  patch.object(views, "refine_worker", cpu_worker)):
+                views.refine_scene(scene, cameras, frames)
+            self.assertEqual(run.stage_digest(scene, run.PREPARED), dual)
+
     def test_geometry_uses_all_five_views_in_fp32_with_native_attention(self):
         class Geometry(torch.nn.Module):
             def __init__(self):
@@ -513,9 +603,9 @@ class ProjectionTests(unittest.TestCase):
                 return np.full_like(video, 210)
 
             with self.assertRaisesRegex(RuntimeError, "Invalid Wan2.2 output"):
-                views.refine_views(lambda video, mask: video[:-1], scene, [cam], 18)
+                views.refine_views(Mock(side_effect=lambda video, mask: video[:-1]), scene, [cam], 18)
             self.assertEqual(list(scene.glob("preprocess/*/diffusion/*.png")), [])
-            views.refine_views(refine, scene, [cam], 18)
+            views.refine_views(Mock(side_effect=refine), scene, [cam], 18)
             paths = sorted(scene.glob("preprocess/*/diffusion/*.png"))
             self.assertEqual(len(paths), 18)
             for t, path in enumerate(paths):

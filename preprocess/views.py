@@ -1,5 +1,6 @@
 """Fixed-rig projection and temporal completion for native SparseCam4D."""
 import argparse
+from contextlib import nullcontext
 import json
 from pathlib import Path
 import shutil
@@ -13,7 +14,7 @@ from tqdm import tqdm
 
 from download_models import LORA_REPO, LORA_REVISION, VGGT_DIR, WAN_REPO, WAN_REVISION
 from utils.checkpoints import PROJECTED, PREPARED, finish_stage
-from .runtime import CLIP_FRAMES, TRAIN_ITERATIONS, turing_attention
+from .runtime import CLIP_FRAMES, TRAIN_ITERATIONS, check_cuda, refinement_workers, turing_attention
 from .utils.sfm_utils import store_ply_with_time
 from .utils.transforms_utils import extend_anchor_to_all_timestamps
 
@@ -226,9 +227,10 @@ def read_projection(scene, t, camera):
     return rgba[nearest[0], nearest[1], :3], observed
 
 
-def refine_views(refine, scene, cameras, frames):
-    targets = [cam for cam in cameras if not cam["is_true_image"]]
+def refine_views(refine, scene, targets, frames):
     for cam in tqdm(targets, desc="Wan2.2 virtual cameras"):
+        # A camera owns its noise stream and all its overlapping windows, regardless of worker count.
+        refine.generator.manual_seed(42 + cam["id"])
         previous = None
         for start in range(0, frames - 1, CLIP_FRAMES - 1):
             stop = min(start + CLIP_FRAMES, frames)
@@ -248,6 +250,42 @@ def refine_views(refine, scene, cameras, frames):
                 workspace = scene / "preprocess" / f"time_{start + offset:04d}"
                 Image.fromarray(completed[offset]).save(workspace / cam["file_path"])
             previous = completed[-1].copy()
+
+
+def refine_worker(rank, scene, groups, frames, load_lock):
+    import torch
+
+    try:
+        # Ranks are logical CUDA ordinals. Do not reinterpret the provider's visibility mask.
+        torch.cuda.set_device(rank)
+        # Serialize UMT5 and checkpoint conversion on low-RAM hosts, not inference.
+        with load_lock:
+            check_cuda(rank)
+            from .wan import WanRefiner
+
+            print(f"Wan cuda:{rank}: virtual cameras {[cam['id'] for cam in groups[rank]]}", flush=True)
+            refine = WanRefiner(device=f"cuda:{rank}")
+        refine_views(refine, scene, groups[rank], frames)
+    except KeyboardInterrupt as error:
+        # torch.multiprocessing.spawn otherwise treats an interrupted child as successful.
+        raise RuntimeError(f"Interrupted Wan worker on cuda:{rank}") from error
+
+
+def refine_scene(scene, cameras, frames):
+    import torch.multiprocessing as mp
+
+    targets = [cam for cam in cameras if not cam["is_true_image"]]
+    if (not targets or len({cam["id"] for cam in cameras}) != len(cameras)
+            or any(cam["file_path"] != f"diffusion/frame_{cam['id']:05d}.png" for cam in cameras)):
+        raise ValueError("Expected distinct virtual camera IDs and output paths")
+    workers = min(len(targets), refinement_workers())
+    groups = [targets[rank::workers] for rank in range(workers)]
+    if workers == 1:
+        refine_worker(0, scene, groups, frames, nullcontext())
+    else:
+        lock = mp.get_context("spawn").Lock()
+        # spawn joins both workers and terminates the sibling on failure.
+        mp.spawn(refine_worker, args=(scene, groups, frames, lock), nprocs=workers)
 
 
 def finish_scene(scene, files, frames, num_views):
@@ -300,13 +338,11 @@ def main():
         project_scene(scene, files, capture["views_per_gap"])
         finish_stage(scene, PROJECTED)
     else:
-        from .wan import WanRefiner
-
         cameras = json.loads((scene / ANCHOR_FILE).read_text())
         if (sum(c["is_true_image"] for c in cameras) != len(files)
                 or len(cameras) != (len(files) - 1) * (capture["views_per_gap"] + 1) + 1):
             raise ValueError("Camera path does not match the input views")
-        refine_views(WanRefiner(), scene, cameras, frames)
+        refine_scene(scene, cameras, frames)
         finish_scene(scene, files, frames, len(cameras))
         finish_stage(scene, PREPARED)
 

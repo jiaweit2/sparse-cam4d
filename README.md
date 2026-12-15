@@ -15,6 +15,71 @@ to complete missing regions. The adapter is required, not an optional preset.
 It trains **one native 4D Gaussian scene per recording folder** with SparseCam4D's
 distortion fields, not separate splats per frame.
 
+## Kaggle Notebooks: Cookie Toy on one or two T4s
+
+In a new Kaggle Notebook, enable **Internet** and select **GPU T4 x2** if
+offered. One visible T4 also works as a target. Start with idle GPUs and
+paste this **single cell**. It runs only `4DGS/cookie_03_toy`: all **five
+real cameras, 204 frames each**, four virtual cameras, one 30,000-step scene.
+
+```bash
+%%bash
+set -euo pipefail
+mkdir -p /kaggle/temp
+curl -fsSL https://raw.githubusercontent.com/jiaweit2/sparse-cam4d/jiaweit2-sparsecam4d-t4/launch.sh -o /kaggle/temp/launch-t4.sh
+bash /kaggle/temp/launch-t4.sh --kaggle
+```
+
+**Rerun the same cell** to resume in place. The [launcher](launch.sh)
+clones the named `jiaweit2-sparsecam4d-t4` branch into
+`/kaggle/temp/sparsecam4d-t4` and only fast-forwards its own clean checkout.
+The [Kaggle entry point](kaggle_t4.py) keeps the Python 3.11 environment,
+CUDA 12.4 toolkit, builds and shared `sparsecam4d-models` cache under
+`/kaggle/temp`. It doesn't install system packages or change the driver.
+The scene stays **outside** the checkout at `/kaggle/working/cookie_03_toy/`:
+
+* `model/preview15000.mp4` is playable after the 15k export.
+* `model/chkpnt7000.pth`, `model/chkpnt15000.pth`, `model/chkpnt30000.pth`
+  and rolling saves have matching `.sha256` receipts.
+
+**Across sessions:** before the VM expires, save/export the **entire**
+`cookie_03_toy` directory, including `capture.json`, images, projections,
+stage hashes, config, model files and receipts. Verify the saved output is
+complete; a checkpoint alone is not enough. A fresh **Save & Run All** is
+a new run, not a snapshot of an interactive session. Attach the prior
+notebook output as an input in the new session. For the first run only,
+replace the last line of the cell with this, using the actual input path:
+
+```bash
+bash /kaggle/temp/launch-t4.sh --kaggle --restore /kaggle/input/YOUR-OUTPUT/cookie_03_toy
+```
+
+This copies the read-only scene back to the same writable path and refuses
+to replace an existing scene. Subsequent runs omit `--restore`. Finished
+stages are verified and skipped; an interrupted Wan stage replays from
+the projections. A training-only resume doesn't fetch Wan or VGGT again.
+See [recovery details](#watch-at-15k-and-resume-after-an-interruption).
+
+**Resources:** check your account's accelerator availability, quota, session
+time and output limits. The launcher checks for 12 GiB host memory and, on
+a cold start after cloning, budgets about **56.2 GB** of scratch (including
+40.12 GB of weights) and **16 GB** for the scene. It counts both if the
+volumes are shared, caps its saved-output budget at 20 GB even if `df` shows
+more, and accounts for existing files. These are estimates, not measured
+peaks or a guarantee of Kaggle capacity. The scratch cache is disposable;
+it may need downloading again on a new VM.
+
+**What uses both GPUs:** the first two visible T4s each load a resident
+Wan model from the same cache, one at a time to limit host RAM spikes.
+They then refine independent virtual cameras in parallel (IDs 1 and 5 on
+`cuda:0`, 3 and 7 on `cuda:1`). Each view has its own random seed and
+ordered overlapping windows. A worker failure stops the stage. Only after
+both finish does the launcher finalize one scene. VGGT and Gaussian training
+use `cuda:0` alone. **VRAM isn't pooled and speedup isn't guaranteed.**
+The launcher respects `CUDA_VISIBLE_DEVICES`; to use just one GPU, expose
+only its ID or UUID before launching. If a second visible device fails the
+checks, the launcher stops rather than silently switching configurations.
+
 ## Download models only (optional)
 
 Save [download_models.py](download_models.py) from this revision on Ubuntu
@@ -145,17 +210,17 @@ a fresh output path; GPU kernels need not reproduce bit-identical results.
 Use x86-64 Ubuntu 22.04 or 24.04 with a working
 NVIDIA driver for CUDA 12.4 (550.54.15 or newer recommended), Bash, curl, HTTPS access
 and a **16 GB NVIDIA Tesla T4** (Turing SM 7.5; typically 15,360 MiB visible).
-Preflight checks the first visible GPU for SM 7.5, at least 14.5 GiB total
-and 13.5 GiB free. The launcher targets about 15 GiB of host RAM by mapping
+Preflight checks each selected GPU for SM 7.5, at least 14.5 GiB total
+and 13.5 GiB free per device. The launcher targets about 15 GiB of host RAM by mapping
 checkpoints from disk and limiting the training image cache.
 **T4 peak RAM, VRAM, runtime and output quality have not been measured.**
-The memory checks do not guarantee a scene will fit or finish in a Colab session.
+The memory checks do not guarantee a scene will fit or finish in a Kaggle or Colab session.
 Leave headroom for CUDA builds, model activations and Gaussian growth. Store
 models and results on disk, not a RAM-backed filesystem. Budget **at least
 80 GB free** for the environment, caches and about 41 GB of model files,
 **plus space for all scenes' images, projections and checkpoints**.
 
-The [launcher](launch.sh) uses apt as root or via sudo **only for missing** `git`, `python3`,
+Outside Kaggle mode the [launcher](launch.sh) uses apt as root or via sudo **only for missing** `git`, `python3`,
 `python3-venv`, `build-essential` and `ca-certificates`. It starts with
 `/usr/bin/python3` even if Conda is active. The standalone download maintains
 a dedicated clone of `jiaweit2-sparsecam4d-t4` at `~/.sparsecam4d-launcher-t4`,
@@ -243,7 +308,7 @@ More frames also increase training memory and disk use.
    Clips span at most 17 frames, sharing the previous completed endpoint.
    Drop padding and write each timestamp once. UMT5 reads mapped BF16 weights
    on the CPU, looks up the prompt tokens there and runs one encoder block
-   at a time in FP32 on the GPU, once per scene.
+   at a time in FP32 on the GPU, once per refinement worker per scene.
    It is released before loading the transformer. Wan validates all 300 LoRA
    pairs and fuses them layer by layer without changing the cached files.
    The transformer and VAE stay on the GPU across clips and cameras, storing

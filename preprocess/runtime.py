@@ -101,20 +101,34 @@ def cuda_toolkit():
     command(target / "bin/nvcc", "--version")
 
 
-def check_cuda():
+def refinement_workers():
     import torch
 
-    if not torch.cuda.is_available():
+    count = torch.cuda.device_count() if torch.cuda.is_available() else 0
+    if not count:
         raise RuntimeError("CUDA 12.4 unavailable. Check the NVIDIA driver and CUDA_VISIBLE_DEVICES.")
-    gpu = torch.cuda.get_device_properties(0)
-    free, _ = torch.cuda.mem_get_info(0)
+    return min(2, count)
+
+
+def check_cuda(device=0):
+    import torch
+
+    gpu = torch.cuda.get_device_properties(device)
+    free, _ = torch.cuda.mem_get_info(device)
     arch = f"{gpu.major}.{gpu.minor}"
-    print(f"{gpu.name}, SM {arch}: {free // 2**20} MiB free of {gpu.total_memory // 2**20} MiB", flush=True)
+    print(f"cuda:{device} {gpu.name}, SM {arch}: {free // 2**20} MiB free of "
+          f"{gpu.total_memory // 2**20} MiB", flush=True)
     # A 16 GB T4 typically exposes 15,360 MiB, less driver reservations.
     if arch != CUDA_ARCH or gpu.total_memory < 14.5 * 1024**3:
-        raise RuntimeError("This branch targets a 16 GB Tesla T4 (SM 7.5). Select it with CUDA_VISIBLE_DEVICES.")
+        raise RuntimeError(f"Expected a 16 GB Tesla T4 (SM 7.5) at cuda:{device}. Select T4s with CUDA_VISIBLE_DEVICES.")
     if free < 13.5 * 1024**3:
-        raise RuntimeError("Free other GPU workloads before running on the T4 (need at least 13.5 GiB free).")
+        raise RuntimeError(f"Free other GPU workloads on cuda:{device} (need at least 13.5 GiB free per T4).")
+
+
+def preflight_cuda(training_only):
+    workers = refinement_workers()
+    for device in range(1 if training_only else workers):
+        check_cuda(device)
 
 
 def turing_attention():
@@ -129,7 +143,13 @@ def prepare_runtime(training_only=False):
     lock = ROOT / "preprocess/video.lock"
     install = [UV, "pip", "install", "--python", sys.executable]
     command(*install, "-r", lock)
-    command(sys.executable, "-c", "from preprocess.runtime import check_cuda; check_cuda()")
+    # Prefer the pinned wheel libraries to a notebook image's system CUDA toolkit.
+    nvidia = Path(sysconfig.get_path("purelib")) / "nvidia"
+    libraries = [str(path) for path in sorted(nvidia.glob("*/lib"))]
+    if os.environ.get("LD_LIBRARY_PATH"):
+        libraries.append(os.environ["LD_LIBRARY_PATH"])
+    os.environ["LD_LIBRARY_PATH"] = ":".join(libraries)
+    command(sys.executable, "-c", f"from preprocess.runtime import preflight_cuda; preflight_cuda({training_only})")
     cuda_toolkit()
     native = ROOT / "simple-knn"
     digest = hashlib.sha256(lock.read_bytes())
