@@ -8,7 +8,9 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-from preprocess.runtime import MODEL_SIZE, PRESETS, ROOT, RUNTIME, TRAIN_ITERATIONS, ensure_python, prepare_runtime
+from preprocess.runtime import (
+    CAPTURE_SIZE, ROOT, RUNTIME, TRAIN_ITERATIONS, WAN_REPO, WAN_REVISION, ensure_python, prepare_runtime,
+)
 
 
 VIDEO_TYPES = {".mp4", ".mov", ".mkv", ".avi", ".m4v", ".webm"}
@@ -93,7 +95,7 @@ def decode(videos, limit, destination=None):
                 if image.size != size:
                     raise ValueError(f"{videos[i]}: expected {size}, got {image.size} at frame {t}")
                 if destination is not None:
-                    fitted = ImageOps.contain(image, MODEL_SIZE, Image.Resampling.LANCZOS)
+                    fitted = ImageOps.contain(image, CAPTURE_SIZE, Image.Resampling.LANCZOS)
                     fitted.save(destination / f"cam{i:02d}_{t:04d}.png")
             count += 1
 
@@ -146,18 +148,16 @@ def run(args):
             images = Path(tmp) / str(i)
             images.mkdir()
             manifest = decode(videos, args.frames, images)
-            manifest.update(views_per_gap=args.views_per_gap, preset=args.preset, steps=args.steps)
+            manifest.update(views_per_gap=args.views_per_gap, model=WAN_REPO, revision=WAN_REVISION)
             staged.append((output, images, manifest))
 
-        if args.preset == "turbo":
-            print("Experimental: FrameCrafter + LightX2V. Check generated views for geometry changes.", flush=True)
-        else:
-            print(f"FrameCrafter only ({args.preset}, {args.steps} steps); LightX2V disabled.", flush=True)
-        prepare_runtime(lightx2v=args.preset == "turbo")
+        print("Experimental: calibrated projections with Wan2.2 5B completion. "
+              "Generated pixels are not measurements.", flush=True)
+        prepare_runtime()
         for i, (output, images, manifest) in enumerate(staged, 1):
-            calls = (len(manifest["videos"]) - 1) * args.views_per_gap * manifest["frames"]
-            print(f"[{i}/{len(staged)}] {output}: generating {calls} novel images "
-                  f"({args.steps} denoising steps each).", flush=True)
+            num_targets = (len(manifest["videos"]) - 1) * args.views_per_gap
+            print(f"[{i}/{len(staged)}] {output}: {num_targets} virtual cameras, "
+                  f"{manifest['frames']} synchronized frames each.", flush=True)
             output.mkdir()
             images.rename(output / "images")
             (output / "capture.json").write_text(json.dumps(manifest, indent=2))
@@ -166,8 +166,8 @@ def run(args):
 
 def train_scene(output):
     # Independent CUDA processes release all model allocations between stages.
-    for stage in ("calibrate", "generate"):
-        subprocess.run([sys.executable, "-m", "preprocess.framecrafter", stage, output],
+    for stage in ("project", "refine"):
+        subprocess.run([sys.executable, "-m", "preprocess.views", stage, output],
                        cwd=ROOT, check=True)
     subprocess.run([sys.executable, "train.py", "--config", output / "train.yaml"],
                    cwd=ROOT, check=True)
@@ -186,21 +186,11 @@ def main():
     parser.add_argument("--check-input", action="store_true", help="CPU-only decode and timing check; no scene or models")
     parser.add_argument("--frames", type=int, help="Use this many frames from the start (default: all)")
     parser.add_argument("--views-per-gap", type=int, default=1, help="Virtual cameras between adjacent cameras")
-    sampling = parser.add_mutually_exclusive_group()
-    sampling.add_argument("--preset", choices=PRESETS,
-                          help="Experimental FrameCrafter + LightX2V (turbo, default, 4 steps), "
-                               "or FrameCrafter alone (balanced: 10, quality: 50)")
-    sampling.add_argument("--steps", type=int, help="Custom FrameCrafter steps per target, without LightX2V")
     args = parser.parse_args()
-    if args.steps is None:
-        args.preset = args.preset or "turbo"
-        args.steps = PRESETS[args.preset]
-    else:
-        args.preset = "custom"
     if args.frames is not None and args.frames < 2:
         parser.error("--frames must be at least 2")
-    if args.views_per_gap < 1 or args.steps < 1:
-        parser.error("--views-per-gap and --steps must be positive")
+    if args.views_per_gap < 1:
+        parser.error("--views-per-gap must be positive")
     try:
         run(args)
     except (OSError, ValueError, RuntimeError, subprocess.CalledProcessError) as error:

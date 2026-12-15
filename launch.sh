@@ -7,24 +7,10 @@ stop() {
     exit 1
 }
 
-usage="Usage: bash launch.sh VIDEO_DIRECTORY [RESULTS_DIRECTORY] [--preset turbo|balanced|quality | --steps N]"
-[[ $# -ge 1 ]] || stop "$usage"
+usage="Usage: bash launch.sh VIDEO_DIRECTORY [RESULTS_DIRECTORY]"
+[[ $# -ge 1 && $# -le 2 && ${2:-} != --* ]] || stop "$usage"
 [[ -d $1 ]] || stop "Not a video directory: $1"
 videos=$1
-shift
-results=
-if [[ $# -gt 0 && $1 != --* ]]; then
-    results=$1
-    shift
-fi
-if (( $# )); then
-    [[ $# == 2 ]] || stop "$usage"
-    case "$1" in
-        --preset) [[ $2 == turbo || $2 == balanced || $2 == quality ]] || stop "$usage" ;;
-        --steps) [[ $2 =~ ^[1-9][0-9]*$ ]] || stop "$usage" ;;
-        *) stop "$usage" ;;
-    esac
-fi
 [[ $(uname -sm) == "Linux x86_64" ]] || stop "Training requires x86-64 Ubuntu with an NVIDIA GPU."
 
 # Prefer distro tools over an activated provider environment. Keep the driver on PATH.
@@ -33,12 +19,9 @@ unset PYTHONHOME PYTHONPATH VIRTUAL_ENV CONDA_PREFIX CC CXX GIT_DIR GIT_WORK_TRE
 export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
 input=$(realpath "$videos")
 home=$(realpath "$HOME")
-repo="$home/.sparsecam4d-launcher"
-results=${results:-"$home/4DGS-results"}
+repo="$home/.sparsecam4d-launcher-wan22-5b"
+results=${2:-"$home/4DGS-results"}
 url=https://github.com/jiaweit2/sparse-cam4d.git
-[[ $repo != *" "* ]] || stop "The CUDA build requires a home directory without spaces."
-[[ $input != / && $repo/ != "$input/"* && $input/ != "$repo/"* ]] || stop "Keep videos separate from $repo."
-[[ ! -L $repo ]] || stop "Refusing a symlink at $repo."
 command -v nvidia-smi >/dev/null && nvidia-smi -L | grep -q '^GPU ' ||
     stop "No NVIDIA GPU visible to nvidia-smi. Check the host driver and GPU access (CUDA 12.4)."
 
@@ -61,6 +44,18 @@ if (( ${#missing[@]} )); then
         stop "Could not install ${missing[*]}. Check apt sources and root/sudo access."
 fi
 
+# A checked-out launcher must run its own revision, not fetch different code from main.
+here=$(dirname "$(realpath "${BASH_SOURCE[0]}")")
+if [[ -e $here/.git && $(basename "${BASH_SOURCE[0]}") == launch.sh ]]; then
+    [[ -f $here/run.py && -f $here/preprocess/wan.py ]] || stop "Incomplete Wan2.2 5B checkout at $here."
+    exec 9< "$here"
+    flock -n 9 || stop "Unable to lock $here. Check for another active launcher."
+    exec /usr/bin/python3 "$here/run.py" "$input" --batch --output "$results"
+fi
+
+[[ $repo != *" "* ]] || stop "The CUDA build requires a home directory without spaces."
+[[ $input != / && $repo/ != "$input/"* && $input/ != "$repo/"* ]] || stop "Keep videos separate from $repo."
+[[ ! -L $repo ]] || stop "Refusing a symlink at $repo."
 fresh=false
 if [[ ! -e $repo ]]; then
     git clone --single-branch --branch main "$url" "$repo"
@@ -86,4 +81,5 @@ if [[ $fresh == false ]]; then
     git -C "$repo" merge --ff-only --no-overwrite-ignore FETCH_HEAD
 fi
 
-exec /usr/bin/python3 "$repo/run.py" "$input" --batch --output "$results" "$@"
+[[ -f $repo/preprocess/wan.py ]] || stop "The managed clone does not contain the Wan2.2 5B workflow."
+exec /usr/bin/python3 "$repo/run.py" "$input" --batch --output "$results"

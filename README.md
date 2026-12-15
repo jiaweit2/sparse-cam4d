@@ -7,8 +7,10 @@
 > **Zhejiang University**, **Inspatio Research**
 > **CVPR 2026**
 
-This fork of [SparseCam4D](https://github.com/inspatio/sparse-cam4d) uses
-[FrameCrafter](https://github.com/szqwu/FrameCrafter) for novel views from your own videos.
+This fork of [SparseCam4D](https://github.com/inspatio/sparse-cam4d) projects
+synchronized footage into virtual cameras and uses
+[Wan2.2 TI2V-5B](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B-Diffusers)
+to complete missing regions. This is the only generator for your own videos.
 It trains **one native 4D Gaussian scene per recording folder** with SparseCam4D's
 distortion fields, not separate splats per frame.
 
@@ -23,12 +25,17 @@ bash launch.sh 4DGS/pp_02_back_to_mat
 
 This uses the five included videos and writes
 `~/4DGS-results/pp_02_back_to_mat/model/chkpnt30000.pth`. No other scene is
-trained. Both `launch.sh` and `run.py` default to **turbo**: four denoising
-steps with LightX2V **in addition to** FrameCrafter's camera LoRA. This
-combination is experimental. It may change view consistency or reconstructed
-geometry, and no end-to-end speedup on a 4090 has been established.
+trained. The checked-out launcher runs **that checkout**, including on a feature
+branch. It does not switch to `main`.
 
-**Your own videos:** upload them to `~/4DGS` and run:
+**Your own videos:** upload them to `~/4DGS` and run from the checkout:
+
+```bash
+bash launch.sh ~/4DGS
+```
+
+**Without a checkout:** this standalone command always takes the version
+**published on `main`**, not an unmerged branch:
 
 ```bash
 (f=$(mktemp) && trap 'rm -f "$f"' EXIT && curl -fsSL https://raw.githubusercontent.com/jiaweit2/sparse-cam4d/main/launch.sh -o "$f" && bash "$f" ~/4DGS)
@@ -50,20 +57,22 @@ the models, then calibrates, generates views and trains each scene in folder
 name order for **30,000 iterations**. It shares the environment and pretrained
 weights, not the trained scenes. It stops on the first error, never edits the
 recordings and refuses existing scene outputs, including partial runs. To use
-a fresh results parent, append a second path after `~/4DGS` inside the parentheses.
+a fresh results parent, append a second path, e.g. `bash launch.sh ~/4DGS ~/new-results`.
 
 **Host requirements.** Use x86-64 Ubuntu 22.04 or 24.04 with a working
 NVIDIA driver for CUDA 12.4 (550.54.15 or newer recommended), Bash, curl and HTTPS access,
-a free 24 GB GPU, and enough system RAM for Wan CPU offload (plan for 96 GB or
-more). Budget **at least 130 GB free** for the environment, caches and about
-89 GB of model files, **plus space for all scenes' images and checkpoints**.
+a free 24 GB GPU with BF16 support, and enough system RAM for staged inference
+(plan for 64 GB or more). Budget **at least 80 GB free** for the environment,
+caches and about 40 GB of model files, **plus space for all scenes' images,
+projections and checkpoints**. These are planning estimates, not measured
+peak memory or throughput on a 4090.
 
-The command runs [launch.sh](launch.sh) only after a successful download.
-It uses apt as root or via sudo **only for missing** `git`, `python3`,
+The [launcher](launch.sh) uses apt as root or via sudo **only for missing** `git`, `python3`,
 `python3-venv`, `build-essential` and `ca-certificates`. It starts with
-`/usr/bin/python3` even if Conda is active. It maintains a dedicated clone of
-this fork's `main` at `~/.sparsecam4d-launcher` (no spaces in the home path),
-only fast-forwards a clean managed clone and leaves other checkouts alone.
+`/usr/bin/python3` even if Conda is active. The standalone download maintains
+a dedicated clone of this fork's `main` at `~/.sparsecam4d-launcher-wan22-5b`,
+only fast-forwards a clean managed clone and leaves earlier launcher caches alone.
+Use a writable checkout path without spaces for CUDA builds.
 
 No preinstalled CUDA toolkit, Conda, FFmpeg CLI or COLMAP is required. The
 launcher does not install or change the driver. First run needs internet
@@ -81,67 +90,66 @@ timing and dimensions, **not** whether the action is in sync. Trim or
 synchronize recordings before running. It will not guess offsets, drop
 frames to match the shortest clip, or switch generators on failure.
 
-### Novel-view sampling
+### Experimental novel views
 
-Append **one** option after the input and optional results path, e.g.
-`bash launch.sh 4DGS/pp_02_back_to_mat ~/quality-results --preset quality`.
-The same options work with `run.py`.
+**Wan is not camera-aware.** The projection, not a text prompt or a generated
+video trajectory, defines each view. VGGT estimates the fixed rig once and
+predicts depth from all real cameras **at each timestamp**. The wrapper aligns
+depth scale to the original baselines, unprojects the simultaneous RGB images,
+then projects into each interpolated camera with its own pose and intrinsics.
+A target-space z-buffer resolves occlusions. The alpha channel in
+`preprocess/time_*/projected/*.png` marks the nearest high-confidence samples
+that will be copied unchanged. A target with less than 20% coverage stops the run.
 
-| Option | Steps per target | Adapters |
-| --- | ---: | --- |
-| `--preset turbo` (default) | 4 | FrameCrafter + LightX2V |
-| `--preset balanced` | 10 | FrameCrafter only |
-| `--preset quality` (previous default) | 50 | FrameCrafter only |
-| `--steps N` | Any positive integer | FrameCrafter only, even for `--steps 4` |
+Only holes and low-confidence regions use the generated RGB. The wrapper
+seeds holes from nearby observed pixels in the same frame and encodes the
+**entire projected clip for one camera**. It runs the last 10 of 50 UniPC
+steps on partially noised latents, holding fully observed patches fixed.
+It then restores every trusted pixel exactly. The extracted real images
+never pass through Wan. This is a custom completion method, not a pretrained
+multi-view or inpainting mode. Depth errors, thin objects, reflections and
+poor overlap can cause ghosts or incorrect occlusion. Completed regions
+can flicker, disagree across cameras or bias training. Inspect the projections
+and `diffusion/` images before treating reconstructed details as observations.
 
-Only turbo downloads the [pinned LightX2V rank-64 adapter](https://huggingface.co/lightx2v/Wan2.1-I2V-14B-480P-StepDistill-CfgDistill-Lightx2v/tree/9bedb7ceaf40d43b47d892382612ff157ca15c52/loras)
-(739 MB, SHA-256 checked). It uses the [Wan DMD2 sampler](https://github.com/ModelTC/LightX2V/blob/20701d4ad68fcb884fe42f37deda70b8bdf33215/lightx2v/models/schedulers/wan/step_distill/scheduler.py)
-and [four-step settings](https://github.com/ModelTC/LightX2V/blob/20701d4ad68fcb884fe42f37deda70b8bdf33215/configs/distill/wan21/wan_i2v_distill_lora_4step_cfg.json):
-`[1000, 750, 500, 250]` before shift 5, guidance 1 (no CFG) and adapter
-strength 1. The wrapper merges the deltas on CPU without changing the
-cached weights or the 384 camera-ray channels. An incompatible adapter stops
-the run rather than switching to unaccelerated inference. Presets affect
-only novel views, not calibration or the 30,000 native 4DGS training iterations.
-
-### Optional: use the current clone instead of the launcher's managed clone
+### Optional: Python entry point
 
 From a writable Git clone with the host prerequisites already installed,
 `python3 run.py 4DGS/pp_02_back_to_mat` writes to `output/pp_02_back_to_mat`; `--output`
 sets the **exact** new scene path. Add `--batch` to accept either layout
 and treat `--output` as the **parent** of the scene directories instead.
-`--check-input` performs only the CPU decode/timing check, with no model downloads
-even in turbo mode. Quote paths with spaces;
-the CUDA build requires a checkout path without spaces.
+`--check-input` performs only the CPU decode/timing check, with no model downloads.
+Quote video and results paths with spaces.
 
 By default the wrapper processes **all frames**, with `--views-per-gap 1`.
-FrameCrafter runs once per virtual camera per timestamp: the five cameras
-and 114 frames in `pp_02_back_to_mat` require 456 generations. This can be slow
-on one card. `--frames` selects an exact prefix, not a sampling interval.
+`--frames` selects an exact prefix, not a sampling interval.
 More frames also increase training memory and disk use.
 
 ### What runs automatically
 
 1. Bootstrap a private Python 3.11 environment and PyAV decoder, validate and
    extract the videos. Install the [locked Linux dependencies](preprocess/video.lock),
-   initialize only VGGT and FrameCrafter at their Git pins, verify local NVIDIA
+   initialize only VGGT at its Git pin, verify local NVIDIA
    compiler/runtime/header archives by SHA-256, and build `simple-knn` and the
    project's JIT rasterizer. Existing installs and downloads are reused.
-   `.sparsecam4d/` holds the local environment, toolkit, extension cache and
-   model files; uv and Torch also use their normal user caches.
-2. Fetch the official VGGT, [FrameCrafter adapter](https://huggingface.co/szqwu/FrameCrafter),
-   Wan2.1 I2V 14B 480P weights, T5 tokenizer and AlexNet perceptual-loss weights.
-   VGGT calibrates the fixed rig from the first synchronized images and
-   unprojects high-confidence depths into `vggt.ply`. This avoids a second
-   pose estimate from generated images. Calibration quality depends on overlap.
-3. Interpolate camera centers, rotations and intrinsics between neighbors.
-   FrameCrafter uses all simultaneous real views, one target at a time at
-   832×480, with `vram_limit=22`. Images are fitted without cropping, padded
-   only for inference, then unpadded for training. Portrait video keeps the
-   entire subject but uses fewer pixels. Original RGB anchors are preserved.
+   `.sparsecam4d/` holds the `wan22-5b-env` environment, toolkit, extension
+   cache and model files; uv and Torch also use their normal user caches.
+2. Fetch VGGT, the [pinned 5B Diffusers conversion](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B-Diffusers/tree/b8fff7315c768468a5333511427288870b2e9635)
+   (transformer, VAE, UMT5, tokenizer and scheduler) and AlexNet perceptual-loss
+   weights. The Wan cache is revision-specific. Record the model and revision
+   in `capture.json` and build `vggt.ply` from the first synchronized images.
+3. Project the fitted, uncropped images (up to 832×480) at their original
+   frame cadence. This uses a lower resolution than Wan's native 1280×704
+   setting; there is no resampling to its nominal 24 fps. For inference only,
+   edge-pad to multiples of 32 and repeat the final frame to reach `4k+1`
+   frames. The 48-channel VAE compresses space by 16 and time by 4.
+   Clips span at most 17 frames, sharing the previous completed endpoint.
+   Drop padding and write each timestamp once. Stage the text encoder,
+   FP32 VAE and BF16 transformer separately on the GPU.
 4. Write `capture.json`, `images/`, `preprocess/time_*/diffusion/`,
    `sfm_transforms_extend.json` and `train.yaml` under the scene directory.
    Run `train.py` with pose optimization and real/generated supervision.
-   VGGT, Wan and training run in separate processes. This preset skips
+   VGGT, Wan and training run in separate processes. This workflow skips
    optional depth/flow losses, RoMa and held-out benchmark evaluation.
    Training logs and optimized poses are under `model/log/` and `model/pose/`.
 
@@ -233,7 +241,7 @@ This project builds upon the following excellent works:
 
 - [4d-gaussian-splatting](https://github.com/fudan-zvg/4d-gaussian-splatting) — 4D Gaussian Splatting codebase
 - [4DGaussians](https://github.com/hustvl/4DGaussians) — HexPlane-based dynamic Gaussian representation
-- [FrameCrafter](https://github.com/szqwu/FrameCrafter) — multi-view synthesis for the video workflow in this fork
+- [Wan2.2](https://github.com/Wan-Video/Wan2.2) and [Diffusers](https://github.com/huggingface/diffusers) — temporal refinement of projected views
 - [ViewCrafter](https://github.com/Drexubery/ViewCrafter) — video diffusion model for novel-view synthesis used in pseudo-view generation
 - [VGGT](https://github.com/facebookresearch/vggt) — feed-forward 3D reconstruction for camera pose estimation
 - [Video Depth Anything](https://github.com/DepthAnything/Video-Depth-Anything) — temporally consistent monocular depth estimation

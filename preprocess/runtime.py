@@ -15,18 +15,17 @@ from urllib.request import urlopen
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = ROOT / ".sparsecam4d"
-ENV = RUNTIME / "env"
+ENV = RUNTIME / "wan22-5b-env"
 UV = RUNTIME / "bootstrap/bin/uv"
 SUBMODULES = ROOT / "preprocess/submodules"
 WEIGHTS = RUNTIME / "models"
-MODEL_SIZE = (832, 480)
+CAPTURE_SIZE = (832, 480)
+CLIP_FRAMES = 17
 TRAIN_ITERATIONS = 30_000
-PRESETS = {"turbo": 4, "balanced": 10, "quality": 50}
 VIDEO_DEPS = {"av": "15.1.0", "pillow": "11.2.1"}
-LIGHTX2V_REPO = "lightx2v/Wan2.1-I2V-14B-480P-StepDistill-CfgDistill-Lightx2v"
-LIGHTX2V_FILE = "loras/Wan21_I2V_14B_lightx2v_cfg_step_distill_lora_rank64.safetensors"
-LIGHTX2V_SIZE = 739_472_104
-LIGHTX2V_SHA256 = "8833bd4fd7c8eabebf0bc8ee5cfaf47f4f310ce116928a02c1adf8941dd4b0f1"
+WAN_REPO = "Wan-AI/Wan2.2-TI2V-5B-Diffusers"
+WAN_REVISION = "b8fff7315c768468a5333511427288870b2e9635"
+WAN_DIR = WEIGHTS / WAN_REPO / WAN_REVISION
 
 
 def command(*args):
@@ -102,9 +101,8 @@ def cuda_toolkit():
     command(target / "bin/nvcc", "--version")
 
 
-def prepare_runtime(*, lightx2v):
-    command("git", "submodule", "update", "--init", "--checkout", "--",
-            "preprocess/submodules/VGGT", "preprocess/submodules/FrameCrafter")
+def prepare_runtime():
+    command("git", "submodule", "update", "--init", "--checkout", "--", "preprocess/submodules/VGGT")
     lock = ROOT / "preprocess/video.lock"
     install = [UV, "pip", "install", "--python", sys.executable]
     command(*install, "-r", lock)
@@ -115,7 +113,7 @@ if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
 gpu = torch.cuda.get_device_properties(0)
 print(gpu)
 if gpu.total_memory < 23 * 1024**3:
-    raise SystemExit("This preset requires a 24 GB GPU for FrameCrafter's 22 GiB offload limit.")
+    raise SystemExit("The staged Wan2.2 5B and native training workflow requires a 24 GB GPU.")
 """)
     cuda_toolkit()
     native = ROOT / "simple-knn"
@@ -133,39 +131,32 @@ from torchvision.models import AlexNet_Weights
 AlexNet_Weights.IMAGENET1K_V1.get_state_dict(progress=True, check_hash=True)
 """)
     stamp.write_text(digest.hexdigest())
-    os.environ["DIFFSYNTH_DOWNLOAD_SOURCE"] = "huggingface"
-    os.environ["PYTHONPATH"] = f"{SUBMODULES}/FrameCrafter:{SUBMODULES}/VGGT"
-    command(sys.executable, "-c", "from model import FrameCrafter; from vggt.models.vggt import VGGT")
-    download_weights(lightx2v=lightx2v)
+    os.environ["PYTHONPATH"] = str(SUBMODULES / "VGGT")
+    command(sys.executable, "-c", "from preprocess.wan import WanRefiner; from vggt.models.vggt import VGGT")
+    download_weights()
 
 
-def download_weights(*, lightx2v):
+def download_weights():
     from huggingface_hub import hf_hub_download
 
     models = {
-        "facebook/VGGT-1B": ("860abec7937da0a4c03c41d3c269c366e82abdf9", ["model.pt"]),
-        "szqwu/FrameCrafter": ("e5b2f6481a33a04ed7251d243784e16dda01996f", ["framecrafter.safetensors"]),
-        "Wan-AI/Wan2.1-T2V-1.3B": ("37ec512624d61f7aa208f7ea8140a131f93afc9a", [
-            f"google/umt5-xxl/{name}" for name in
-            ("special_tokens_map.json", "spiece.model", "tokenizer.json", "tokenizer_config.json")
-        ]),
-        "Wan-AI/Wan2.1-I2V-14B-480P": ("6b73f84e66371cdfe870c72acd6826e1d61cf279", [
-            "models_t5_umt5-xxl-enc-bf16.pth", "Wan2.1_VAE.pth",
-            "models_clip_open-clip-xlm-roberta-large-vit-huge-14.pth",
-            *(f"diffusion_pytorch_model-{i:05d}-of-00007.safetensors" for i in range(1, 8)),
+        "facebook/VGGT-1B": ("860abec7937da0a4c03c41d3c269c366e82abdf9", WEIGHTS / "facebook/VGGT-1B", ["model.pt"]),
+        WAN_REPO: (WAN_REVISION, WAN_DIR, [
+            "model_index.json", "scheduler/scheduler_config.json",
+            "tokenizer/special_tokens_map.json", "tokenizer/spiece.model",
+            "tokenizer/tokenizer.json", "tokenizer/tokenizer_config.json",
+            "text_encoder/config.json", "text_encoder/model.safetensors.index.json",
+            *(f"text_encoder/model-{i:05d}-of-00003.safetensors" for i in range(1, 4)),
+            "transformer/config.json", "transformer/diffusion_pytorch_model.safetensors.index.json",
+            *(f"transformer/diffusion_pytorch_model-{i:05d}-of-00005.safetensors" for i in range(1, 6)),
+            "vae/config.json", "vae/diffusion_pytorch_model.safetensors",
         ]),
     }
-    if lightx2v:
-        models[LIGHTX2V_REPO] = ("9bedb7ceaf40d43b47d892382612ff157ca15c52", [LIGHTX2V_FILE])
-    cached = sum(p.stat().st_size for repo, (_, files) in models.items()
-                 for name in files if (p := WEIGHTS / repo / name).is_file())
-    if shutil.disk_usage(RUNTIME).free + cached < 94_000_000_000 + (LIGHTX2V_SIZE if lightx2v else 0):
+    cached = sum(p.stat().st_size for _, folder, files in models.values()
+                 for name in files if (p := folder / name).is_file())
+    if shutil.disk_usage(RUNTIME).free + cached < 44_000_000_000:
         raise RuntimeError("Insufficient disk for official weights and working space; see README")
-    for repo, (revision, files) in models.items():
-        print(f"Checking {repo} weights under {WEIGHTS}", flush=True)
+    for repo, (revision, folder, files) in models.items():
+        print(f"Checking {repo} weights under {folder}", flush=True)
         for filename in files:
-            path = hf_hub_download(repo, filename, revision=revision, local_dir=WEIGHTS / repo)
-            if repo == LIGHTX2V_REPO:
-                with open(path, "rb") as src:
-                    if hashlib.file_digest(src, "sha256").hexdigest() != LIGHTX2V_SHA256:
-                        raise RuntimeError(f"Failed LightX2V SHA-256 verification; remove {path} and retry")
+            hf_hub_download(repo, filename, revision=revision, local_dir=folder)

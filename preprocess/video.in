@@ -10,12 +10,11 @@ setuptools==75.8.0
 wheel==0.45.1
 ninja==1.11.1.4
 
-# VGGT and FrameCrafter inference (not Wan training)
+# VGGT and Wan2.2 TI2V-5B inference
 huggingface-hub==0.34.4
 transformers==4.55.4
-peft==0.17.1
+diffusers==0.35.1
 accelerate==1.10.1
-modelscope==1.29.2
 einops==0.8.1
 safetensors==0.6.2
 sentencepiece==0.2.1

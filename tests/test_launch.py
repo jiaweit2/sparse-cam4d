@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -28,7 +29,9 @@ class LauncherTests(unittest.TestCase):
         self.videos.mkdir()
         self.source = self.home / "fork"
         self.source.mkdir()
-        self.clone = self.home / ".sparsecam4d-launcher"
+        self.launcher = self.home / "download"
+        shutil.copyfile(LAUNCH, self.launcher)
+        self.clone = self.home / ".sparsecam4d-launcher-wan22-5b"
         self.env = {
             "PATH": os.defpath, "HOME": str(self.home), "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_ALLOW_PROTOCOL": "file", "GIT_CONFIG_COUNT": "1",
@@ -36,8 +39,10 @@ class LauncherTests(unittest.TestCase):
             "GIT_CONFIG_VALUE_0": "https://github.com/jiaweit2/sparse-cam4d.git",
         }
         self.git("init", "-b", "main")
+        (self.source / "preprocess").mkdir()
+        (self.source / "preprocess/wan.py").touch()
         (self.source / "run.py").write_text("import json, sys\nprint(json.dumps(sys.argv[1:]))\n")
-        self.git("add", "run.py")
+        self.git("add", "run.py", "preprocess/wan.py")
         self.git("commit", "-m", "fixture")
 
     def git(self, *args):
@@ -45,22 +50,28 @@ class LauncherTests(unittest.TestCase):
                        cwd=self.source, env=self.env, check=True, capture_output=True)
 
     def launch(self, *args, missing="", check=True):
-        return subprocess.run(["bash", "-c", HOST, "bash", LAUNCH, self.videos, *args], cwd=self.home,
+        return subprocess.run(["bash", "-c", HOST, "bash", self.launcher, self.videos, *args], cwd=self.home,
                               env=dict(self.env, MISSING=missing), check=check, text=True, capture_output=True)
 
-    def test_forward_sampling_choice_with_or_without_results_parent(self):
-        result = self.launch("--preset", "quality", "--steps", "4", check=False)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertFalse(self.clone.exists())
-        result = self.launch("--preset", "balanced")
-        self.assertEqual(json.loads(result.stdout.splitlines()[-1]),
-                         [str(self.videos), "--batch", "--output", str(self.home / "4DGS-results"),
-                          "--preset", "balanced"])
+    def test_checkout_launcher_uses_its_own_revision_and_results_parent(self):
+        self.launcher = self.source / "launch.sh"
+        shutil.copyfile(LAUNCH, self.launcher)
+        self.git("switch", "-c", "feature")
         results = str(self.home / "other output")
-        for options in ([], ["--steps", "4"], ["--preset", "turbo"]):
-            result = self.launch(results, *options)
-            self.assertEqual(json.loads(result.stdout.splitlines()[-1]),
-                             [str(self.videos), "--batch", "--output", results, *options])
+        result = self.launch(results)
+        self.assertEqual(json.loads(result.stdout.splitlines()[-1]),
+                         [str(self.videos), "--batch", "--output", results])
+        self.assertFalse(self.clone.exists())
+
+    def test_reject_obsolete_controls_and_incompatible_remote(self):
+        for options in (["--preset", "turbo"], ["--steps", "4"], ["--preset"]):
+            self.assertNotEqual(self.launch(*options, check=False).returncode, 0)
+        self.assertFalse(self.clone.exists())
+        self.git("rm", "preprocess/wan.py")
+        self.git("commit", "-m", "incompatible fork")
+        result = self.launch(check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("does not contain the Wan2.2", result.stderr)
 
     def test_install_only_missing_packages_and_fast_forward_on_reuse(self):
         result = self.launch(missing="python3-venv")

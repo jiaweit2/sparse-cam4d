@@ -1,9 +1,10 @@
 # SparseCam4D — Preprocessing
 
-**For your own videos, use the [one-command FrameCrafter quick start](../README.md#train-from-videos-ubuntu-one-rtx-4090)**
+**For your own videos, use the [one-command Wan2.2 5B quick start](../README.md#train-from-videos-ubuntu-one-rtx-4090)**
 for a single scene or a folder of scenes.
-That workflow uses `framecrafter.py`, VGGT poses and a VGGT-derived point cloud
-directly. Do not install the legacy dependencies or run the stages below first.
+That workflow uses `views.py` for per-timestamp VGGT projections and `wan.py`
+for experimental temporal completion. Do not install the legacy dependencies
+or run the stages below first.
 
 ## Legacy benchmark preprocessing (ViewCrafter)
 
@@ -28,8 +29,7 @@ cd preprocess
 git submodule update --init --recursive
 ```
 
-The legacy pipeline uses four submodules under `submodules/` (the additional
-FrameCrafter submodule is only needed by the video wrapper):
+The legacy pipeline uses four submodules under `submodules/`:
 
 - `VGGT` — camera pose estimation and point cloud rendering
 - `RoMa` — dense image matching for depth alignment and point cloud merging
@@ -159,4 +159,4 @@ Frames are named `{cam}_{time:04d}.png`. The `train_cams` list in the config mus
 ## 5. Notes
 
 This benchmark path still uses ViewCrafter. It is not a fallback for the
-FrameCrafter video workflow.
+Wan2.2 5B video workflow.
