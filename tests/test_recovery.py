@@ -11,6 +11,7 @@ from threading import Barrier
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, call, patch
+import warnings
 
 import lpips
 import numpy as np
@@ -157,6 +158,77 @@ class RecoveryTests(unittest.TestCase):
         self.enterContext(patch.object(torch.Tensor, "cuda", lambda self, *a, **kw: self))
         self.enterContext(patch.object(torch.nn.Module, "cuda", lambda self: self))
         return train, gaussian_renderer, args
+
+    def test_resume_only_promotes_live_state_and_one_packed_color_buffer(self):
+        train, _, args = self.cpu_trainer(Mock())
+        args.cam_optim_until_iter, args.densify_until_iter = 7000, 15000
+        device = torch.device("cuda:0" if torch.cuda.is_available() else "meta")
+
+        def cameras(where):
+            camera = SimpleNamespace(T=torch.ones(3, device=where, requires_grad=True),
+                                     q=torch.ones(4, device=where, requires_grad=True))
+            return SimpleNamespace(cameras={0: camera}, get_camera=lambda cid: camera)
+
+        def model():
+            return train.MixGaussianModel(args.sh_degree, gaussian_dim=4, rot_4d=True, distortion_args=args)
+
+        source = model()
+        source.setup_distortion_fields([0, 2], 50)
+        cloud = SimpleNamespace(points=np.ones((3, 3)), colors=np.full((3, 3), 0.4), time=np.ones((3, 1)))
+        source.create_from_pcd(cloud, 1.)
+        source.training_setup(args, cameras("cpu"))
+        sum(p.sum() for g in source.optimizer.param_groups for p in g["params"]).backward()
+        source.optimizer.step()
+        path = self.root / "resume.pth"
+        shape = source.get_features.shape
+        to = torch.Tensor.to
+
+        def observe_copy(tensor, *args, **kwargs):
+            result = to(tensor, *args, **kwargs)
+            if tensor.device.type == "cpu" and result.device == device:
+                if tensor.shape == shape or tensor.untyped_storage().data_ptr() in color_storage:
+                    transfers.append(tensor.shape)
+            return result
+
+        for packed in (False, True):
+            if packed:
+                source.pack_sh()
+            torch.save(source.capture(), path)
+            for step in (6999, 7000, 8000, 14999, 15000):
+                saved = torch.load(path, map_location="cpu", mmap=True, weights_only=True)
+                original = saved[11]["state"]
+                color_storage = {value.untyped_storage().data_ptr() for value in saved[2:4]}
+                transfers = []
+                resumed = model()
+                with (self.subTest(packed=packed, step=step), warnings.catch_warnings(),
+                      patch.object(torch.Tensor, "to", observe_copy),
+                      patch.object(torch.optim.Adam, "load_state_dict", autospec=True,
+                                   side_effect=torch.optim.Adam.load_state_dict) as load):
+                    warnings.filterwarnings("ignore", message=".*copying from a non-meta parameter.*to a meta parameter")
+                    resumed.restore(saved, args, cameras(device), iteration=step, video_device=device)
+                    promoted = load.call_args.args[1]["state"]
+                    self.assertEqual(transfers, [shape])
+                    self.assertTrue(resumed.get_features.is_contiguous())
+                    self.assertIs(resumed._features_dc.untyped_storage(), resumed._features_rest.untyped_storage())
+                    self.assertIs(resumed._packed_sh.untyped_storage(), resumed._features_dc.untyped_storage())
+                    for group, stored in zip(resumed.optimizer.param_groups, saved[11]["param_groups"], strict=True):
+                        name = group["name"]
+                        retired = ((name.startswith("cam_") and step >= 7000)
+                                   or (name.startswith(("grid_", "deformation_")) and step >= 14999))
+                        for leaf, key in zip(group["params"], stored["params"], strict=True):
+                            self.assertTrue(leaf.is_leaf)
+                            self.assertEqual(leaf.device, device)
+                            if key not in original:
+                                self.assertNotIn(leaf, resumed.optimizer.state)
+                                continue
+                            self.assertEqual(key in promoted, not retired)
+                            state = resumed.optimizer.state[leaf]
+                            if retired:
+                                self.assertIs(state, original[key])  # No temporary promotion or copy back.
+                            for moment in ("exp_avg", "exp_avg_sq"):
+                                self.assertEqual(state[moment].device.type, "cpu" if retired else device.type)
+                    for value in resumed.capture()[7:11]:
+                        self.assertEqual(value.device.type, "cpu" if step >= 14999 else device.type)
 
     def test_dual_training_matches_serial_adam_topology_and_cross_device_resume(self):
         def rasterizer(raster_settings):
@@ -527,7 +599,9 @@ class RecoveryTests(unittest.TestCase):
         args.densify_until_iter, args.cam_optim_until_iter = 15_000, 7_000
         for milestone in (1_000, 7_000, 8_000, 15_000, 29_000, 30_000):
             state["sampling"] = (seed, batch, length, *divmod(milestone - 1, length))
-            torch.save((continued, milestone - 1), self.root / "cursor.pth")
+            # Emulate the legacy CUDA storage tags without requiring CUDA to write them.
+            with patch.object(torch.serialization, "location_tag", return_value="cuda:0"):
+                torch.save((continued, milestone - 1), self.root / "cursor.pth")
             args.iterations = min(milestone + 1, 30_000)
             samples.clear()
             run(self.root / "cursor.pth", short_schedule=False)

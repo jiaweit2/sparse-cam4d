@@ -177,13 +177,17 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     gaussians = MixGaussianModel(dataset.sh_degree, gaussian_dim=gaussian_dim, time_duration=time_duration, rot_4d=rot_4d, force_sh_3d=force_sh_3d,
                                  sh_degree_t=2 if pipe.eval_shfs_4d else 0, distortion_args=hyper, frame_ratio=dataset.frame_ratio, Ntime=dataset.Ntime)
     training_differentiable_cams = scene.getTrainDifferentiableCameras()
+    bg_color = [1, 1, 1] if dataset.white_background else [0, 0, 0]
+    background = torch.tensor(bg_color, dtype=torch.float32, device="cuda")
     if checkpoint:
         if dataset.video_recovery:
-            model_params, saved_step = torch.load(checkpoint, weights_only=True, mmap=True)
+            # Legacy saves can tag even frozen state as CUDA storage.
+            model_params, saved_step = torch.load(checkpoint, map_location="cpu", weights_only=True, mmap=True)
         else:
             model_params, saved_step = torch.load(checkpoint)
         continuation = gaussians.restore(model_params, opt, training_differentiable_cams,
-                                         iteration=saved_step, resume_training=resume_training)
+                                         iteration=saved_step, resume_training=resume_training,
+                                         video_device=background.device if dataset.video_recovery else None)
         del model_params
         if dataset.video_recovery != (continuation is not None) or (dataset.video_recovery and not resume_training):
             raise ValueError("Checkpoint and training configuration disagree about video recovery")
@@ -192,13 +196,9 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         logger.info(f"Loaded {checkpoint} at iteration {saved_step}")
     else:
         initialize_gaussians(gaussians, scene, opt, hyper, target_ts_train)
-    if dataset.video_recovery:
-        retire_training_state(gaussians, first_iter, opt)
-        gaussians.pack_sh()
-
-    #! set background color
-    bg_color = [1, 1, 1] if dataset.white_background else [0, 0, 0]
-    background = torch.tensor(bg_color, dtype=torch.float32, device="cuda")
+        if dataset.video_recovery:
+            retire_training_state(gaussians, first_iter, opt)
+            gaussians.pack_sh()
 
     #! set event for timing
     iter_start = torch.cuda.Event(enable_timing = True)

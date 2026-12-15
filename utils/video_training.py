@@ -24,16 +24,31 @@ def training_phase(step, opt, hyper):
     return "joint" if step <= opt.cam_optim_until_iter else "pose-frozen"
 
 
+def retired_group(name, step, opt):
+    if name in ("cam_rotation", "cam_translation"):
+        return step > opt.cam_optim_until_iter
+    return name.startswith(("grid_", "deformation_")) and 0 <= opt.densify_until_iter <= step
+
+
+def restore_video_optimizer(optimizer, saved, step, opt):
+    # Adam casts every supplied moment to its parameter's device. Reattach
+    # retired state directly from the CPU mapping, preserving the checkpoint IDs.
+    live = saved["state"].copy()
+    retired = {}
+    for group, stored in zip(optimizer.param_groups, saved["param_groups"], strict=True):
+        if retired_group(group["name"], step, opt):
+            for param, key in zip(group["params"], stored["params"], strict=True):
+                if key in live:
+                    retired[param] = live.pop(key)
+    optimizer.load_state_dict({**saved, "state": live})
+    optimizer.state.update(retired)
+
+
 @torch.no_grad()
 def retire_training_state(model, step, opt):
     """Offload only state that cannot participate in another update. Keep checkpoint indices intact."""
-    frozen = []
-    if step > opt.cam_optim_until_iter:
-        frozen.extend(("cam_rotation", "cam_translation"))
-    if 0 <= opt.densify_until_iter <= step:
-        frozen.extend(("deformation_", "grid_"))
     for group in model.optimizer.param_groups:
-        if not group["name"].startswith(tuple(frozen)):
+        if not retired_group(group["name"], step, opt):
             continue
         for leaf in group["params"]:
             state = model.optimizer.state.get(leaf, {})

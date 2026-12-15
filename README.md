@@ -164,8 +164,10 @@ Logs distinguish `initial` (before distortion), `joint`, `pose-frozen`
 (after step 7,000) and `final` (from step 15,000). When pose or distortion
 training ends, the primary moves the corresponding Adam state to host RAM,
 not the rendering weights. It also moves densification statistics to host
-RAM when growth stops. The peer doesn't keep these statistics. On resume
-the same rules apply before the next step, including for older saves.
+RAM when growth stops. The peer doesn't keep these statistics. Resume
+memory-maps even older CUDA-tagged saves on CPU. Only the rendering weights,
+active optimizer state and still-needed growth buffers go to the GPU;
+frozen moments stay on CPU without a round trip through VRAM.
 
 In dual mode each view has **one persistent cache owner** for both RGB
 and loss targets. The other T4 can still sample that view in its original
