@@ -1,4 +1,4 @@
-# SparseCam4D: Spatio-Temporally Consistent 4D Reconstruction from Sparse Cameras
+# SparseCam4D: Dual T4
 
 ### [Project page](https://inspatio.github.io/sparse-cam4d/) | [Paper](https://arxiv.org/abs/2603.26481)
 
@@ -26,21 +26,24 @@ real cameras, 204 frames each**, four virtual cameras, one 30,000-step scene.
 %%bash
 set -euo pipefail
 mkdir -p /kaggle/temp
-curl -fsSL https://raw.githubusercontent.com/jiaweit2/sparse-cam4d/jiaweit2-sparsecam4d-t4/launch.sh -o /kaggle/temp/launch-t4.sh
+curl -fsSL https://raw.githubusercontent.com/jiaweit2/sparse-cam4d/dual-t4/launch.sh -o /kaggle/temp/launch-t4.sh
 bash /kaggle/temp/launch-t4.sh --kaggle
 ```
 
-**Rerun the same cell** to resume in place. The [launcher](launch.sh)
-clones the named `jiaweit2-sparsecam4d-t4` branch into
-`/kaggle/temp/sparsecam4d-t4` and only fast-forwards its own clean checkout.
+**Rerun the same cell** to resume in place. If you have an older cell, replace
+it with the full cell above **after the current job exits**. The [launcher](launch.sh)
+uses `dual-t4` in `/kaggle/temp/sparsecam4d-t4`. It can migrate its own clean,
+unlocked checkout from the previous T4 branch in place, preserving paths,
+caches and outputs. Only fast-forward updates are allowed.
 The [Kaggle entry point](kaggle_t4.py) keeps the Python 3.11 environment,
 CUDA 12.4 toolkit, builds and shared `sparsecam4d-models` cache under
 `/kaggle/temp`. It doesn't install system packages or change the driver.
 The scene stays **outside** the checkout at `/kaggle/working/cookie_03_toy/`:
 
-* `model/preview15000.mp4` is playable after the 15k export.
 * `model/chkpnt7000.pth`, `model/chkpnt15000.pth`, `model/chkpnt30000.pth`
   and rolling saves have matching `.sha256` receipts.
+* Training never exports a video at a checkpoint, on resume or at completion.
+  An MP4 from an earlier run is neither required nor replaced.
 
 **Across sessions:** before the VM expires, save/export the **entire**
 `cookie_03_toy` directory, including `capture.json`, images, projections,
@@ -58,7 +61,7 @@ This copies the read-only scene back to the same writable path and refuses
 to replace an existing scene. Subsequent runs omit `--restore`. Finished
 stages are verified and skipped; an interrupted Wan stage replays from
 the projections. A training-only resume doesn't fetch Wan or VGGT again.
-See [recovery details](#watch-at-15k-and-resume-after-an-interruption).
+See [recovery details](#checkpoints-and-resume-after-an-interruption).
 
 **Resources:** check your account's accelerator availability, quota, session
 time and output limits. The launcher checks for 12 GiB host memory and, on
@@ -100,8 +103,8 @@ both finish does the launcher finalize one scene.
 sampler supplies the same two views per step, in order, including pairs of
 two real or two generated views. Each T4 renders and backpropagates one
 half-weighted loss concurrently. The primary combines gradients, uses only
-real views for densification, and owns the scene, poses, pruning, checkpoint
-and preview. The second T4 retains a render copy. For the large spherical
+real views for densification, and owns the scene, poses, pruning and
+checkpoints. The second T4 retains a render copy. For the large spherical
 harmonic (SH) tensors the two devices exchange only visible, active-band
 gradients and mirror that Adam group. The trainer checks the mirrored
 coefficients and moments before publishing each save. A worker error or
@@ -140,7 +143,7 @@ the GPU converts the original bytes to FP32. Alpha masks are preserved.
 For the original memory policy (131,072-point chunks, host-only image cache),
 use this last line in the cell. Use it on a subsequent resume if auto mode
 runs out of GPU memory. Neither setting changes `train.yaml`, the prepared
-scene hashes, recovery saves every 1,000 steps or the 15k preview. Changes
+scene hashes, recovery saves every 1,000 steps or the milestones. Changes
 to point chunking can slightly change FP32 reduction order.
 
 ```bash
@@ -187,15 +190,15 @@ before **both** commands. Rerun the same command after an interruption:
 it resumes `.part` files where supported and verifies SHA-256 before reuse.
 If verification fails, move the indicated file aside and rerun. A complete
 model cache needs no model downloads, though training still needs the code,
-dependencies and toolkit. An older `main` checkout cannot use this workflow.
+dependencies and toolkit.
 
 ## Train from videos (Ubuntu, one Tesla T4)
 
-**One bundled Cookie scene:** use a separate checkout, not `main` or the
-4090 checkout. In Bash on the T4 host:
+**One bundled Cookie scene:** use a separate checkout from `main`.
+In Bash on the T4 host:
 
 ```bash
-git clone --single-branch --branch jiaweit2-sparsecam4d-t4 https://github.com/jiaweit2/sparse-cam4d.git "$HOME/sparsecam4d-t4"
+git clone --single-branch --branch dual-t4 https://github.com/jiaweit2/sparse-cam4d.git "$HOME/sparsecam4d-t4"
 cd "$HOME/sparsecam4d-t4"
 bash launch.sh 4DGS/cookie_01_jumps
 ```
@@ -203,7 +206,7 @@ bash launch.sh 4DGS/cookie_01_jumps
 This uses all 132 frames from each of five real cameras, generates four
 intermediate views and trains one native 4D Gaussian scene for 30,000 steps.
 Substitute `4DGS/cookie_02_spin` or `4DGS/cookie_03_toy` for the other Cookie
-recordings. The checked-out launcher only runs `jiaweit2-sparsecam4d-t4`;
+recordings. The checked-out launcher only runs `dual-t4`;
 it does not switch branches or fetch updates.
 
 **Colab:** select a T4 runtime and start with an idle GPU. Use local Linux
@@ -224,7 +227,7 @@ bash launch.sh ~/4DGS
 T4 launcher and run it. For recovery append `--resume` after `~/4DGS`.
 
 ```bash
-curl -fsSL https://raw.githubusercontent.com/jiaweit2/sparse-cam4d/jiaweit2-sparsecam4d-t4/launch.sh -o "$HOME/launch-t4.sh"
+curl -fsSL https://raw.githubusercontent.com/jiaweit2/sparse-cam4d/dual-t4/launch.sh -o "$HOME/launch-t4.sh"
 bash "$HOME/launch-t4.sh" ~/4DGS
 ```
 
@@ -246,21 +249,11 @@ weights, not the trained scenes. It stops on the first error, never edits the
 recordings and refuses existing scene outputs unless you pass `--resume`. To use
 a fresh results parent, append a second path, e.g. `bash launch.sh ~/4DGS ~/new-results`.
 
-### Watch at 15k and resume after an interruption
+### Checkpoints and resume after an interruption
 
-At **15,000 iterations** the trainer saves the model, then renders every timestamp
-through the middle real camera's optimized pose at the recording frame rate.
-It uses the **current 4D Gaussians**, not the input clips or Wan images. Training
-pauses for this export in the same GPU process and continues toward 30k once
-the log says `Playback ready`. Open or copy the H.264 MP4 immediately:
-
-```text
-~/4DGS-results-t4/cookie_01_jumps/model/preview15000.mp4
-```
-
-For other scenes substitute the folder name. The preview is a fixed-view
-progress check, not a free-viewpoint viewer. Odd dimensions are padded by
-one pixel for player compatibility. Only the finished MP4 is published.
+Training saves model checkpoints without rendering videos. Completion
+requires the verified 30,000-step checkpoint, not an MP4. [render.py](render.py)
+remains a separate, manual tool.
 
 To continue, rerun the same command with **`--resume` last**:
 
@@ -283,8 +276,8 @@ the trainer writes `recovery-<step>.pth`, keeping the newest two rolling saves.
 Allow space for these files and a temporary checkpoint. Keep the `.sha256` files:
 the launcher skips incomplete or corrupt saves and picks the newest verified
 one. It restores the optimizer, distortion fields, poses, sampler and random
-states, then continues on the next iteration. If export failed at 15k, resume
-retries playback from 15k before advancing. Before the first save, training
+states, then continues on the next iteration. A verified 15k save resumes
+at 15,001 even if an earlier video export was interrupted. Before the first save, training
 starts at step 1. If checkpoints exist but none validate, the launcher stops
 rather than silently restarting. Legacy runs without recovery metadata require
 a fresh output path; GPU kernels need not reproduce bit-identical results.
@@ -307,9 +300,9 @@ models and results on disk, not a RAM-backed filesystem. Budget **at least
 Outside Kaggle mode the [launcher](launch.sh) uses apt as root or via sudo **only for missing** `git`, `python3`,
 `python3-venv`, `build-essential` and `ca-certificates`. It starts with
 `/usr/bin/python3` even if Conda is active. The standalone download maintains
-a dedicated clone of `jiaweit2-sparsecam4d-t4` at `~/.sparsecam4d-launcher-t4`,
+a dedicated clone of `dual-t4` at `~/.sparsecam4d-launcher-t4`,
 only fast-forwards a clean managed clone and leaves other checkouts alone.
-The T4 and 4090 workflows share only the [model cache](#download-models-only-optional),
+The Dual T4 and `main` workflows share only the [model cache](#download-models-only-optional),
 not the build directory or default results.
 Use a writable checkout path without spaces for CUDA builds.
 

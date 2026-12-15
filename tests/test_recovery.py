@@ -1,7 +1,6 @@
-"""Exercise the native trainer, Adam, camera poses, HexPlane and PyAV on CPU."""
+"""Exercise the native trainer, Adam, camera poses and HexPlane on CPU."""
 from argparse import ArgumentParser
 from contextlib import ExitStack
-from fractions import Fraction
 import json
 import os
 from pathlib import Path
@@ -13,7 +12,6 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, call, patch
 
-import av
 import numpy as np
 from PIL import Image
 import torch
@@ -177,7 +175,7 @@ class RecoveryTests(unittest.TestCase):
         args.densify_from_iter, args.densification_interval, args.densify_grad_threshold = 1, 4, 0.
         self.enterContext(patch.object(EpochAwareStratifiedSampler, "__iter__", ordered))
         self.enterContext(patch.object(saves, "MILESTONES", tuple(range(1, 9))))
-        train.SAVE_EVERY, train.PREVIEW_STEP = 1, 6
+        train.SAVE_EVERY = 1
         setup = train.MixGaussianModel.setup_distortion_fields
         self.enterContext(patch.object(train.MixGaussianModel, "setup_distortion_fields",
                                        lambda model, times, piece_length: setup(model, times, 1)))
@@ -198,11 +196,9 @@ class RecoveryTests(unittest.TestCase):
             with (patch.object(train, "training_workers", return_value=workers),
                   patch.dict(os.environ, SPARSECAM4D_TRAIN_MEMORY=mode),
                   patch.object(train.MixGaussianModel, "compute_regulation", compute),
-                  patch.object(train, "training_report", report),
-                  patch.object(train, "render_preview") as preview):
+                  patch.object(train, "training_report", report)):
                 train.training(args, args, args, range(1, 9), [], start, True, -1, 4, [0, 1], 3, 1,
                                True, False, 2, [], [0, 2], [0], args)
-                preview.assert_called_once()
             self.assertEqual(len(set(penalties)), 1)  # No global grid penalty on the replica.
             if mode == "conservative":
                 self.memory.assert_not_called()
@@ -264,7 +260,7 @@ class RecoveryTests(unittest.TestCase):
             train.training(args, args, args, [], [], None, True, -1, 4, [0, 1], 3, 1,
                            True, False, 2, [], [0, 2], [0], args)
         self.assertFalse(list(self.model.glob("*.pth*")))
-        self.assertFalse((self.model / saves.PREVIEW).exists())
+        self.assertFalse(list(self.model.glob("*.mp4")))
 
         fail_worker = False
         after_step = train.DualTraining.after_step
@@ -339,7 +335,7 @@ class RecoveryTests(unittest.TestCase):
             torch.testing.assert_close(train.real_view_stats(batch, "cpu"),
                                        (radii > 0, radii, expected, -expected, denom))
 
-    def test_native_resume_replays_updates_and_retries_interrupted_live_playback(self):
+    def test_native_resume_replays_updates_and_saves_milestones_without_video(self):
         def rasterizer(raster_settings):
             def rasterize(means3D, means2D, viewmatrix, ts, **kwargs):
                 value = means3D.mean() + means2D.mean() + ts.mean() / 100 + viewmatrix[0, 1] + viewmatrix[3, 1]
@@ -349,22 +345,14 @@ class RecoveryTests(unittest.TestCase):
             return rasterize
 
         train, gaussian_renderer, args = self.cpu_trainer(rasterizer)
-        samples, playback = [], []
-        movie = self.model / saves.PREVIEW
-        interrupt = True
+        samples = []
+        movie = self.model / "preview15000.mp4"
+        self.enterContext(patch("av.open", side_effect=AssertionError("training must not open videos")))
 
         def render(view, camera, model, pipe, bg, **kwargs):
-            if not torch.is_grad_enabled():
-                self.assertTrue((self.model / f"chkpnt{train.PREVIEW_STEP}.pth").is_file())
-                self.assertFalse((self.model / f"chkpnt{args.iterations}.pth").exists())
-                self.assertTrue(view.is_true_image)
-                self.assertEqual(camera.camera_id, 1)
-                playback.append(view.timestamp)
-                if interrupt and len(playback) == 2:
-                    raise RuntimeError("render interrupted")
-            else:
-                samples.append((view.uid, random.random(), np.random.rand(), torch.rand(()).item(),
-                                camera.q.requires_grad, next(model._distortion_list.parameters()).requires_grad))
+            self.assertTrue(torch.is_grad_enabled(), "only training renders should run")
+            samples.append((view.uid, random.random(), np.random.rand(), torch.rand(()).item(),
+                            camera.q.requires_grad, next(model._distortion_list.parameters()).requires_grad))
             return gaussian_renderer.differentiable_render_with_hexplane(view, camera, model, pipe, bg, **kwargs)
 
         train.differentiable_render_with_hexplane = render
@@ -373,16 +361,14 @@ class RecoveryTests(unittest.TestCase):
             with ExitStack() as stack:
                 if short_schedule:
                     stack.enter_context(patch.object(train, "SAVE_EVERY", 2))
-                    stack.enter_context(patch.object(train, "PREVIEW_STEP", 4))
                     stack.enter_context(patch.object(saves, "MILESTONES", (2, 4, 6)))
                 train.training(args, args, args, [], [], checkpoint, True, -1, 4, [0, 1], 3, 1,
                                True, False, 2, [], [0, 2], [0], args)
 
-        with self.assertRaisesRegex(RuntimeError, "render interrupted"):
-            run()
+        run()
         self.assertFalse(movie.exists())
         self.assertFalse(list(self.model.glob("*.tmp")))
-        expected_samples = samples[4:]
+        expected_samples = samples[4:8]
         original, step = torch.load(self.model / "chkpnt4.pth", weights_only=True)
         self.assertEqual(step, 4)
         self.assertEqual(len(original[-2]), 1)
@@ -400,9 +386,7 @@ class RecoveryTests(unittest.TestCase):
         self.assertTrue(any(not torch.equal(q, torch.tensor([1., 0., 0., 0.]))
                             for q, _ in optimizer["sparsecam4d"]["poses"].values()))
 
-        interrupt = False
         samples.clear()
-        playback.clear()
         run(self.model / "chkpnt2.pth")
         self.assertEqual(samples[:4], expected_samples)
         self.assertTrue(all(s[-2:] == (True, True) for s in samples[:4]))
@@ -414,36 +398,34 @@ class RecoveryTests(unittest.TestCase):
         torch.testing.assert_close(continued[11]["sparsecam4d"]["poses"], optimizer["sparsecam4d"]["poses"], rtol=0, atol=0)
         self.assertEqual(continued[11]["param_groups"], optimizer["param_groups"])
 
-        # Resume at the playback boundary itself, across a sampler epoch transition.
+        # Resume across a sampler epoch transition.
         expected_samples = samples[4:]
         samples.clear()
-        playback.clear()
         (self.model / "chkpnt6.pth").unlink()
-        movie.unlink()
         run(self.model / "chkpnt4.pth")
         self.assertEqual(samples, expected_samples)
         self.assertTrue((self.model / "chkpnt6.pth").exists())
-        np.testing.assert_allclose(playback, [0, 10 / 3, 20 / 3])
-
-        # Cross the real 15k boundary without doing 15k updates: advance just the fixture cursor.
+        # Advance only the fixture cursor to exercise the actual milestones.
         state = continued[11]["sparsecam4d"]
         seed, batch, length, *_ = state["sampling"]
-        state["sampling"] = (seed, batch, length, *divmod(14_999, length))
-        torch.save((continued, 14_999), self.root / "cursor.pth")
-        args.iterations, args.densify_until_iter, args.cam_optim_until_iter = 15_001, 15_000, 7_000
-        samples.clear()
-        playback.clear()
-        movie.unlink()
-        run(self.root / "cursor.pth", short_schedule=False)
-        self.assertEqual(saves.latest_checkpoint(self.model, state["scene"]).name, "chkpnt15000.pth")
-        self.assertEqual(len(samples), 4)  # 15,000 and 15,001, two views each
-        np.testing.assert_allclose(playback, [0, 10 / 3, 20 / 3])
-        with av.open(str(movie)) as video:
-            stream = video.streams.video[0]
-            self.assertEqual(stream.codec_context.name, "h264")
-            self.assertEqual((stream.width, stream.height, stream.pix_fmt), (20, 18, "yuv420p"))
-            self.assertEqual(stream.average_rate, Fraction(30000, 1001))
-            frames = list(video.decode(video=0))
-            self.assertEqual([f.pts * f.time_base for f in frames], [Fraction(i * 1001, 30000) for i in range(3)])
-            levels = [f.to_ndarray(format="rgb24").mean() for f in frames]
-            self.assertTrue(np.all(np.diff(levels) > 65))
+        args.densify_until_iter, args.cam_optim_until_iter = 15_000, 7_000
+        for milestone in (15_000, 30_000):
+            state["sampling"] = (seed, batch, length, *divmod(milestone - 1, length))
+            torch.save((continued, milestone - 1), self.root / "cursor.pth")
+            args.iterations = min(milestone + 1, 30_000)
+            samples.clear()
+            run(self.root / "cursor.pth", short_schedule=False)
+            checkpoint = saves.latest_checkpoint(self.model, state["scene"])
+            self.assertEqual(checkpoint.name, f"chkpnt{milestone}.pth")
+            self.assertEqual(len(samples), 4 if milestone == 15_000 else 2)
+            if milestone == 15_000:
+                self.assertFalse(movie.exists())
+                expected_samples = samples[2:]
+                for existing in (False, True):
+                    if existing:
+                        movie.write_bytes(b"legacy export")
+                    samples.clear()
+                    run(checkpoint, short_schedule=False)
+                    self.assertEqual(samples, expected_samples)
+                    self.assertEqual(movie.exists(), existing)
+        self.assertEqual(movie.read_bytes(), b"legacy export")

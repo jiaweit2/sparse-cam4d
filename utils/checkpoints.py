@@ -9,9 +9,7 @@ from tempfile import NamedTemporaryFile
 
 
 SAVE_EVERY = 1_000
-PREVIEW_STEP = 15_000
-MILESTONES = (7_000, PREVIEW_STEP, 30_000)
-PREVIEW = f"preview{PREVIEW_STEP}.mp4"
+MILESTONES = (7_000, 15_000, 30_000)
 EXTRACTED = "extracted.sha256"
 PROJECTED = "projected.sha256"
 PREPARED = "prepared.sha256"

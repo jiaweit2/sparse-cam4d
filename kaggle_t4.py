@@ -40,7 +40,7 @@ def check_space(scratch, working, scene, restore):
     # Count existing outputs toward the saved version limit even if df reports a larger volume.
     source = restore or scene
     existing = tree_size(source)
-    # Images, projections, 3 milestones, 2 rolling saves, a temporary save and playback.
+    # Images, projections, 3 milestones, 2 rolling saves and a temporary save.
     output_need = max(2 * GB, 16 * GB - existing) + (existing if restore else 0)
     output_free = min(shutil.disk_usage(working).free, 20 * GB - tree_size(working))
     if output_free < output_need:

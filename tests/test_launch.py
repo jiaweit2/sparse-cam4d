@@ -14,10 +14,11 @@ import run
 
 
 LAUNCH = Path(__file__).resolve().parents[1] / "launch.sh"
+LEGACY = "jiaweit2-sparsecam4d-t4"
 HOST = """
 uname() { echo Linux x86_64; }
 nvidia-smi() { echo 'GPU 0: test'; }
-flock() { :; }
+flock() { [[ -z ${BUSY:-} ]]; }
 dpkg-query() { [[ $3 == "$MISSING" ]] || echo installed; }
 sudo() { "$@"; }
 apt-get() { echo "mock apt-get $*"; }
@@ -45,7 +46,7 @@ class LauncherTests(unittest.TestCase):
         }
         self.git("init", "-b", "main")
         self.git("commit", "--allow-empty", "-m", "unrelated main")
-        self.git("switch", "-c", "jiaweit2-sparsecam4d-t4")
+        self.git("switch", "-c", "dual-t4")
         (self.source / "preprocess").mkdir()
         (self.source / "preprocess/wan.py").touch()
         (self.source / "download_models.py").touch()
@@ -54,8 +55,8 @@ class LauncherTests(unittest.TestCase):
         self.git("commit", "-m", "fixture")
 
     def git(self, *args):
-        subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.org", *args],
-                       cwd=self.source, env=self.env, check=True, capture_output=True)
+        return subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.org", *args],
+                              cwd=self.source, env=self.env, check=True, text=True, capture_output=True).stdout.strip()
 
     def launch(self, *args, missing="", check=True):
         return subprocess.run(["bash", "-c", HOST, "bash", self.launcher, self.videos, *args], cwd=self.home,
@@ -73,7 +74,60 @@ class LauncherTests(unittest.TestCase):
                          [str(self.videos), "--batch", "--output", results, "--resume"])
         self.assertFalse(self.clone.exists())
         self.git("switch", "-c", "other")
-        self.assertIn("dedicated jiaweit2-sparsecam4d-t4", self.launch(check=False).stderr)
+        self.assertIn("dedicated dual-t4", self.launch(check=False).stderr)
+
+    def old_managed_clone(self, repo):
+        self.git("branch", LEGACY)
+        self.git("clone", "--single-branch", "--branch", LEGACY, self.env["GIT_CONFIG_VALUE_0"], repo)
+        self.git("-C", repo, "config", "--local", "sparsecam4d.managed", "true")
+        self.git("branch", "-d", LEGACY)  # The old ref is gone before migration.
+
+    def test_migrates_clean_single_branch_clone_and_tracks_subsequent_updates(self):
+        self.old_managed_clone(self.clone)
+        previous = self.git("-C", self.clone, "rev-parse", "HEAD")
+        (self.source / "run.py").write_text("print('new branch')\n")
+        self.git("commit", "-am", "Dual T4")
+        self.assertEqual(self.launch("--resume").stdout.splitlines()[-1], "new branch")
+        self.assertEqual(self.git("-C", self.clone, "branch", "--show-current"), "dual-t4")
+        self.assertEqual(self.git("-C", self.clone, "rev-parse", "--abbrev-ref", "@{upstream}"), "origin/dual-t4")
+        self.assertEqual(self.git("-C", self.clone, "config", "--get-all", "remote.origin.fetch"),
+                         "+refs/heads/dual-t4:refs/remotes/origin/dual-t4")
+        self.git("-C", self.clone, "merge-base", "--is-ancestor", previous, "HEAD")
+        (self.source / "run.py").write_text("print('updated again')\n")
+        self.git("commit", "-am", "next")
+        self.assertEqual(self.launch("--resume").stdout.splitlines()[-1], "updated again")
+
+    def test_refuses_to_migrate_busy_dirty_untrusted_or_diverged_clone(self):
+        self.old_managed_clone(self.clone)
+        original_fetch = self.git("-C", self.clone, "config", "remote.origin.fetch")
+        with patch.dict(self.env, BUSY="1"):
+            self.assertIn("Unable to lock", self.launch(check=False).stderr)
+        self.git("-C", self.clone, "remote", "set-url", "origin", self.source.as_uri())
+        self.assertIn("Not a launcher-managed clone", self.launch(check=False).stderr)
+        self.git("-C", self.clone, "remote", "set-url", "origin", self.env["GIT_CONFIG_VALUE_0"])
+        local = self.clone / "local.txt"
+        local.write_text("keep this")
+        self.assertIn("Local changes", self.launch(check=False).stderr)
+        self.git("-C", self.clone, "add", "local.txt")
+        self.git("-C", self.clone, "commit", "-m", "local work")
+        head = self.git("-C", self.clone, "rev-parse", "HEAD")
+        self.assertIn("Local commits", self.launch(check=False).stderr)
+        self.assertEqual(self.git("-C", self.clone, "rev-parse", "HEAD"), head)
+        self.assertEqual(self.git("-C", self.clone, "branch", "--show-current"), LEGACY)
+        self.assertEqual(self.git("-C", self.clone, "config", "remote.origin.fetch"), original_fetch)
+        self.assertEqual(local.read_text(), "keep this")
+
+    def test_migration_does_not_replace_existing_local_branch_or_extra_fetch_rules(self):
+        self.old_managed_clone(self.clone)
+        self.git("-C", self.clone, "branch", "dual-t4", "HEAD^")
+        other = self.git("-C", self.clone, "rev-parse", "dual-t4")
+        self.assertNotEqual(self.launch(check=False).returncode, 0)
+        self.assertEqual(self.git("-C", self.clone, "rev-parse", "dual-t4"), other)
+        self.assertEqual(self.git("-C", self.clone, "branch", "--show-current"), LEGACY)
+        self.git("-C", self.clone, "config", "--add", "remote.origin.fetch", "+refs/heads/main:refs/remotes/origin/main")
+        rules = self.git("-C", self.clone, "config", "--get-all", "remote.origin.fetch")
+        self.assertIn("Unexpected origin fetch", self.launch(check=False).stderr)
+        self.assertEqual(self.git("-C", self.clone, "config", "--get-all", "remote.origin.fetch"), rules)
 
     def test_reject_obsolete_controls_and_incompatible_remote(self):
         for options in (["--preset", "turbo"], ["--steps", "4"], ["--preset"]):
@@ -127,15 +181,17 @@ class LauncherTests(unittest.TestCase):
         self.videos = "--kaggle"
         self.env["CUDA_VISIBLE_DEVICES"] = "2,0"
         (self.home / "working").mkdir()
+        repo = self.home / "temp/sparsecam4d-t4"
+        self.old_managed_clone(repo)
         (self.source / "kaggle_t4.py").write_text(
             'import json, os, sys\nprint(json.dumps([os.getcwd(), os.environ["SPARSECAM4D_MODEL_DIR"], '
             'os.environ["CUDA_VISIBLE_DEVICES"], sys.argv[1:]]))\n'
         )
         self.git("add", "kaggle_t4.py")
         self.git("commit", "-m", "Kaggle entry")
-        repo = self.home / "temp/sparsecam4d-t4"
         for args in ([], ["--restore", "/kaggle/input/a previous run/cookie_03_toy"]):
             result = self.launch(*args, missing="python3-venv")
+            self.assertEqual(self.git("-C", repo, "branch", "--show-current"), "dual-t4")
             self.assertNotIn("apt-get", result.stdout)
             self.assertEqual(json.loads(result.stdout.splitlines()[-1]), [
                 str(repo), str(self.home / "temp/sparsecam4d-models"), "2,0", args,

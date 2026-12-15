@@ -224,7 +224,6 @@ class VideoTests(unittest.TestCase):
                 final = output / "model/chkpnt30000.pth"
                 final.write_bytes(b"fixture")
                 final.with_suffix(".sha256").write_text(f"{digest} 30000 {run.sha256(final)}\n")
-                (output / "model" / run.PREVIEW).write_bytes(b"fixture")
             else:
                 stages.append((cmd[-1], cmd[3]))
 
@@ -279,7 +278,8 @@ class VideoTests(unittest.TestCase):
 
         args = ["run.py", str(self.videos), "--output", str(self.scene), "--frames", "2"]
         with (patch.object(sys, "argv", args), patch.object(run, "ensure_python"),
-              patch.object(run, "prepare_runtime") as prepare, patch.object(run.subprocess, "run", launch),
+              patch.object(run, "prepare_runtime") as prepare,
+              patch.object(run, "subprocess", SimpleNamespace(run=launch, CalledProcessError=subprocess.CalledProcessError)),
               patch.object(views, "load_vggt") as load, patch.object(views, "predict_geometry", side_effect=geometry) as predict,
               patch.object(views, "refinement_workers", return_value=1), patch.object(views, "check_cuda"),
               patch.object(torch.cuda, "set_device"),
@@ -390,6 +390,8 @@ class VideoTests(unittest.TestCase):
                     run.main()
                 prepare.assert_not_called()
                 train.assert_not_called()
+        (model / "preview15000.mp4").write_bytes(b"old export")
+        (model / "chkpnt30000.pth").write_bytes(b"incomplete final checkpoint without receipt")
         with patch.object(run.subprocess, "run") as launch, self.assertRaisesRegex(RuntimeError, "final checkpoint"):
             run.train_scene(self.scene, "train", checkpoint)
         launch.assert_called_once_with([sys.executable, "train.py", "--config", self.scene / "train.yaml",

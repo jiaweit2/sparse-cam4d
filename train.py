@@ -35,8 +35,8 @@ import numpy as np
 from omegaconf import OmegaConf
 from omegaconf.dictconfig import DictConfig
 from utils.data_utils import DeviceImageCache, generate_dataloader
-from utils.checkpoints import PREPARED, PREVIEW_STEP, SAVE_EVERY, atomic_output
-from utils.video_training import adjust_training_memory, render_preview, restore_training_state, set_trainable, training_state
+from utils.checkpoints import PREPARED, SAVE_EVERY, atomic_output
+from utils.video_training import adjust_training_memory, restore_training_state, set_trainable, training_state
 from utils.dual_training import DualTraining
 from preprocess.runtime import training_memory_mode, training_workers
 from utils.log_utils import TimeLogger
@@ -239,18 +239,11 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         save_pose(os.path.join(pose_path, 'pose_org.json'), training_differentiable_cams,
                   os.path.join(dataset.source_path, dataset.transforms_file))
 
-    def preview():
-        render_preview(dataset.source_path, training_dataset, training_differentiable_cams, gaussians,
-                       pipe, background, differentiable_render_with_hexplane)
-
     epoch, offset = 0, 0
     if continuation is not None:
         epoch, offset = restore_training_state(continuation, scene_id, saved_step, training_differentiable_cams,
                                                training_dataloader, sampler)
         del continuation
-        if saved_step == PREVIEW_STEP:
-            # A shutdown or encoder failure may have interrupted playback after the checkpoint.
-            preview()
 
     switches = {first_iter, opt.cam_optim_from_iter + 1, opt.cam_optim_until_iter + 1,
                 hyper.distortion_optim_from_iter + 1, opt.densify_until_iter}
@@ -573,8 +566,6 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                               os.path.join(dataset.source_path, dataset.transforms_file))
                 state = training_state(scene_id, iteration, training_differentiable_cams, training_dataloader, sampler)
                 scene.save(gaussians, iteration, state)
-                if iteration == PREVIEW_STEP:
-                    preview()
 
             #! Efficiency Analysis
             if iteration % 500 == 0:

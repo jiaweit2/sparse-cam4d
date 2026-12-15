@@ -46,7 +46,8 @@ for driver in /usr/local/nvidia/lib64 /usr/lib64-nvidia; do
 done
 unset PYTHONHOME PYTHONPATH VIRTUAL_ENV CONDA_PREFIX CC CXX GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
 export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
-branch=jiaweit2-sparsecam4d-t4
+branch=dual-t4
+legacy_branch=jiaweit2-sparsecam4d-t4
 url=https://github.com/jiaweit2/sparse-cam4d.git
 command -v nvidia-smi >/dev/null && nvidia-smi -L | grep -q '^GPU ' ||
     stop "No NVIDIA GPU visible to nvidia-smi. Check the host driver and GPU access (CUDA 12.4)."
@@ -99,22 +100,38 @@ if [[ ! -e $repo ]]; then
     fresh=true
 fi
 
-[[ -d $repo/.git && ! -L $repo/.git &&
-   $(git -C "$repo" config --local --get sparsecam4d.managed) == true &&
-   $(git -C "$repo" rev-parse --show-toplevel) == "$repo" &&
-   $(git -C "$repo" config --local --get remote.origin.url) == "$url" &&
-   $(git -C "$repo" symbolic-ref --short HEAD) == "$branch" ]] ||
-    stop "Not a launcher-managed clone of the fork's $branch branch: $repo. Move it aside first."
-# Hold the checkout stable until the last training process exits.
+[[ -d $repo/.git && ! -L $repo/.git ]] || stop "Not a launcher-managed clone: $repo."
+# Lock before inspecting or migrating an existing checkout, through training.
 exec 9< "$repo"
 flock -n 9 || stop "Unable to lock $repo. Check for another active launcher."
+current=$(git -C "$repo" branch --show-current)
+[[ $(git -C "$repo" config --local --get sparsecam4d.managed) == true &&
+   $(git -C "$repo" rev-parse --show-toplevel) == "$repo" &&
+   $(git -C "$repo" config --local --get-all remote.origin.url) == "$url" &&
+   ( $current == "$branch" || $current == "$legacy_branch" ) ]] ||
+    stop "Not a launcher-managed clone of the fork's $branch branch: $repo. Move it aside first."
 if [[ $fresh == false ]]; then
     changes=$(git -C "$repo" status --porcelain --untracked-files=normal --ignore-submodules=none)
     [[ -z $changes ]] || stop "Local changes in $repo; refusing to update or run it."
-    git -C "$repo" fetch origin "$branch"
-    git -C "$repo" merge-base --is-ancestor HEAD FETCH_HEAD ||
+    # Old --single-branch clones only fetch the retired name. Fetch the new
+    # ref explicitly and prove ancestry before changing any local branch.
+    fetch=$(git -C "$repo" config --local --get-all remote.origin.fetch)
+    refspec="refs/heads/$branch:refs/remotes/origin/$branch"
+    [[ $fetch == "+$refspec" || $fetch == "+refs/heads/$legacy_branch:refs/remotes/origin/$legacy_branch" ]] ||
+        stop "Unexpected origin fetch configuration in $repo; refusing to replace it."
+    git -C "$repo" fetch --no-tags origin "$refspec"
+    git -C "$repo" merge-base --is-ancestor HEAD "refs/remotes/origin/$branch" ||
         stop "Local commits in $repo are not on the fork's $branch; refusing to overwrite them."
-    git -C "$repo" merge --ff-only --no-overwrite-ignore FETCH_HEAD
+    if [[ $current == "$legacy_branch" ]]; then
+        git -C "$repo" switch --no-track -c "$branch"
+    fi
+    if [[ $fetch != "+$refspec" ]]; then
+        git -C "$repo" remote set-branches origin "$branch"
+    fi
+    if [[ $(git -C "$repo" for-each-ref --format='%(upstream)' "refs/heads/$branch") != "refs/remotes/origin/$branch" ]]; then
+        git -C "$repo" branch --set-upstream-to="origin/$branch" "$branch"
+    fi
+    git -C "$repo" merge --ff-only --no-overwrite-ignore "refs/remotes/origin/$branch"
 fi
 
 [[ -f $repo/preprocess/wan.py && -f $repo/download_models.py ]] ||

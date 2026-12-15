@@ -1,6 +1,6 @@
 # SparseCam4D — Preprocessing
 
-**For your own videos, use the [T4 Wan2.2 5B quick start](../README.md#train-from-videos-ubuntu-one-tesla-t4)**
+**For your own videos, use the [Dual T4 Wan2.2 5B quick start](../README.md#train-from-videos-ubuntu-one-tesla-t4)**
 for a single scene or a folder of scenes.
 For the bundled `cookie_03_toy` scene, the [Kaggle cell](../README.md#kaggle-notebooks-cookie-toy-on-one-or-two-t4s)
 calibrates the fixed rig once at timestamp 0. Two visible T4s then split
