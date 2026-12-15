@@ -158,7 +158,6 @@ class VideoTests(unittest.TestCase):
                 final = output / "model/chkpnt30000.pth"
                 final.write_bytes(b"fixture")
                 final.with_suffix(".sha256").write_text(f"{digest} 30000 {run.sha256(final)}\n")
-                (output / "model" / run.PREVIEW).write_bytes(b"fixture")
             else:
                 stages.append((cmd[-1], cmd[3]))
 
@@ -179,6 +178,7 @@ class VideoTests(unittest.TestCase):
                                   for stage in ("project", "refine", "train")])
         for folder in folders:
             output = self.scene / folder.name
+            self.assertFalse(list((output / "model").glob("*.mp4")))
             capture = json.loads((output / "capture.json").read_text())
             self.assertEqual(capture["videos"], [str(p) for p in sorted(folder.iterdir())])
             self.assertEqual((capture["frames"], capture["views_per_gap"]), (3, 1))

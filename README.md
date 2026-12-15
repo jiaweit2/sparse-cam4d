@@ -38,7 +38,7 @@ before **both** commands. Rerun the same command after an interruption:
 it resumes `.part` files where supported and verifies SHA-256 before reuse.
 If verification fails, move the indicated file aside and rerun. A complete
 model cache needs no model downloads, though training still needs the code,
-dependencies and toolkit. An older `main` checkout cannot use this workflow.
+dependencies and toolkit. This fork's `main` uses Wan2.2 TI2V-5B and the four-step LoRA.
 
 ## Train from videos (Ubuntu, one RTX 4090)
 
@@ -60,9 +60,8 @@ branch. It does not switch to `main`.
 bash launch.sh ~/4DGS
 ```
 
-**Without a checkout:** only use the following training command **after
-the 5B + LoRA workflow is published on `main`**. It always fetches `main`,
-not the branch or the standalone model downloader:
+**Without a checkout:** this command fetches `main` and runs the same
+single-GPU workflow:
 
 ```bash
 (f=$(mktemp) && trap 'rm -f "$f"' EXIT && curl -fsSL https://raw.githubusercontent.com/jiaweit2/sparse-cam4d/main/launch.sh -o "$f" && bash "$f" ~/4DGS)
@@ -86,21 +85,11 @@ weights, not the trained scenes. It stops on the first error, never edits the
 recordings and refuses existing scene outputs unless you pass `--resume`. To use
 a fresh results parent, append a second path, e.g. `bash launch.sh ~/4DGS ~/new-results`.
 
-### Watch at 15k and resume after an interruption
+### Checkpoints and resume
 
-At **15,000 iterations** the trainer saves the model, then renders every timestamp
-through the middle real camera's optimized pose at the recording frame rate.
-It uses the **current 4D Gaussians**, not the input clips or Wan images. Training
-pauses for this export in the same GPU process and continues toward 30k once
-the log says `Playback ready`. Open or copy the H.264 MP4 immediately:
-
-```text
-~/4DGS-results/pp_02_back_to_mat/model/preview15000.mp4
-```
-
-For other scenes substitute the folder name. The preview is a fixed-view
-progress check, not a free-viewpoint viewer. Odd dimensions are padded by
-one pixel for player compatibility. Only the finished MP4 is published.
+Training saves model checkpoints **without rendering or encoding video**.
+This includes the 15k milestone, resuming from it and finishing at 30k.
+The separate [render.py](render.py) remains a manual tool.
 
 To continue, rerun the same command with **`--resume` last**:
 
@@ -122,8 +111,7 @@ the trainer writes `recovery-<step>.pth`, keeping the newest two rolling saves.
 Allow space for these files and a temporary checkpoint. Keep the `.sha256` files:
 the launcher skips incomplete or corrupt saves and picks the newest verified
 one. It restores the optimizer, distortion fields, poses, sampler and random
-states, then continues on the next iteration. If export failed at 15k, resume
-retries playback from 15k before advancing. Before the first save, training
+states, then continues on the next iteration. Before the first save, training
 starts at step 1. If checkpoints exist but none validate, the launcher stops
 rather than silently restarting. Legacy runs without recovery metadata require
 a fresh output path; GPU kernels need not reproduce bit-identical results.
@@ -230,11 +218,19 @@ More frames also increase training memory and disk use.
 4. Write `capture.json`, `images/`, `preprocess/time_*/diffusion/`,
    `sfm_transforms_extend.json` and `train.yaml` under the scene directory.
    Run `train.py` with pose optimization and real/generated supervision.
-   The trainer caches up to 2.25 GiB of decoded RGB bytes in one process,
-   enough for five real and four virtual views at 832×480 for 210 frames.
-   Additional images are read on demand, not dropped. Once densification
-   stops (iteration 15,000 or the 600,000-point limit), the trainer skips its
-   extra gradient pass but continues normal backpropagation.
+   With enough free VRAM, the trainer processes the full Gaussian cloud and
+   caches up to 2.25 GiB of real and generated RGB bytes on the GPU. Hits
+   skip decoding and host transfers. As the cloud grows or memory tightens,
+   it shrinks or releases this cache and can recompute distortion activations
+   in chunks. The CPU image cache is limited to 2.25 GiB; other images are
+   read on demand. These estimates do not guarantee a fit or reduce the
+   resolution, number of frames, points or training steps.
+   During densification the trainer reuses real-view RGB gradients from
+   normal backpropagation. It computes grid smoothness once per batch with
+   the same weight per generated view and reuses it once the grids freeze.
+   The log reports steps/s, PyTorch peak
+   allocated and reserved VRAM, and cache hits over 50-step windows after
+   warmup and periodically during training.
    VGGT, Wan and training run in separate processes. This workflow skips
    optional depth/flow losses, RoMa and held-out benchmark evaluation.
    Training logs and optimized poses are under `model/log/` and `model/pose/`.

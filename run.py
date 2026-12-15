@@ -11,7 +11,7 @@ from tempfile import TemporaryDirectory
 
 from download_models import LORA_REPO, LORA_REVISION, VGGT_REVISION, WAN_REPO, WAN_REVISION, WEIGHTS
 from preprocess.runtime import CAPTURE_SIZE, ROOT, RUNTIME, TRAIN_ITERATIONS, ensure_python, prepare_runtime
-from utils.checkpoints import (EXTRACTED, PREPARED, PROJECTED, PREVIEW, checkpoint_path, finish_stage,
+from utils.checkpoints import (EXTRACTED, PREPARED, PROJECTED, checkpoint_path, finish_stage,
                                latest_checkpoint, sha256, stage_digest)
 
 
@@ -244,10 +244,7 @@ def train_scene(output, start="project", checkpoint=None):
     final = checkpoint_path(model, TRAIN_ITERATIONS)
     if not final.is_file() or latest_checkpoint(model, (output / PREPARED).read_text().strip()) != final:
         raise RuntimeError(f"Training exited without the final checkpoint: {final}")
-    if not (model / PREVIEW).is_file() or not (model / PREVIEW).stat().st_size:
-        raise RuntimeError(f"Training exited without 15k playback: {model / PREVIEW}")
     print(f"Trained 4DGS: {final}")
-    print(f"15k playback: {model / PREVIEW}")
 
 
 def main():

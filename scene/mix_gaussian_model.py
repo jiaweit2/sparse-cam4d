@@ -745,10 +745,12 @@ class MixGaussianModel:
             self.t_gradient_accum[update_filter] += avg_t_grad[update_filter]
 
     def add_densification_stats_grad(self, viewspace_point_grad, update_filter, avg_t_grad=None, denom=1):
-        self.xyz_gradient_accum[update_filter] += viewspace_point_grad[update_filter]
-        self.denom[update_filter] += denom # fix denomination bug in batch mode
+        # Boolean indexing materializes variable-length indices and synchronizes CUDA.
+        visible = update_filter[:, None]
+        self.xyz_gradient_accum.add_(viewspace_point_grad.masked_fill(~visible, 0))
+        self.denom.add_(visible, alpha=denom)
         if self.gaussian_dim == 4:
-            self.t_gradient_accum[update_filter] += avg_t_grad[update_filter]
+            self.t_gradient_accum.add_(avg_t_grad.masked_fill(~visible, 0))
 
     # #-------------------------- Distortion Field ---------------------------# #
     def compute_plane_smoothness(self, t, mode='l2'):
@@ -828,33 +830,36 @@ class MixGaussianModel:
         # l1_reg = self._l1_regulation()
         # regulation = plane_tv_weight * plane_reg + time_smoothness_weight * time_reg + l1_time_planes_weight * l1_reg
 
-        regulation = torch.tensor(0.0, device='cuda')
+        regulation = self._xyz.new_zeros(())
+        checks = {}
         if time_smoothness_weight > 0:
             time_reg = self._time_regulation()
             time_smoothness = time_smoothness_weight * time_reg
             regulation += time_smoothness
-            if torch.isnan(time_reg):
-                logger.warning("time reg loss is nan")
+            checks["time"] = time_reg
         else:
-            time_smoothness = torch.tensor(0.0, device='cuda')
+            time_smoothness = regulation.new_zeros(())
 
         if l1_time_planes_weight > 0:
             l1_reg = self._l1_regulation()
             l1_time_planes = l1_time_planes_weight * l1_reg
             regulation += l1_time_planes
-            if torch.isnan(l1_reg):
-                logger.warning("l1 time plane reg loss is nan")
+            checks["l1 time plane"] = l1_reg
         else:
-            l1_time_planes = torch.tensor(0.0, device='cuda')
+            l1_time_planes = regulation.new_zeros(())
 
         if plane_tv_weight > 0:
             plane_reg = self._plane_regulation()
             plane_tv = plane_tv_weight * plane_reg
             regulation += plane_tv
-            if torch.isnan(plane_reg):
-                logger.warning("plane reg loss is nan")
+            checks["plane"] = plane_reg
         else:
-            plane_tv = torch.tensor(0.0, device='cuda')
+            plane_tv = regulation.new_zeros(())
 
+        if checks:
+            invalid = torch.isnan(torch.stack([value.detach() for value in checks.values()])).tolist()
+            for name, bad in zip(checks, invalid):
+                if bad:
+                    logger.warning(f"{name} reg loss is nan")
         return regulation, (time_smoothness, l1_time_planes, plane_tv)
     # #-----------------------------------------------------------------------# #

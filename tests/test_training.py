@@ -12,10 +12,97 @@ from PIL import Image
 import torch
 
 from arguments import ModelHiddenParams, ModelParams, OptimizationParams, PipelineParams
-from utils.data_utils import SharedCameraDataset
+from utils.data_utils import DeviceImageCache, SharedCameraDataset
+from utils.video_training import adjust_training_memory, training_memory_plan
 
 
 class TrainingTests(unittest.TestCase):
+    def test_full_and_recomputed_distortion_match_original_encodings_and_gradients(self):
+        with patch.dict(sys.modules, {"simple_knn._C": Mock()}):
+            from scene.deformation import deform_network, poc_fre
+
+        parser = ArgumentParser()
+        ModelHiddenParams(parser)
+        args = parser.parse_args([])
+        args.net_width, args.multires, args.apply_film_modulate = 8, [1, 2], True
+        args.kplanes_config.update(input_coordinate_dim=5, output_coordinate_dim=2, resolution=[4, 4, 4, 4, 3])
+        model = deform_network(args)
+        inputs = [torch.rand(7, channels, requires_grad=True) for channels in (3, 3, 4, 1)]
+        params = [p for p in model.parameters() if p.requires_grad]
+        time = torch.rand(1, 2)
+
+        def results(outputs):
+            loss = sum(x.square().sum() for x in outputs if x is not None)
+            return outputs, torch.autograd.grad(loss, inputs + params, allow_unused=True)
+
+        encoded = [poc_fre(value, frequencies) for value, frequencies in zip(
+            inputs, (model.pos_poc, model.rotation_scaling_poc, model.rotation_scaling_poc))]
+        reference = results(model.deformation_net(*encoded, inputs[-1], None, None, time.repeat(7, 1)))
+        film = model.deformation_net.film_layer
+        for chunk, sizes in ((0, [7]), (3, [3, 3, 1])):
+            model.chunk_size = chunk
+            with (patch.object(model, "forward_dynamic", wraps=model.forward_dynamic) as forward,
+                  patch.object(film, "forward", wraps=film.forward) as conditioning):
+                actual = results(model(*inputs, None, time.expand(7, -1)))
+            calls = [len(c.args[0]) for c in forward.call_args_list]
+            self.assertEqual(calls[:len(sizes)], sizes)
+            self.assertEqual(sorted(calls[len(sizes):]), sorted(sizes) if chunk else [])
+            self.assertTrue(all(len(c.args[0]) == 1 for c in conditioning.call_args_list))
+            torch.testing.assert_close(actual, reference, rtol=1e-5, atol=1e-5)
+
+    def test_device_hits_skip_decode_and_upload_and_preserve_alpha_and_batch_order(self):
+        with TemporaryDirectory() as tmp:
+            cameras = []
+            for i, channels in enumerate((3, 3, 4)):
+                path = Path(tmp) / f"{i}.png"
+                pixels = np.arange(16 * 16 * channels, dtype=np.uint8).reshape(16, 16, channels) + i
+                Image.fromarray(pixels).save(path)
+                cameras.append(SimpleNamespace(image_path=path, meta_only=True, is_true_image=i == 0,
+                                               resolution=(16, 16), image_width=16, image_height=16))
+            data = SharedCameraDataset(cameras, True, None, None, cache_activate=False, rgb_cache_mib=1)
+            expected = [data[i] for i in range(3)]
+            cache = data.device_cache = DeviceImageCache("cpu")
+            cache.resize(16 * 16 * (3 + 3 + 4 * 4))
+            batches = iter(torch.utils.data.DataLoader(data, batch_size=3, collate_fn=list, sampler=[0, 1, 2, 2, 1, 0]))
+            first = next(batches)
+            with (patch.object(data, "load_image", side_effect=AssertionError("CPU cache accessed on hit")),
+                  patch.object(torch.Tensor, "to", side_effect=AssertionError("unexpected upload"))):
+                second = next(batches)
+            for batch, order in ((first, (0, 1, 2)), (second, (2, 1, 0))):
+                for (image, view, mask), i in zip(batch, order):
+                    self.assertIs(view, cameras[i])
+                    torch.testing.assert_close((image, mask), (expected[i][0], expected[i][2]), rtol=0, atol=0)
+            self.assertEqual((cache.hits, cache.misses, cache.used), (3, 3, cache.limit))
+            self.assertFalse(data.rgb_cache)
+            cache.resize(16 * 16 * 3)
+            self.assertEqual(cache.used, cache.limit)
+            data[1]
+            self.assertEqual(cache.used, cache.limit)
+            self.assertEqual(len(data.rgb_cache), 1)
+            cache.resize(0)
+            self.assertFalse(cache.entries)
+            torch.testing.assert_close(data[0][0], expected[0][0], rtol=0, atol=0)
+            with patch.object(Image, "open", side_effect=AssertionError("host fallback missed")):
+                torch.testing.assert_close(data[1][0], expected[1][0], rtol=0, atol=0)
+
+    def test_full_cloud_has_a_cache_and_memory_pressure_evicts_before_recomputation(self):
+        gib = 1024**3
+        cache = DeviceImageCache("cpu")
+        fields = [SimpleNamespace(chunk_size=0) for _ in range(2)]
+        model = SimpleNamespace(get_xyz=range(600_000), _distortion_list=fields)
+        with (patch.object(torch.cuda, "mem_get_info", side_effect=[(18 * gib, 24 * gib), (9 * gib, 24 * gib),
+                                                                  (6 * gib, 24 * gib), (18 * gib, 24 * gib)]),
+              patch.object(torch.cuda, "memory_reserved", return_value=3 * gib),
+              patch.object(torch.cuda, "memory_allocated", return_value=2 * gib)):
+            for chunk, limit in ((0, 2304 * 1024**2), (262144, 0), (131072, 0), (0, 2304 * 1024**2)):
+                adjust_training_memory(model, cache)
+                self.assertEqual(cache.limit, limit)
+                self.assertTrue(all(f.chunk_size == chunk for f in fields))
+        self.assertEqual(training_memory_plan(1_200_000, 13 * gib), (131072, 0))
+        chunk, reduced = training_memory_plan(600_000, 12 * gib)
+        self.assertEqual(chunk, 0)
+        self.assertTrue(0 < reduced < cache.limit)
+
     def test_compact_cache_covers_both_kinds_of_views_with_a_hard_byte_limit(self):
         with TemporaryDirectory() as tmp:
             cameras = []
