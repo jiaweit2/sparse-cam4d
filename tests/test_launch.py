@@ -62,6 +62,9 @@ class LauncherTests(unittest.TestCase):
         result = self.launch(results)
         self.assertEqual(json.loads(result.stdout.splitlines()[-1]),
                          [str(self.videos), "--batch", "--output", results])
+        resumed = self.launch(results, "--resume")
+        self.assertEqual(json.loads(resumed.stdout.splitlines()[-1]),
+                         [str(self.videos), "--batch", "--output", results, "--resume"])
         self.assertFalse(self.clone.exists())
 
     def test_reject_obsolete_controls_and_incompatible_remote(self):
@@ -80,6 +83,8 @@ class LauncherTests(unittest.TestCase):
                       result.stdout)
         self.assertEqual(json.loads(result.stdout.splitlines()[-1]),
                          [str(self.videos), "--batch", "--output", str(self.home / "4DGS-results")])
+        self.assertEqual(json.loads(self.launch("--resume").stdout.splitlines()[-1]),
+                         [str(self.videos), "--batch", "--output", str(self.home / "4DGS-results"), "--resume"])
         (self.source / "run.py").write_text("print('updated')\n")
         self.git("commit", "-am", "update")
         result = self.launch()

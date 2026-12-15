@@ -7,10 +7,17 @@ stop() {
     exit 1
 }
 
-usage="Usage: bash launch.sh VIDEO_DIRECTORY [RESULTS_DIRECTORY]"
-[[ $# -ge 1 && $# -le 2 && ${2:-} != --* ]] || stop "$usage"
+usage="Usage: bash launch.sh VIDEO_DIRECTORY [RESULTS_DIRECTORY] [--resume]"
+[[ $# -ge 1 ]] || stop "$usage"
 [[ -d $1 ]] || stop "Not a video directory: $1"
 videos=$1
+shift
+results=${HOME}/4DGS-results
+if [[ $# -gt 0 && $1 != --* ]]; then
+    results=$1
+    shift
+fi
+[[ $# == 0 || ( $# == 1 && $1 == --resume ) ]] || stop "$usage"
 [[ $(uname -sm) == "Linux x86_64" ]] || stop "Training requires x86-64 Ubuntu with an NVIDIA GPU."
 
 # Prefer distro tools over an activated provider environment. Keep the driver on PATH.
@@ -20,7 +27,6 @@ export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
 input=$(realpath "$videos")
 home=$(realpath "$HOME")
 repo="$home/.sparsecam4d-launcher-wan22-5b"
-results=${2:-"$home/4DGS-results"}
 url=https://github.com/jiaweit2/sparse-cam4d.git
 command -v nvidia-smi >/dev/null && nvidia-smi -L | grep -q '^GPU ' ||
     stop "No NVIDIA GPU visible to nvidia-smi. Check the host driver and GPU access (CUDA 12.4)."
@@ -51,7 +57,7 @@ if [[ -e $here/.git && $(basename "${BASH_SOURCE[0]}") == launch.sh ]]; then
         stop "Incomplete Wan2.2 5B + LoRA checkout at $here."
     exec 9< "$here"
     flock -n 9 || stop "Unable to lock $here. Check for another active launcher."
-    exec /usr/bin/python3 "$here/run.py" "$input" --batch --output "$results"
+    exec /usr/bin/python3 "$here/run.py" "$input" --batch --output "$results" "$@"
 fi
 
 [[ $repo != *" "* ]] || stop "The CUDA build requires a home directory without spaces."
@@ -84,4 +90,4 @@ fi
 
 [[ -f $repo/preprocess/wan.py && -f $repo/download_models.py ]] ||
     stop "The managed clone does not contain the Wan2.2 5B + LoRA workflow."
-exec /usr/bin/python3 "$repo/run.py" "$input" --batch --output "$results"
+exec /usr/bin/python3 "$repo/run.py" "$input" --batch --output "$results" "$@"

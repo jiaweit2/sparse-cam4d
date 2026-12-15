@@ -83,8 +83,50 @@ The launcher checks and extracts **all frames of all scenes** before loading
 the models, then calibrates, generates views and trains each scene in folder
 name order for **30,000 iterations**. It shares the environment and pretrained
 weights, not the trained scenes. It stops on the first error, never edits the
-recordings and refuses existing scene outputs, including partial runs. To use
+recordings and refuses existing scene outputs unless you pass `--resume`. To use
 a fresh results parent, append a second path, e.g. `bash launch.sh ~/4DGS ~/new-results`.
+
+### Watch at 15k and resume after an interruption
+
+At **15,000 iterations** the trainer saves the model, then renders every timestamp
+through the middle real camera's optimized pose at the recording frame rate.
+It uses the **current 4D Gaussians**, not the input clips or Wan images. Training
+pauses for this export in the same GPU process and continues toward 30k once
+the log says `Playback ready`. Open or copy the H.264 MP4 immediately:
+
+```text
+~/4DGS-results/pp_02_back_to_mat/model/preview15000.mp4
+```
+
+For other scenes substitute the folder name. The preview is a fixed-view
+progress check, not a free-viewpoint viewer. Odd dimensions are padded by
+one pixel for player compatibility. Only the finished MP4 is published.
+
+To continue, rerun the same command with **`--resume` last**:
+
+```bash
+bash launch.sh 4DGS/pp_02_back_to_mat --resume
+```
+
+For a batch with a custom results parent, use `bash launch.sh ~/4DGS ~/new-results --resume`.
+Keep the original paths, recordings, options, and complete scene folders on persistent
+disk. The launcher checks the recording and prepared data hashes, skips completed
+scenes and finished preprocessing stages, and starts any remaining scenes in the
+batch. An interrupted projection or Wan stage restarts **that stage**, not an
+individual window. If all remaining scenes are ready to train, no Wan or VGGT
+weights are needed. If nothing was extracted yet, use the original fresh command.
+
+Under each scene's `model/`, **`chkpnt7000.pth`, `chkpnt15000.pth` and
+`chkpnt30000.pth`** are permanent milestones. Every other 1,000 iterations
+the trainer writes `recovery-<step>.pth`, keeping the newest two rolling saves.
+Allow space for these files and a temporary checkpoint. Keep the `.sha256` files:
+the launcher skips incomplete or corrupt saves and picks the newest verified
+one. It restores the optimizer, distortion fields, poses, sampler and random
+states, then continues on the next iteration. If export failed at 15k, resume
+retries playback from 15k before advancing. Before the first save, training
+starts at step 1. If checkpoints exist but none validate, the launcher stops
+rather than silently restarting. Legacy runs without recovery metadata require
+a fresh output path; GPU kernels need not reproduce bit-identical results.
 
 **Host requirements.** Use x86-64 Ubuntu 22.04 or 24.04 with a working
 NVIDIA driver for CUDA 12.4 (550.54.15 or newer recommended), Bash, curl, HTTPS access
@@ -152,6 +194,8 @@ From a writable Git clone with the host prerequisites already installed,
 sets the **exact** new scene path. Add `--batch` to accept either layout
 and treat `--output` as the **parent** of the scene directories instead.
 `--check-input` performs only the CPU decode/timing check, with no model downloads.
+For recovery, repeat your training command with `--resume`, including the original
+`--frames`, `--views-per-gap` and output options if used.
 Quote video and results paths with spaces.
 
 By default the wrapper processes **all frames**, with `--views-per-gap 1`.
@@ -195,7 +239,7 @@ More frames also increase training memory and disk use.
    optional depth/flow losses, RoMa and held-out benchmark evaluation.
    Training logs and optimized poses are under `model/log/` and `model/pose/`.
 
-On failure, fix the reported host, input or model error. To retry just one
+On failure, fix the reported error before resuming. To **start over** on just one
 scene, pass its folder and a new results parent to the launcher. The environment
 and model cache are independent of the scene.
 

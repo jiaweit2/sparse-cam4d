@@ -131,8 +131,10 @@ def generate_dataloader(dataset, scene, gaussians, batch_size, train_target_time
         sampler = None
         logger.info(f"No Sampler inited")
     workers = dataset.loader_workers if dataset.dataloader else 0
+    # Recreating an iterator mid-epoch must not draw a worker seed from the training RNG.
+    generator = torch.Generator() if dataset.video_recovery else None
     training_dataloader = DataLoader(training_dataset, batch_size=batch_size, collate_fn=lambda x: x, drop_last=True, sampler=sampler,
-                                     num_workers=workers, pin_memory=True, prefetch_factor=workers or None)
+                                     num_workers=workers, pin_memory=True, prefetch_factor=workers or None, generator=generator)
     logger.info(f"DataLoader create, len = {len(training_dataloader)}, batch size = {batch_size}")
 
     return training_dataset, testing_dataset, training_dataloader, sampler
@@ -166,9 +168,11 @@ class EpochAwareStratifiedSampler(torch.utils.data.Sampler):
             self.real_bins[t_bin].append(idx)
 
         self.epoch = 0
+        self.offset = 0
 
-    def set_epoch(self, epoch):
+    def set_epoch(self, epoch, offset=0):
         self.epoch = epoch
+        self.offset = offset
 
     def __len__(self):
         return self.pseudo_per_epoch * 2 if self.repeat_real else self.pseudo_per_epoch + len(self.real_idxs)
@@ -200,4 +204,4 @@ class EpochAwareStratifiedSampler(torch.utils.data.Sampler):
 
         full_batch = pseudo_sampled + real_sampled
         rng.shuffle(full_batch)
-        return iter(full_batch)
+        return iter(full_batch[self.offset:])

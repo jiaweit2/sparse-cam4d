@@ -1,6 +1,7 @@
 """One-command fixed-rig video input for SparseCam4D."""
 import argparse
 from contextlib import ExitStack
+import fcntl
 from itertools import islice, zip_longest
 import json
 from pathlib import Path
@@ -8,8 +9,10 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-from download_models import LORA_REPO, LORA_REVISION, WAN_REPO, WAN_REVISION, WEIGHTS
+from download_models import LORA_REPO, LORA_REVISION, VGGT_REVISION, WAN_REPO, WAN_REVISION, WEIGHTS
 from preprocess.runtime import CAPTURE_SIZE, ROOT, RUNTIME, TRAIN_ITERATIONS, ensure_python, prepare_runtime
+from utils.checkpoints import (EXTRACTED, PREPARED, PROJECTED, PREVIEW, checkpoint_path, finish_stage,
+                               latest_checkpoint, sha256, stage_digest)
 
 
 VIDEO_TYPES = {".mp4", ".mov", ".mkv", ".avi", ".m4v", ".webm"}
@@ -107,6 +110,43 @@ def decode(videos, limit, destination=None):
     return {"videos": [str(p) for p in videos], "frames": count, "fps": str(rate), "size": size}
 
 
+def lock_scene(stack, scene):
+    if (scene / "capture.json").is_symlink():
+        raise ValueError(f"Refusing linked capture manifest: {scene}")
+    handle = stack.enter_context((scene / "capture.json").open("rb"))
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError as error:
+        raise ValueError(f"Another launcher is using {scene}") from error
+
+
+def resume_scene(output, expected):
+    """Validate before running any subprocess or changing an existing scene."""
+    for path in output.rglob("*"):
+        if path.is_symlink() or (path.is_file() and path.stat().st_nlink != 1):
+            raise ValueError(f"Refusing linked files in a resumed scene: {path}")
+    capture = json.loads((output / "capture.json").read_text())
+    if not isinstance(capture, dict) or any(capture.get(k) != value for k, value in expected.items()):
+        raise ValueError(f"Recordings, paths or settings changed for {output}; use a fresh --output path")
+    model = output / "model"
+    for marker, next_stage in ((PREPARED, "train"), (PROJECTED, "refine"), (EXTRACTED, "project")):
+        if not (output / marker).is_file():
+            continue
+        if marker != PREPARED and model.exists():
+            raise ValueError(f"Missing prepared scene record in {output}; will not overwrite training data")
+        digest = stage_digest(output, marker)
+        if (output / marker).read_text().strip() != digest:
+            raise ValueError(f"Changed or corrupt scene files in {output} ({marker}); use a fresh --output path")
+        if marker != PREPARED:
+            return next_stage, None
+        checkpoint = latest_checkpoint(model, digest)
+        if checkpoint == checkpoint_path(model, TRAIN_ITERATIONS):
+            print(f"Already trained: {checkpoint}", flush=True)
+            return "done", checkpoint
+        return next_stage, checkpoint
+    raise ValueError(f"Not a resumable SparseCam4D video scene: {output}")
+
+
 def run(args):
     directory = args.videos.resolve()
     for cache in (RUNTIME, WEIGHTS):
@@ -116,7 +156,10 @@ def run(args):
         parent = (args.output or ROOT / "output").resolve()
         targets = [(folder, parent / folder.name) for folder in scene_directories(directory)]
     else:
-        output = (args.output or ROOT / "output" / directory.name).resolve()
+        output = args.output or ROOT / "output" / directory.name
+        if output.is_symlink() and not args.check_input:
+            raise ValueError(f"Refusing linked output: {output}")
+        output = output.resolve()
         parent = output.parent
         targets = [(directory, output)]
 
@@ -125,8 +168,10 @@ def run(args):
         if not args.check_input:
             if directory == output or directory in output.parents or output in directory.parents:
                 raise ValueError("Use a separate output directory outside the recordings")
-            if output.exists() or output.is_symlink():
+            if output.is_symlink() or (output.exists() and not args.resume):
                 raise ValueError(f"{output} already exists; choose a fresh --output path")
+            if output.exists() and not (output / "capture.json").is_file():
+                raise ValueError(f"Not a resumable SparseCam4D video scene: {output}")
             for cache in (RUNTIME, WEIGHTS):
                 if output == cache or cache in output.parents or output in cache.parents:
                     raise ValueError(f"Keep outputs separate from the runtime and models at {cache}")
@@ -134,6 +179,8 @@ def run(args):
                 raise ValueError("Choose an output path without OmegaConf interpolation syntax (${)")
         scenes.append((output, discover(folder)))
 
+    if args.resume and not any(output.exists() for output, _ in scenes):
+        raise ValueError("No scene to resume at this output path; omit --resume to start a fresh run")
     ensure_python(args.check_input)
     if args.check_input:
         for _, videos in scenes:
@@ -143,40 +190,64 @@ def run(args):
 
     # Validate all cameras before model downloads or GPU work, decoding each video only once.
     parent.mkdir(parents=True, exist_ok=True)
-    with TemporaryDirectory(dir=parent, prefix=".extract-") as tmp:
+    with ExitStack() as stack, TemporaryDirectory(dir=parent, prefix=".extract-") as tmp:
         staged = []
         for i, (output, videos) in enumerate(scenes):
-            images = Path(tmp) / str(i)
-            images.mkdir()
-            manifest = decode(videos, args.frames, images)
-            manifest.update(views_per_gap=args.views_per_gap, model=WAN_REPO, revision=WAN_REVISION,
-                            lora=LORA_REPO, lora_revision=LORA_REVISION)
-            staged.append((output, images, manifest))
+            expected = dict(video_format=1, output=str(output), videos=[str(p) for p in videos],
+                            sha256=[sha256(p) for p in videos], frame_limit=args.frames,
+                            views_per_gap=args.views_per_gap, model=WAN_REPO, revision=WAN_REVISION,
+                            lora=LORA_REPO, lora_revision=LORA_REVISION, vggt_revision=VGGT_REVISION)
+            if args.resume and output.exists():
+                lock_scene(stack, output)
+                stage, checkpoint = resume_scene(output, expected)
+                if stage != "done":
+                    staged.append((output, None, stage, checkpoint))
+                continue
+            scene = Path(tmp) / str(i)
+            (scene / "images").mkdir(parents=True)
+            manifest = decode(videos, args.frames, scene / "images")
+            manifest.update(expected)
+            (scene / "capture.json").write_text(json.dumps(manifest, indent=2))
+            finish_stage(scene, EXTRACTED)
+            lock_scene(stack, scene)
+            staged.append((output, scene, "project", None))
 
+        if not staged:
+            return
         print("Experimental: calibrated projections with Wan2.2 5B + four-step NonAR DMD LoRA. "
               "Generated pixels are not measurements.", flush=True)
-        prepare_runtime()
-        for i, (output, images, manifest) in enumerate(staged, 1):
-            num_targets = (len(manifest["videos"]) - 1) * args.views_per_gap
-            print(f"[{i}/{len(staged)}] {output}: {num_targets} virtual cameras, "
-                  f"{manifest['frames']} synchronized frames each.", flush=True)
-            output.mkdir()
-            images.rename(output / "images")
-            (output / "capture.json").write_text(json.dumps(manifest, indent=2))
-            train_scene(output)
+        if all(stage == "train" for _, _, stage, _ in staged):
+            prepare_runtime(training_only=True)
+        else:
+            prepare_runtime()
+        # Publish all validated extractions before the first long-running scene.
+        for output, scene, _, _ in staged:
+            if scene is not None:
+                scene.rename(output)
+        for i, (output, _, stage, checkpoint) in enumerate(staged, 1):
+            print(f"[{i}/{len(staged)}] {output}: starting {stage}", flush=True)
+            train_scene(output, stage, checkpoint)
 
 
-def train_scene(output):
+def train_scene(output, start="project", checkpoint=None):
     # Independent CUDA processes release all model allocations between stages.
-    for stage in ("project", "refine"):
+    stages = ("project", "refine", "train")
+    for stage in stages[stages.index(start):-1]:
         subprocess.run([sys.executable, "-m", "preprocess.views", stage, output],
                        cwd=ROOT, check=True)
-    subprocess.run([sys.executable, "train.py", "--config", output / "train.yaml"],
-                   cwd=ROOT, check=True)
-    checkpoint = output / "model" / f"chkpnt{TRAIN_ITERATIONS}.pth"
-    if not checkpoint.is_file() or not checkpoint.stat().st_size:
-        raise RuntimeError(f"Training exited without the final checkpoint: {checkpoint}")
-    print(f"Trained 4DGS: {checkpoint}")
+    command = [sys.executable, "train.py", "--config", output / "train.yaml"]
+    if checkpoint is not None:
+        print(f"Resuming from {checkpoint}", flush=True)
+        command.extend(["--start_checkpoint", checkpoint])
+    subprocess.run(command, cwd=ROOT, check=True)
+    model = output / "model"
+    final = checkpoint_path(model, TRAIN_ITERATIONS)
+    if not final.is_file() or latest_checkpoint(model, (output / PREPARED).read_text().strip()) != final:
+        raise RuntimeError(f"Training exited without the final checkpoint: {final}")
+    if not (model / PREVIEW).is_file() or not (model / PREVIEW).stat().st_size:
+        raise RuntimeError(f"Training exited without 15k playback: {model / PREVIEW}")
+    print(f"Trained 4DGS: {final}")
+    print(f"15k playback: {model / PREVIEW}")
 
 
 def main():
@@ -186,9 +257,12 @@ def main():
     parser.add_argument("--output", type=Path, help="New scene directory, or results parent with --batch "
                         "(default: output/<video directory> per scene)")
     parser.add_argument("--check-input", action="store_true", help="CPU-only decode and timing check; no scene or models")
+    parser.add_argument("--resume", action="store_true", help="Reuse matching completed stages and resume the latest valid checkpoint")
     parser.add_argument("--frames", type=int, help="Use this many frames from the start (default: all)")
     parser.add_argument("--views-per-gap", type=int, default=1, help="Virtual cameras between adjacent cameras")
     args = parser.parse_args()
+    if args.check_input and args.resume:
+        parser.error("--check-input and --resume are mutually exclusive")
     if args.frames is not None and args.frames < 2:
         parser.error("--frames must be at least 2")
     if args.views_per_gap < 1:
@@ -198,7 +272,7 @@ def main():
     except subprocess.CalledProcessError as error:
         if error.returncode == -9:
             sys.exit(f"SparseCam4D process killed: {error}. Check host/container memory limits and OOM logs; "
-                     "free host RAM before retrying with a new results directory.")
+                     "free host RAM before retrying with --resume.")
         sys.exit(f"SparseCam4D stopped: {error}")
     except (OSError, ValueError, RuntimeError) as error:
         sys.exit(f"SparseCam4D stopped: {error}")

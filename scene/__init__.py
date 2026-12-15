@@ -10,7 +10,7 @@
 #
 
 import os
-import torch
+from pathlib import Path
 import random
 import json
 from scene.dataset_readers import sceneLoadTypeCallbacks, storePly
@@ -18,6 +18,7 @@ from scene.mix_gaussian_model import MixGaussianModel
 from arguments import ModelParams
 from utils.camera_utils import cameraList_from_camInfos, camera_to_JSON
 from utils.data_utils import SharedCameraDataset
+from utils.checkpoints import checkpoint_path, save_checkpoint
 from scene.differentiable_cameras import DifferentiableCameras
 from loguru import logger
 from multiprocessing import Manager, Lock
@@ -116,8 +117,15 @@ class Scene:
 
         logger.info(f"SharedCameraDataset created. Training Dataset: {len(self.train_camera_dataset)} views; Testing Dataset: {len(self.test_camera_dataset)} views")
 
-    def save(self, gaussians:MixGaussianModel, iteration):
-        torch.save((gaussians.capture(), iteration), self.model_path + "/chkpnt" + str(iteration) + ".pth")
+    def save(self, gaussians:MixGaussianModel, iteration, continuation=None):
+        model = Path(self.model_path)
+        if continuation is None:
+            path = model / f"chkpnt{iteration}.pth"
+            save_checkpoint(path, gaussians.capture(), iteration)
+        else:
+            path = checkpoint_path(model, iteration)
+            save_checkpoint(path, gaussians.capture(continuation), iteration, continuation["scene"])
+        logger.info(f"[ITER {iteration}] Saved {path}")
 
     def getTrainCameras(self, scale=1.0, target_time=None):
         if target_time is None or target_time == self.target_time_train:

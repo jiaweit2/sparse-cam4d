@@ -72,6 +72,14 @@ class VideoTests(unittest.TestCase):
             with self.subTest(path=path), patch.object(sys, "argv", ["run.py", str(self.videos), "--output", str(path)]):
                 with self.assertRaisesRegex(SystemExit, "separate output|already exists"):
                     run.main()
+        args = ["run.py", str(self.videos), "--output", str(self.scene), "--resume"]
+        with patch.object(sys, "argv", args), patch.object(run, "ensure_python") as ensure:
+            with self.assertRaisesRegex(SystemExit, "Not a resumable"):
+                run.main()
+            self.scene.rmdir()
+            with self.assertRaisesRegex(SystemExit, "No scene to resume"):
+                run.main()
+            ensure.assert_not_called()
 
     def test_killed_stage_points_to_host_memory_diagnostics(self):
         killed = subprocess.CalledProcessError(-9, ["python", "-m", "preprocess.views", "refine"])
@@ -96,7 +104,7 @@ class VideoTests(unittest.TestCase):
         with (patch.object(sys, "argv", args), patch.object(run, "ensure_python"),
               patch.object(run, "prepare_runtime"), patch.object(run, "train_scene") as train):
             run.main()
-            train.assert_called_once_with(self.scene / self.videos.name)
+            train.assert_called_once_with(self.scene / self.videos.name, "project", None)
             child = self.videos / "another"
             child.mkdir()
             record(child / "01.mp4", 0)
@@ -142,14 +150,30 @@ class VideoTests(unittest.TestCase):
                 output = cmd[-1].parent
                 stages.append((output, "train"))
                 (output / "model").mkdir()
-                (output / "model/chkpnt30000.pth").write_bytes(b"fixture")
+                (output / "train.yaml").write_text("fixture")
+                (output / "vggt.ply").write_text("fixture")
+                (output / "sfm_transforms_extend.json").write_text('[{"file_path":"images/cam00_0000.png"}]')
+                run.finish_stage(output, run.PREPARED)
+                digest = (output / run.PREPARED).read_text().strip()
+                final = output / "model/chkpnt30000.pth"
+                final.write_bytes(b"fixture")
+                final.with_suffix(".sha256").write_text(f"{digest} 30000 {run.sha256(final)}\n")
+                (output / "model" / run.PREVIEW).write_bytes(b"fixture")
             else:
                 stages.append((cmd[-1], cmd[3]))
 
         args = ["run.py", str(root), "--batch", "--output", str(self.scene)]
         with (patch.object(sys, "argv", args), patch.object(run, "ensure_python"),
               patch.object(run, "prepare_runtime") as prepare, patch.object(run.subprocess, "run", launch)):
-            run.main()
+            with patch.object(run, "train_scene", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                run.main()
+            prepare.assert_called_once_with()
+            prepare.reset_mock()
+            with patch.object(run, "decode") as decode:
+                args.append("--resume")
+                run.main()
+                run.main()
+                decode.assert_not_called()
         prepare.assert_called_once_with()
         self.assertEqual(stages, [(self.scene / f.name, stage) for f in folders
                                   for stage in ("project", "refine", "train")])
@@ -206,6 +230,7 @@ class VideoTests(unittest.TestCase):
         self.assertEqual(originals, {p: p.read_bytes() for p in self.videos.iterdir()})
         cfg = OmegaConf.load(self.scene / "train.yaml")
         self.assertEqual(cfg.gaussian_dim, 4)
+        self.assertTrue(cfg.ModelParams.video_recovery)
         self.assertTrue(cfg.ModelHiddenParams.train_distortion)
         self.assertEqual(cfg.ModelParams.Ntime, 2)
         self.assertEqual(cfg.target_ts_train, [0, 1])
@@ -242,6 +267,60 @@ class VideoTests(unittest.TestCase):
                     observed = rgba[..., 3] == 255
                     np.testing.assert_array_equal(completed[observed], rgba[observed, :3])
                     self.assertTrue((completed[~observed] == 255).all())
+
+    def test_resume_skips_finished_stages_and_rejects_changed_input_or_views(self):
+        args = ["run.py", str(self.videos), "--output", str(self.scene)]
+        with (patch.object(sys, "argv", args), patch.object(run, "ensure_python"),
+              patch.object(run, "prepare_runtime") as prepare, patch.object(run, "train_scene") as train):
+            run.main()
+            args.append("--resume")
+            with patch.object(run, "decode", side_effect=AssertionError("decoded twice")):
+                run.main()
+                train.assert_called_with(self.scene, "project", None)
+                (self.scene / "vggt.ply").write_bytes(b"ply")
+                anchor = self.scene / views.ANCHOR_FILE
+                anchor.parent.mkdir(parents=True)
+                anchor.write_text('[{"file_path":"diffusion/frame_00001.png","is_true_image":0}]')
+                for t in range(3):
+                    path = self.scene / f"preprocess/time_{t:04d}/projected/frame_00001.png"
+                    path.parent.mkdir(parents=True)
+                    path.write_bytes(b"projection")
+                run.finish_stage(self.scene, run.PROJECTED)
+                run.main()
+                train.assert_called_with(self.scene, "refine", None)
+                (self.scene / "train.yaml").write_text("fixture")
+                (self.scene / views.TRANSFORMS_FILE).write_text('[{"file_path":"images/cam00_0000.png"}]')
+                run.finish_stage(self.scene, run.PREPARED)
+                run.main()
+                train.assert_called_with(self.scene, "train", None)
+                prepare.assert_called_with(training_only=True)
+                model = self.scene / "model"
+                model.mkdir()
+                checkpoint = model / "chkpnt7000.pth"
+                checkpoint.write_bytes(b"valid")
+                digest = (self.scene / run.PREPARED).read_text().strip()
+                checkpoint.with_suffix(".sha256").write_text(f"{digest} 7000 {run.sha256(checkpoint)}\n")
+                (model / "recovery-8000.pth").write_bytes(b"partial")
+                run.main()
+                train.assert_called_with(self.scene, "train", checkpoint)
+                prepare.reset_mock()
+                train.reset_mock()
+                args.extend(["--views-per-gap", "2"])
+                with self.assertRaisesRegex(SystemExit, "settings changed"):
+                    run.main()
+                del args[-2:]
+                (self.scene / "images/cam00_0000.png").write_bytes(b"changed")
+                with self.assertRaisesRegex(SystemExit, "corrupt scene"):
+                    run.main()
+                record(self.videos / "view 0.mp4", 0, length=4)
+                with self.assertRaisesRegex(SystemExit, "Recordings"):
+                    run.main()
+                prepare.assert_not_called()
+                train.assert_not_called()
+        with patch.object(run.subprocess, "run") as launch, self.assertRaisesRegex(RuntimeError, "final checkpoint"):
+            run.train_scene(self.scene, "train", checkpoint)
+        launch.assert_called_once_with([sys.executable, "train.py", "--config", self.scene / "train.yaml",
+                                        "--start_checkpoint", checkpoint], cwd=run.ROOT, check=True)
 
     def test_interpolate_camera_centers_not_w2c_translation(self):
         poses = np.tile(np.eye(4), (4, 1, 1))

@@ -115,13 +115,14 @@ def fetch(asset, partial, offset):
         raise RuntimeError(f"Incomplete download: {partial}. Rerun to resume.")
 
 
-def download_weights():
+def download_weights(*, training_only=False):
+    assets = [asset for asset in ASSETS if not training_only or TORCH_HOME in asset.path.parents]
     print(f"SparseCam4D model cache: {WEIGHTS}", flush=True)
     WEIGHTS.mkdir(parents=True, exist_ok=True)
     with (WEIGHTS / ".download.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         pending = []
-        for asset in ASSETS:
+        for asset in assets:
             partial = asset.path.with_name(asset.path.name + ".part")
             if asset.path.is_symlink() or partial.is_symlink():
                 raise RuntimeError(f"Refusing a symlink at {asset.path} or its partial download")
@@ -147,7 +148,7 @@ def download_weights():
                     raise RuntimeError(f"Download failed for {asset.url}: {error}. Rerun to resume.") from error
             verify(asset, partial)
             partial.replace(asset.path)
-    print(f"Verified {len(ASSETS)} model files in {WEIGHTS}.", flush=True)
+    print(f"Verified {len(assets)} model files in {WEIGHTS}.", flush=True)
 
 
 if __name__ == "__main__":

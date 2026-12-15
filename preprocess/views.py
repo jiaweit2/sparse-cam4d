@@ -12,6 +12,7 @@ from scipy.spatial.transform import Rotation, Slerp
 from tqdm import tqdm
 
 from download_models import LORA_REPO, LORA_REVISION, VGGT_DIR, WAN_REPO, WAN_REVISION
+from utils.checkpoints import PROJECTED, PREPARED, finish_stage
 from .runtime import CLIP_FRAMES, TRAIN_ITERATIONS
 from .utils.sfm_utils import store_ply_with_time
 from .utils.transforms_utils import extend_anchor_to_all_timestamps
@@ -199,8 +200,8 @@ def project_scene(scene, files, views_per_gap):
         if t == 0:
             save_calibration(scene, cameras, points[trusted], colors[trusted])
         workspace = scene / "preprocess" / f"time_{t:04d}"
-        (workspace / "diffusion").mkdir(parents=True)
-        (workspace / "projected").mkdir()
+        (workspace / "diffusion").mkdir(parents=True, exist_ok=True)
+        (workspace / "projected").mkdir(exist_ok=True)
         for path, cam in zip(paths, anchors, strict=True):
             shutil.copyfile(path, workspace / cam["file_path"])
         for target in targets:
@@ -263,7 +264,7 @@ def finish_scene(scene, files, frames, num_views):
             "transforms_file": TRANSFORMS_FILE, "ply_file": CLOUD_FILE,
             "experiment_name": "wan22_5b", "Ntime": frames, "frame_ratio": 0.1,
             "resolution": 1, "camera_downsample": 1, "eval": True, "dataloader": True,
-            "loader_workers": 0, "rgb_cache_mib": 2304,
+            "loader_workers": 0, "rgb_cache_mib": 2304, "video_recovery": True,
         },
         "PipelineParams": {"eval_shfs_4d": True},
         "OptimizationParams": {
@@ -298,6 +299,7 @@ def main():
              for i in range(len(capture["videos"]))}
     if args.stage == "project":
         project_scene(scene, files, capture["views_per_gap"])
+        finish_stage(scene, PROJECTED)
     else:
         from .wan import WanRefiner
 
@@ -307,6 +309,7 @@ def main():
             raise ValueError("Camera path does not match the input views")
         refine_views(WanRefiner(), scene, cameras, frames)
         finish_scene(scene, files, frames, len(cameras))
+        finish_stage(scene, PREPARED)
 
 
 if __name__ == "__main__":

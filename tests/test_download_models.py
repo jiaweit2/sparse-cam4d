@@ -77,6 +77,16 @@ class DownloadTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "SHA-256 mismatch"):
                 runtime.download_weights()
 
+    def test_training_only_resume_fetches_just_the_loss_weights(self):
+        loss = self.asset._replace(path=self.root / "torch" / "loss.pth")
+        with (patch.object(models, "TORCH_HOME", self.root / "torch"),
+              patch.object(models, "ASSETS", [self.asset, loss]),
+              patch.object(models, "urlopen", return_value=response(b"abcdef")) as get):
+            models.download_weights(training_only=True)
+            get.assert_called_once()
+            self.assertEqual(loss.path.read_bytes(), b"abcdef")
+            self.assertFalse(self.asset.path.exists())
+
     def test_bad_range_or_checksum_never_commits_a_partial_file(self):
         self.partial.write_bytes(b"abc")
         with patch.object(models, "urlopen", side_effect=[response(b"ef", "bytes 4-5/6"), response(b"broken")]):

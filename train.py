@@ -13,6 +13,7 @@ import os
 import random
 import shutil
 from copy import deepcopy
+from pathlib import Path
 import torch
 from torch import nn
 from utils.loss_utils import l1_loss, ssim, PerceptualLoss, l2_loss
@@ -31,6 +32,8 @@ import numpy as np
 from omegaconf import OmegaConf
 from omegaconf.dictconfig import DictConfig
 from utils.data_utils import generate_dataloader
+from utils.checkpoints import PREPARED, PREVIEW_STEP, SAVE_EVERY, atomic_output
+from utils.video_training import render_preview, restore_training_state, set_trainable, training_state
 from utils.log_utils import TimeLogger
 import json
 import torchvision
@@ -91,8 +94,24 @@ def save_pose(path, train_differentiable_cameras, transformsfile):
         cam_infos = sorted(cam_infos, key = lambda x: int(x["id"]))
         tbar.close()
         logger.info(f"Save {len(cam_infos)} poses")
-        with open(path, "w") as f:
+        with atomic_output(path) as tmp, tmp.open("w") as f:
             json.dump(cam_infos, f, indent=4)
+
+def initialize_gaussians(gaussians, scene, opt, hyper, target_ts_train):
+    if hyper.train_distortion:
+        gaussians.setup_distortion_fields(target_ts_train, piece_length=50)
+    logger.info(f"Initialize {len(gaussians._distortion_list)} distortion fields.")
+    gaussians.create_from_pcd(scene.scene_info.point_cloud, scene.cameras_extent)
+    xyz = gaussians._xyz.detach().cpu().numpy()
+    xyz_max, xyz_min = xyz.max(axis=0), xyz.min(axis=0)
+    center = (xyz_max + xyz_min) / 2.0
+    expanded_half_diag = xyz_max - xyz_min
+    for distortion in gaussians._distortion_list:
+        distortion.deformation_net.set_aabb(center + expanded_half_diag, center - expanded_half_diag)
+        extent = torch.tensor(scene.cameras_extent)
+        distortion.deformation_net.set_max_delta(extent, extent, torch.tensor(1.0))
+    gaussians.training_setup(opt, scene.getTrainDifferentiableCameras())
+
 
 def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoint, resume_training, debug_from,
              gaussian_dim, time_duration, num_pts, num_pts_ratio, rot_4d, force_sh_3d, batch_size,
@@ -101,7 +120,13 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     #! Time Duration Normalization
     time_duration = [time_duration[0] / dataset.frame_ratio,  time_duration[1] / dataset.frame_ratio]
 
-    first_iter = 0
+    first_iter = 1
+    continuation = None
+    scene_id = None
+    if dataset.video_recovery:
+        if gaussian_dim != 4 or not dataset.weighted_sample or dataset.loader_workers or pipe.env_map_res:
+            raise ValueError("Video recovery requires the generated 4D scene, stratified sampler and in-process loader")
+        scene_id = (Path(dataset.source_path) / PREPARED).read_text().strip()
     tb_writer = prepare_output_and_logger(dataset)
     #! Backup Config File
     cfg_bkp_path = os.path.join(args.model_path, 'configs.yaml')
@@ -115,36 +140,22 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     #! Initialize 4D-Gaussians with Distortion Fields
     gaussians = MixGaussianModel(dataset.sh_degree, gaussian_dim=gaussian_dim, time_duration=time_duration, rot_4d=rot_4d, force_sh_3d=force_sh_3d,
                                  sh_degree_t=2 if pipe.eval_shfs_4d else 0, distortion_args=hyper, frame_ratio=dataset.frame_ratio, Ntime=dataset.Ntime)
-    if hyper.train_distortion:
-        gaussians.setup_distortion_fields(target_ts_train, piece_length=50)
-    logger.info(f"Initialize {len(gaussians._distortion_list)} distortion fields.")
-    #! initial gaussians from ply
-    gaussians.create_from_pcd(scene.scene_info.point_cloud, scene.cameras_extent)
-    gaussians.training_setup(opt, scene.getTrainDifferentiableCameras())
-    #! set hexplane grid resolution
-    xyz_max = gaussians._xyz.detach().cpu().numpy().max(axis=0)
-    xyz_min = gaussians._xyz.detach().cpu().numpy().min(axis=0)
-    expand_ratio = 2.0
-    center = (xyz_max + xyz_min) / 2.0
-    half_diag = (xyz_max - xyz_min) / 2.0
-    expanded_half_diag = half_diag * expand_ratio   # expand aabb diag
-    xyz_min = center - expanded_half_diag
-    xyz_max = center + expanded_half_diag
-    for distortion in gaussians._distortion_list:
-        distortion.deformation_net.set_aabb(xyz_max,xyz_min)
-        distortion.deformation_net.set_max_delta(
-            max_dx = torch.tensor(scene.cameras_extent),
-            max_ds = torch.tensor(scene.cameras_extent),
-            max_dr = torch.tensor(1.0)
-        )
-
-    #! resume training from checkpoint
+    training_differentiable_cams = scene.getTrainDifferentiableCameras()
     if checkpoint:
-        assert os.path.exists(checkpoint), f"Checkpoint file {checkpoint} does not exist"
-        (model_params, first_iter) = torch.load(checkpoint)
-        gaussians.restore(model_params, opt, scene.getTrainDifferentiableCameras(), iteration=first_iter, resume_training=resume_training)
-        logger.info(f"Loaded trained model from {checkpoint} at iteration {first_iter}")
-        torch.cuda.empty_cache()
+        if dataset.video_recovery:
+            model_params, saved_step = torch.load(checkpoint, weights_only=True, mmap=True)
+        else:
+            model_params, saved_step = torch.load(checkpoint)
+        continuation = gaussians.restore(model_params, opt, training_differentiable_cams,
+                                         iteration=saved_step, resume_training=resume_training)
+        del model_params
+        if dataset.video_recovery != (continuation is not None) or (dataset.video_recovery and not resume_training):
+            raise ValueError("Checkpoint and training configuration disagree about video recovery")
+        # Legacy snapshots were written before densification and the optimizer step.
+        first_iter = saved_step + 1 if dataset.video_recovery else max(1, saved_step)
+        logger.info(f"Loaded {checkpoint} at iteration {saved_step}")
+    else:
+        initialize_gaussians(gaussians, scene, opt, hyper, target_ts_train)
 
     #! set background color
     bg_color = [1, 1, 1] if dataset.white_background else [0, 0, 0]
@@ -160,8 +171,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     ema_lpipsloss_for_log = 0.0
 
     #! set progress bar
-    progress_bar = tqdm(range(first_iter, opt.iterations), desc="Training progress")
-    first_iter = first_iter if first_iter > 0 else first_iter + 1
+    progress_bar = tqdm(total=opt.iterations, initial=first_iter - 1, desc="Training progress")
     logger.info(f"Training from {first_iter} iteration")
 
     if pipe.env_map_res:
@@ -187,48 +197,38 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         logger.info(f"Enable Llpips Weights Decay")
 
     #! Setup Pose Optimization
-    training_differentiable_cams = scene.getTrainDifferentiableCameras()
     pose_path = os.path.join(scene.model_path, 'pose')
     os.makedirs(pose_path, exist_ok=True)
-    save_pose(os.path.join(pose_path, 'pose_org.json'), training_differentiable_cams,
-                os.path.join(dataset.source_path, dataset.transforms_file))
+    if continuation is None:
+        save_pose(os.path.join(pose_path, 'pose_org.json'), training_differentiable_cams,
+                  os.path.join(dataset.source_path, dataset.transforms_file))
 
-    #! Freeze Distortion Fields from the beginning
-    for distortion in gaussians._distortion_list:
-        distortion.requires_grad_(False)
-    logger.info(f"Freeze total {len(gaussians._distortion_list)} Distortion Fields")
+    def preview():
+        render_preview(dataset.source_path, training_dataset, training_differentiable_cams, gaussians,
+                       pipe, background, differentiable_render_with_hexplane)
 
-    epoch = 0
+    epoch, offset = 0, 0
+    if continuation is not None:
+        epoch, offset = restore_training_state(continuation, scene_id, saved_step, training_differentiable_cams,
+                                               training_dataloader, sampler)
+        del continuation
+        if saved_step == PREVIEW_STEP:
+            # A shutdown or encoder failure may have interrupted playback after the checkpoint.
+            preview()
+
+    switches = {first_iter, opt.cam_optim_from_iter + 1, opt.cam_optim_until_iter + 1,
+                hyper.distortion_optim_from_iter + 1, opt.densify_until_iter}
     iteration = first_iter
     #! Training Loop
     while iteration < opt.iterations + 1:
         if sampler is not None:
-            sampler.set_epoch(epoch)
+            sampler.set_epoch(epoch, offset)
+            offset = 0
         epoch += 1
 
         for batch_data in training_dataloader:
-            #! Pose Optimization Switcher
-            if iteration == opt.cam_optim_from_iter+1:
-                if opt.lambda_pose > 0:
-                    logger.info("Enable Camera Pose Optimization")
-                    for cid in training_differentiable_cams.cameras:
-                        training_differentiable_cams.get_camera(cid).requires_grad_(True)
-                else:
-                    logger.info("Not Consider Camera Pose Optimization")
-            if iteration == opt.cam_optim_until_iter+1 and opt.lambda_pose > 0:
-                logger.info("Disable Camera Pose Optimization")
-                for cid in training_differentiable_cams.cameras:
-                    training_differentiable_cams.get_camera(cid).requires_grad_(False)
-
-            #! Distortion Fields Optimization Switcher
-            if iteration == hyper.distortion_optim_from_iter + 1:
-                for distortion in gaussians._distortion_list:
-                    distortion.requires_grad_(True)
-                logger.info(f"Update total {len(gaussians._distortion_list)} Distortion Fields")
-            elif iteration == opt.densify_until_iter:
-                for distortion in gaussians._distortion_list:
-                    distortion.requires_grad_(False)
-                logger.info(f"Freeze total {len(gaussians._distortion_list)} Distortion Fields")
+            if iteration in switches:
+                set_trainable(iteration, gaussians, training_differentiable_cams, opt, hyper)
 
             iter_start.record()
             update_lr_dict = gaussians.update_learning_rate(iteration)
@@ -448,8 +448,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                                     training_dataset, testing_dataset, perceptual_loss, loss_dict)
                 time_logger.update(f"Log")
                 #! Save
-                if (iteration in saving_iterations) or (iteration == opt.cam_optim_until_iter):
-                    logger.info(f"[ITER {iteration}] Saving Gaussians")
+                if not dataset.video_recovery and (iteration in saving_iterations or iteration == opt.cam_optim_until_iter):
                     scene.save(gaussians, iteration)
                     if (iteration in saving_iterations and iteration < opt.cam_optim_until_iter):
                         save_pose(os.path.join(pose_path, f'pose_{iteration}.json'), training_differentiable_cams,
@@ -487,6 +486,15 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                     env_map_optimizer.zero_grad(set_to_none = True)
                 time_logger.update(f"Optimize")
 
+            if dataset.video_recovery and iteration % SAVE_EVERY == 0:
+                if iteration == opt.cam_optim_until_iter:
+                    save_pose(os.path.join(pose_path, f'pose_{iteration}_final.json'), training_differentiable_cams,
+                              os.path.join(dataset.source_path, dataset.transforms_file))
+                state = training_state(scene_id, iteration, training_differentiable_cams, training_dataloader, sampler)
+                scene.save(gaussians, iteration, state)
+                if iteration == PREVIEW_STEP:
+                    preview()
+
             #! Efficiency Analysis
             if iteration % 500 == 0:
                 time_logger.show()
@@ -497,8 +505,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             if iteration > opt.iterations:
                 break
 
-    logger.info(f"[ITER {opt.iterations}] Saving Gaussians")
-    scene.save(gaussians, opt.iterations)
+    if not dataset.video_recovery:
+        scene.save(gaussians, opt.iterations)
     if tb_writer:
         tb_writer.close()
 
@@ -733,7 +741,7 @@ if __name__ == "__main__":
                 args.target_cam, args.target_ts_train, args.target_ts_test, hyper=hp.extract(args))
     except torch.cuda.OutOfMemoryError as error:
         raise SystemExit(f"GPU memory exhausted during Gaussian training. Free other GPU workloads or use a "
-                         f"larger GPU and retry with a new results directory.\n{error}") from error
+                         f"larger GPU. For video runs retry with --resume.\n{error}") from error
     except KeyboardInterrupt:
         logger.warning("Program interrupted by user (Ctrl+C).")
         raise

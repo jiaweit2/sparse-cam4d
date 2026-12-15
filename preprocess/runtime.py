@@ -99,8 +99,9 @@ def cuda_toolkit():
     command(target / "bin/nvcc", "--version")
 
 
-def prepare_runtime():
-    command("git", "submodule", "update", "--init", "--checkout", "--", "preprocess/submodules/VGGT")
+def prepare_runtime(training_only=False):
+    if not training_only:
+        command("git", "submodule", "update", "--init", "--checkout", "--", "preprocess/submodules/VGGT")
     lock = ROOT / "preprocess/video.lock"
     install = [UV, "pip", "install", "--python", sys.executable]
     command(*install, "-r", lock)
@@ -129,6 +130,7 @@ if gpu.total_memory < 23 * 1024**3:
     # Build the JIT rasterizer before downloading the models.
     command(sys.executable, "-c", "import train")
     stamp.write_text(digest.hexdigest())
-    os.environ["PYTHONPATH"] = str(SUBMODULES / "VGGT")
-    command(sys.executable, "-c", "from preprocess.wan import WanRefiner; from vggt.models.vggt import VGGT")
-    download_weights()
+    if not training_only:
+        os.environ["PYTHONPATH"] = str(SUBMODULES / "VGGT")
+        command(sys.executable, "-c", "from preprocess.wan import WanRefiner; from vggt.models.vggt import VGGT")
+    download_weights(training_only=training_only)

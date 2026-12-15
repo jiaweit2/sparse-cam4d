@@ -61,6 +61,7 @@ class ModelParams(ParamGroup):
         self.dataloader = False
         self.loader_workers = 16
         self.rgb_cache_mib = 0
+        self.video_recovery = False
 
         self.lpips_spatial = True
         self.lpips_net = "alex"
