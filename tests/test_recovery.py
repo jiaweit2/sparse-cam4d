@@ -17,7 +17,7 @@ import torch
 from arguments import ModelHiddenParams, ModelParams, OptimizationParams, PipelineParams
 from preprocess.utils.sfm_utils import store_ply_with_time
 from utils import checkpoints as saves
-from utils.data_utils import EpochAwareStratifiedSampler
+from utils.data_utils import DeviceImageCache, EpochAwareStratifiedSampler
 
 
 def cpu_torch():
@@ -148,8 +148,11 @@ class RecoveryTests(unittest.TestCase):
         self.enterContext(patch.object(torch.Tensor, "cuda", lambda self, *a, **kw: self))
         self.enterContext(patch.object(torch.nn.Module, "cuda", lambda self: self))
         self.memory = self.enterContext(patch.object(torch.cuda, "mem_get_info", return_value=(19 * 1024**3, 24 * 1024**3)))
-        self.enterContext(patch.object(torch.cuda, "memory_allocated", return_value=0))
-        self.enterContext(patch.object(torch.cuda, "memory_reserved", return_value=0))
+        self.enterContext(patch.object(torch.cuda, "memory_stats", return_value={
+            "allocated_bytes.all.current": 0, "active_bytes.all.current": 0,
+            "allocated_bytes.all.peak": 0, "active_bytes.all.peak": 0,
+            "reserved_bytes.all.current": 0, "inactive_split_bytes.all.current": 0}))
+        self.enterContext(patch.object(torch.cuda, "reset_peak_memory_stats"))
         return train, gaussian_renderer, args
 
     def test_native_resume_replays_updates_without_extra_renders_or_video(self):
@@ -240,10 +243,38 @@ class RecoveryTests(unittest.TestCase):
                 run(latest, short_schedule=False)
                 self.assertEqual(samples, expected)
 
+    def test_cold_resume_matches_warm_target_cache_updates(self):
+        train, _, args = self.cpu_trainer()
+        args.iterations, args.lambda_dssim = 24, 0.2
+        caches = []
+
+        def create_cache(*args, **kwargs):
+            cache = DeviceImageCache(*args, **kwargs)
+            caches.append(cache)
+            return cache
+
+        def run(checkpoint=None):
+            train.training(args, args, args, [], [], checkpoint, True, -1, 4, [0, 1], 3, 1,
+                           True, False, 2, [], [0, 2], [0], args)
+            return torch.load(self.model / "chkpnt24.pth", weights_only=True)[0]
+
+        with (patch.object(train, "DeviceImageCache", create_cache), patch.object(train, "SAVE_EVERY", 8),
+              patch.object(saves, "MILESTONES", (16, 24))):
+            expected = run()
+            self.assertGreater(caches[0].hits["SSIM"], 0)
+            (self.model / "chkpnt24.pth").unlink()
+            resumed = run(self.model / "chkpnt16.pth")
+        self.assertGreater(caches[1].misses["RGB"], 0)
+        self.assertGreater(caches[1].misses["SSIM"], 0)
+        self.assertEqual(caches[1].target_used, 0)  # Only eight steps left, still in cache warmup.
+        torch.testing.assert_close(resumed[:11], expected[:11], rtol=0, atol=0)
+        torch.testing.assert_close(resumed[11]["state"], expected[11]["state"], rtol=0, atol=0)
+        torch.testing.assert_close(resumed[12:], expected[12:], rtol=0, atol=0)
+
     def test_real_only_statistics_shared_grid_penalty_and_speed_logging(self):
         train, _, args = self.cpu_trainer()
         args.iterations, args.densify_until_iter = 60, 5
-        args.lambda_hexplane, args.lambda_dssim = 1., 0.
+        args.lambda_hexplane, args.lambda_dssim = 1., 0.2
         args.plane_tv_weight = 0.1
 
         def ordered(sampler):
@@ -293,9 +324,10 @@ class RecoveryTests(unittest.TestCase):
             torch.testing.assert_close(count[:, 0], torch.tensor(denom))
         torch.testing.assert_close(stats[2], stats[3])  # Generated-only batch cannot densify.
         self.assertGreater(stats[2][2].abs().sum().item(), 0)
-        self.assertEqual(self.memory.call_count, 1)
+        self.assertEqual(self.memory.call_count, 3)  # Startup, after warmup and after timing.
         self.assertEqual(cuda.synchronize.call_count, 2)
         messages = "\n".join(c.args[0] for c in info.call_args_list)
         self.assertIn("steps 11-60 (3 points): 5.00 steps/s", messages)
         self.assertIn("3.00 GiB allocated, 6.00 GiB reserved", messages)
-        self.assertIn("100 hits/0 misses", messages)
+        self.assertIn("RGB 100 hits/0 misses", messages)
+        self.assertIn("SSIM 47 hits/2 misses", messages)

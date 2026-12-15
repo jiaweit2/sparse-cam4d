@@ -218,19 +218,24 @@ More frames also increase training memory and disk use.
 4. Write `capture.json`, `images/`, `preprocess/time_*/diffusion/`,
    `sfm_transforms_extend.json` and `train.yaml` under the scene directory.
    Run `train.py` with pose optimization and real/generated supervision.
-   With enough free VRAM, the trainer processes the full Gaussian cloud and
-   caches up to 2.25 GiB of real and generated RGB bytes on the GPU. Hits
-   skip decoding and host transfers. As the cloud grows or memory tightens,
-   it shrinks or releases this cache and can recompute distortion activations
-   in chunks. The CPU image cache is limited to 2.25 GiB; other images are
-   read on demand. These estimates do not guarantee a fit or reduce the
-   resolution, number of frames, points or training steps.
+   The trainer prioritizes the full Gaussian cloud. It sizes the GPU cache
+   from scene demand, free VRAM, allocator usage, recent peaks and point
+   count, leaving headroom for training and cloud growth. It caches RGB
+   bytes first to skip decoding and uploads. After warmup, spare VRAM
+   can also hold fixed FP32 targets: SSIM means and variances for real
+   views and normalized AlexNet features for generated views. A hit skips
+   two SSIM convolutions or one LPIPS target pass. Predictions still use
+   normal backpropagation. Caches fill on demand and restart empty on resume.
+   Under pressure the trainer evicts loss targets before RGB, then can
+   recompute distortion activations in chunks. The CPU image cache stays
+   capped at 2.25 GiB. These estimates do not guarantee a fit or reduce
+   the resolution, number of frames, points or training steps.
    During densification the trainer reuses real-view RGB gradients from
    normal backpropagation. It computes grid smoothness once per batch with
    the same weight per generated view and reuses it once the grids freeze.
-   The log reports steps/s, PyTorch peak
-   allocated and reserved VRAM, and cache hits over 50-step windows after
-   warmup and periodically during training.
+   The log reports steps/s, PyTorch peak allocated and reserved VRAM,
+   cache usage, budget and demand, and RGB, SSIM and LPIPS hits and misses
+   over 50-step windows after warmup and periodically during training.
    VGGT, Wan and training run in separate processes. This workflow skips
    optional depth/flow losses, RoMa and held-out benchmark evaluation.
    Training logs and optimized poses are under `model/log/` and `model/pose/`.

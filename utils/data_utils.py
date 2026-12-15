@@ -1,3 +1,5 @@
+from collections import Counter, defaultdict
+
 import torch
 from torch.utils.data import Dataset, DataLoader
 from utils.general_utils import PILtoTorch
@@ -6,22 +8,83 @@ import numpy as np
 from loguru import logger
 
 
-class DeviceImageCache:
-    """Bounded cache for immutable training views in the single-process loader."""
+def alexnet_target_bytes(width, height):
+    """FP32 outputs of the five frozen LPIPS AlexNet slices at this resolution."""
+    width, height = (width - 7) // 4 + 1, (height - 7) // 4 + 1
+    elements = 64 * width * height
+    width, height = (width - 1) // 2, (height - 1) // 2
+    elements += 192 * width * height
+    width, height = (width - 1) // 2, (height - 1) // 2
+    return 4 * (elements + (384 + 256 + 256) * width * height)
 
-    def __init__(self, device):
-        self.device = torch.device(device)
+
+def storage_bytes(tensors):
+    # A view can keep a larger allocation alive, or share one with its mask.
+    return sum({t.untyped_storage().data_ptr(): t.untyped_storage().nbytes()
+                for t in tensors if t is not None}.values())
+
+
+class DeviceImageCache:
+    """One device's immutable RGB and loss targets, populated by normal training."""
+
+    def __init__(self, device, views, *, ssim=False, lpips=False):
+        unique = {(v.image_path, v.resolution): v.is_true_image for v in views if v.meta_only}
+        self.rgb_demand = sum(3 * w * h for _, (w, h) in unique)
+        self.target_sizes = {}
+        for (path, resolution), real in unique.items():
+            w, h = resolution
+            if real and ssim:
+                self.target_sizes["SSIM", path, resolution] = 2 * 3 * w * h * 4
+            elif not real and lpips:
+                self.target_sizes["LPIPS", path, resolution] = alexnet_target_bytes(w, h)
+        self.demand = self.rgb_demand + sum(self.target_sizes.values())
         self.entries = {}
-        self.limit = self.used = self.hits = self.misses = 0
+        self.targets = {}
+        self.hits, self.misses = Counter(), Counter()
+        self.limit = self.used = self.target_used = 0
         self.opaque = torch.ones((), device=device)
+        self.device = self.opaque.device
         # Use division rather than multiplying by a rounded FP32 reciprocal.
         self.divisor = torch.full((), 255., device=device)
 
     def resize(self, limit):
         self.limit = limit
+        while self.targets and (self.used > limit or self.target_used > limit - self.rgb_demand):
+            _, (_, size) = self.targets.popitem()
+            self.target_used -= size
+            self.used -= size
         while self.used > limit:
-            _, (image, mask) = self.entries.popitem()
-            self.used -= image.nbytes + (mask.nbytes if mask is not None else 0)
+            _, (_, _, size) = self.entries.popitem()
+            self.used -= size
+
+    def target(self, kind, view, compute):
+        """Keep only fixed targets, never predictions, graphs or extra copies on a miss."""
+        key = (kind, view.image_path, view.resolution)
+        if key in self.targets:
+            self.hits[kind] += 1
+            return self.targets[key][0]
+        self.misses[kind] += 1
+        # Reserve the complete RGB working set before admitting larger loss targets.
+        room = self.limit - max(self.used, self.rgb_demand + self.target_used)
+        required = self.target_sizes.get(key)
+        if required is None or room < required:
+            return None
+        with torch.no_grad():
+            values = compute()
+        size = storage_bytes(values)
+        if size <= room and all(t.device == self.device and t.dtype == torch.float32
+                                and not t.requires_grad and not t.is_inference() for t in values):
+            self.targets[key] = values, size
+            self.used += size
+            self.target_used += size
+        return values
+
+    def report(self, hits, misses):
+        mib = 1024**2
+        activity = ", ".join(f"{kind} {self.hits[kind] - hits[kind]} hits/{self.misses[kind] - misses[kind]} misses"
+                             for kind in ("RGB", "SSIM", "LPIPS"))
+        return (f"cache {self.used // mib}/{self.limit // mib} MiB (targets {self.target_used // mib} MiB, "
+                f"demand {self.demand // mib} MiB), {activity}")
 
     def _upload(self, tensor):
         if self.device.type == "cuda":
@@ -31,17 +94,17 @@ class DeviceImageCache:
     def sample(self, dataset, view):
         key = (view.image_path, view.resolution)
         if key in self.entries:
-            self.hits += 1
-            image, mask = self.entries[key]
+            self.hits["RGB"] += 1
+            image, mask, _ = self.entries[key]
         else:
-            self.misses += 1
+            self.misses["RGB"] += 1
             image, mask = dataset.load_image(view, device_budget=self.limit - self.used)
             image = self._upload(image)
             if mask is not None:
                 mask = self._upload(mask)
-            size = image.nbytes + (mask.nbytes if mask is not None else 0)
+            size = storage_bytes((image, mask))
             if self.used + size <= self.limit:
-                self.entries[key] = image, mask
+                self.entries[key] = image, mask, size
                 self.used += size
         if mask is None:
             return image / self.divisor, view, self.opaque.expand(1, *image.shape[1:])
@@ -151,7 +214,9 @@ class SharedCameraDataset(Dataset):
             arr = np.concatenate([arr, norm_data[:, :, 3:4]], axis=2)
             image_load = Image.fromarray(np.array(arr*255.0, dtype=np.byte), "RGBA")
             resized_image = PILtoTorch(image_load, viewpoint_cam.resolution)
-            viewpoint_image = resized_image[:3, ...].clamp(0.0, 1.0)
+            # Keep RGB and alpha as views of one allocation until transfer.
+            rgb = resized_image[:3, ...]
+            viewpoint_image = rgb.clamp_(0.0, 1.0) if compact else rgb.clamp(0.0, 1.0)
             gt_alpha_mask = resized_image[3:4, ...]
         else:
             image_load = Image.fromarray(np.array(arr*255.0, dtype=np.byte), "RGB")
@@ -196,7 +261,6 @@ def generate_dataloader(dataset, scene, gaussians, batch_size, train_target_time
     return training_dataset, testing_dataset, training_dataloader, sampler
 
 import random
-from collections import defaultdict
 class EpochAwareStratifiedSampler(torch.utils.data.Sampler):
     def __init__(self, data_source, pseudo_mask, timestamps, view_ids,
                  time_bin_size=15, repeat_real=True, seed=0):

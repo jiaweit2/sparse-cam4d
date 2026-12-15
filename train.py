@@ -221,9 +221,12 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                                                training_dataloader, sampler)
         del continuation
 
+    cache = None
     if dataset.video_recovery:
-        cache = training_dataset.device_cache = DeviceImageCache(gaussians.get_xyz.device)
-        adjust_training_memory(gaussians, cache)
+        cache = training_dataset.device_cache = DeviceImageCache(
+            gaussians.get_xyz.device, training_dataset.viewpoint_stack, ssim=bool(opt.lambda_dssim),
+            lpips=opt.lambda_lpips > 0 and dataset.lpips_net == "alex" and dataset.lpips_spatial)
+        adjust_training_memory(gaussians, cache, warmup=True)
         memory_points = len(gaussians.get_xyz)
         timed_from = first_iter + 9
     # Pose regularization is independent of the screen-space and time coordinates.
@@ -304,13 +307,12 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 if viewpoint_cam.is_true_image:
                     Ll1 = (1.0 - opt.lambda_dssim) * l1_loss(image, gt_image) # (3, h, w)
                     if opt.lambda_dssim:
-                        Lssim = opt.lambda_dssim * (1.0 - ssim(image, gt_image))
+                        Lssim = opt.lambda_dssim * (1.0 - ssim(image, gt_image, cache=cache, view=viewpoint_cam))
                 else:
                     if opt.lambda_lpips > 0:
-                        if dataset.lpips_decay:
-                            Llpips = lpips_weight(iteration) * perceptual_loss(image[None].float(), gt_image[None].float(), normalize=True, mask=alpha_mask).sum()/alpha_mask.sum()
-                        else:
-                            Llpips = opt.lambda_lpips * perceptual_loss(image[None].float(), gt_image[None].float(), normalize=True, mask=alpha_mask).sum()/alpha_mask.sum()
+                        weight = lpips_weight(iteration) if dataset.lpips_decay else opt.lambda_lpips
+                        Llpips = weight * perceptual_loss(image[None].float(), gt_image[None].float(), normalize=True,
+                                                         mask=alpha_mask, cache=cache, view=viewpoint_cam).sum()/alpha_mask.sum()
                         Llpips *= 0.5
                         Ll1 = 0.02 * (1.0 - opt.lambda_dssim) * l1_loss(image, gt_image, mask=alpha_mask)
                     else:
@@ -537,22 +539,24 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
             #! Efficiency Analysis
             if dataset.video_recovery:
-                if len(gaussians.get_xyz) != memory_points or iteration % 500 == 0:
-                    adjust_training_memory(gaussians, cache)
-                    memory_points = len(gaussians.get_xyz)
-                if iteration == timed_from:
-                    torch.cuda.synchronize()
-                    torch.cuda.reset_peak_memory_stats()
-                    hits, misses = cache.hits, cache.misses
-                    start = perf_counter()
-                elif iteration == timed_from + 50:
+                end_window = iteration == timed_from + 50
+                if end_window:
                     torch.cuda.synchronize()
                     rate = 50 / (perf_counter() - start)
                     peak = torch.cuda.max_memory_allocated() / 1024**3
                     reserved = torch.cuda.max_memory_reserved() / 1024**3
-                    logger.info(f"Gaussian steps {timed_from + 1}-{iteration} ({memory_points} points): "
+                    logger.info(f"Gaussian steps {timed_from + 1}-{iteration} ({len(gaussians.get_xyz)} points): "
                                 f"{rate:.2f} steps/s, PyTorch peak {peak:.2f} GiB allocated, {reserved:.2f} GiB reserved, "
-                                f"image cache {cache.used // 1024**2} MiB, {cache.hits - hits} hits/{cache.misses - misses} misses")
+                                f"{cache.report(hits, misses)}")
+                if (iteration == timed_from or end_window or iteration % 100 == 0
+                        or len(gaussians.get_xyz) != memory_points):
+                    adjust_training_memory(gaussians, cache)
+                    memory_points = len(gaussians.get_xyz)
+                if iteration == timed_from:
+                    torch.cuda.synchronize()
+                    hits, misses = cache.hits.copy(), cache.misses.copy()
+                    start = perf_counter()
+                elif end_window:
                     timed_from = (iteration // 1000 + 1) * 1000 + 10
             if iteration % 500 == 0:
                 time_logger.show()

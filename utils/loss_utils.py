@@ -42,21 +42,36 @@ def _ssim_window(window_size, channel, device, dtype):
     with torch.inference_mode(False):
         return create_window(window_size, channel).to(device=device, dtype=dtype)
 
-def ssim(img1, img2, window_size=11, size_average=True, mask=None):
+def _fixed_target(target, cache, view):
+    return (cache is not None and view is not None and view.meta_only and not target.requires_grad
+            and target.device == cache.device and target.dtype == torch.float32
+            and target.shape[-3:] == (3, *view.resolution[::-1])
+            and not torch.is_autocast_enabled(target.device.type))
+
+def ssim(img1, img2, window_size=11, size_average=True, mask=None, *, cache=None, view=None):
     channel = img1.size(-3)
     window = _ssim_window(window_size, channel, img1.device, img1.dtype)
-    return _ssim(img1, img2, window, window_size, channel, size_average, mask)
+    target_stats = None
+    if window_size == 11 and img2.ndim == 3 and _fixed_target(img2, cache, view):
+        target_stats = cache.target("SSIM", view, lambda: _ssim_target(img2, window, window_size, channel))
+    return _ssim(img1, img2, window, window_size, channel, size_average, mask, target_stats)
 
-def _ssim(img1, img2, window, window_size, channel, size_average=True, mask=None):
+def _ssim_target(image, window, window_size, channel):
+    mean = F.conv2d(image, window, padding=window_size // 2, groups=channel)
+    variance = F.conv2d(image * image, window, padding=window_size // 2, groups=channel) - mean.pow(2)
+    return mean, variance
+
+def _ssim(img1, img2, window, window_size, channel, size_average=True, mask=None, target_stats=None):
     mu1 = F.conv2d(img1, window, padding=window_size // 2, groups=channel)
-    mu2 = F.conv2d(img2, window, padding=window_size // 2, groups=channel)
+    mu2 = target_stats[0] if target_stats is not None else F.conv2d(img2, window, padding=window_size // 2, groups=channel)
 
     mu1_sq = mu1.pow(2)
     mu2_sq = mu2.pow(2)
     mu1_mu2 = mu1 * mu2
 
     sigma1_sq = F.conv2d(img1 * img1, window, padding=window_size // 2, groups=channel) - mu1_sq
-    sigma2_sq = F.conv2d(img2 * img2, window, padding=window_size // 2, groups=channel) - mu2_sq
+    sigma2_sq = (target_stats[1] if target_stats is not None else
+                 F.conv2d(img2 * img2, window, padding=window_size // 2, groups=channel) - mu2_sq)
     sigma12 = F.conv2d(img1 * img2, window, padding=window_size // 2, groups=channel) - mu1_mu2
 
     C1 = 0.01 ** 2
@@ -112,7 +127,20 @@ class PerceptualLoss(nn.Module):
         except StopIteration:
             return default_device
 
-    def __call__(self, pred, target, normalize=True, mask=None):
+    def _features(self, image):
+        scaled = self.model.scaling_layer(2 * image - 1)
+        return tuple(lpips.normalize_tensor(x) for x in self.model.net(scaled))
+
+    def _spatial_alex(self, pred, reference):
+        # lpips 0.1.4, version 0.1: only the fixed target trunk is reusable.
+        prediction = self._features(pred)
+        distance = 0
+        for i, layer in enumerate(self.model.lins):
+            difference = (prediction[i] - reference[i]) ** 2
+            distance += lpips.upsample(layer(difference), out_HW=pred.shape[2:])
+        return distance
+
+    def __call__(self, pred, target, normalize=True, mask=None, *, cache=None, view=None):
         """
         Pred and target are Variables.
         If normalize is on, scales images between [-1, 1]
@@ -122,19 +150,23 @@ class PerceptualLoss(nn.Module):
         if pred.shape[1] != 3:
             pred = pred.permute(0, 3, 1, 2)
             target = target.permute(0, 3, 1, 2)
-        # print(pred.shape, target.shape)
-        if normalize:
-            target = 2 * target - 1
-            pred = 2 * pred - 1
-
-        # temp_device = pred.device
-        # device = self.get_device(temp_device)
-
         device = self.device
-
-        pred = pred.to(device).float()
-        target = target.to(device)
-        dist = self.model.forward(pred, target).squeeze(0)
+        reference = None
+        if (_fixed_target(target, cache, view) and normalize and target.shape[0] == 1
+                and pred.dtype == torch.float32 and pred.device == cache.device and self.model.pnet_type == "alex"
+                and self.model.spatial and self.model.lpips and self.model.version == "0.1"
+                and not self.model.training and not self.model.net.training
+                and not any(p.requires_grad for p in self.model.net.parameters())):
+            reference = cache.target("LPIPS", view, lambda: self._features(target))
+        if reference is not None:
+            dist = self._spatial_alex(pred, reference).squeeze(0)
+        else:
+            if normalize:
+                target = 2 * target - 1
+                pred = 2 * pred - 1
+            pred = pred.to(device).float()
+            target = target.to(device)
+            dist = self.model.forward(pred, target).squeeze(0)
 
         if mask is not None:
             mask = F.interpolate(mask[None].float(), size=dist.shape[-2:], mode='bilinear', align_corners=False)[0]
