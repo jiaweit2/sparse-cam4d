@@ -19,7 +19,7 @@ from time import perf_counter
 from typing import NamedTuple
 import torch
 from torch import nn
-from utils.loss_utils import l1_loss, ssim, PerceptualLoss, l2_loss
+from utils.loss_utils import CompiledSSIM, l1_loss, ssim, PerceptualLoss, l2_loss
 from utils.general_utils import get_expon_lr_func
 from gaussian_renderer import differentiable_render_with_hexplane
 import sys
@@ -38,7 +38,7 @@ from utils.data_utils import DeviceImageCache, generate_dataloader
 from utils import checkpoints
 from utils.video_training import adjust_training_memory, restore_training_state, set_trainable, training_state
 from utils.dual_training import DualTraining
-from preprocess.runtime import training_memory_mode, training_workers
+from preprocess.runtime import training_flag, training_memory_mode, training_workers
 from utils.log_utils import TimeLogger
 import json
 import torchvision
@@ -255,17 +255,31 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 sampler.set_epoch(epoch, offset)
                 offset = 0
             epoch += 1
-            yield from training_dataloader
+            for i, batch in enumerate(training_dataloader):
+                if prefetch and iteration < opt.iterations:
+                    # Peek at the already shuffled epoch without consuming a sample,
+                    # advancing a worker seed or crossing the next epoch boundary.
+                    start = (i + 1) * batch_size
+                    training_dataset.prefetch(sampler.order[start:start + batch_size], reads)
+                yield batch
 
     workers = training_workers() if dataset.video_recovery else 1
+    prefetch = dataset.video_recovery and training_flag("PREFETCH", default=True)
+    compile_ssim = dataset.video_recovery and training_flag("COMPILE") and opt.lambda_dssim > 0
+    ssim_kernels = [CompiledSSIM() if compile_ssim else None for _ in range(workers)]
+    overlap = workers == 2 and training_flag("OVERLAP")
     if workers == 2 and (batch_size != 2 or not rot_4d or pipe.convert_SHs_python or pipe.compute_cov3D_python):
         raise ValueError("Dual T4 training requires the generated two-view native 4D rasterizer configuration")
     logger.info(f"Gaussian training: {workers} device(s), {batch_size} views per step, one scene")
-    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="camera-1") as pool:
+    if dataset.video_recovery:
+        logger.info(f"Training prefetch={prefetch}, compile SSIM={compile_ssim}, gradient overlap={overlap}")
+    with (ThreadPoolExecutor(max_workers=1, thread_name_prefix="camera-1") as pool,
+          ThreadPoolExecutor(max_workers=1, thread_name_prefix="image-read") as reads):
         dual = None
         if workers == 2:
             device = torch.device("cuda:1") if background.is_cuda else background.device
-            dual = DualTraining(pool, gaussians, training_differentiable_cams, background, perceptual_loss, device)
+            dual = DualTraining(pool, gaussians, training_differentiable_cams, background, perceptual_loss, device,
+                                overlap=overlap)
         models = [gaussians, dual.peer] if dual else [gaussians]
         caches = []
         if dataset.video_recovery:
@@ -349,7 +363,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 if viewpoint_cam.is_true_image:
                     Ll1 = (1.0 - opt.lambda_dssim) * l1_loss(image, gt_image) # (3, h, w)
                     if opt.lambda_dssim:
-                        Lssim = opt.lambda_dssim * (1.0 - ssim(image, gt_image, cache=cache, view=viewpoint_cam))
+                        Lssim = opt.lambda_dssim * (1.0 - ssim(image, gt_image, cache=cache, view=viewpoint_cam,
+                                                              kernel=ssim_kernels[batch_idx % workers]))
                 else:
                     if opt.lambda_lpips > 0:
                         weight = lpips_weight(iteration) if dataset.lpips_decay else opt.lambda_lpips

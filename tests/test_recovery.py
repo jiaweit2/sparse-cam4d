@@ -195,7 +195,7 @@ class RecoveryTests(unittest.TestCase):
                                        lambda model, times, piece_length: setup(model, times, 1)))
         regulation = train.MixGaussianModel.compute_regulation
 
-        def run(workers, start, mode="auto"):
+        def run(workers, start, mode="auto", overlap=False):
             train.setup_seed(42)
             penalties, metrics = [], []
 
@@ -208,7 +208,7 @@ class RecoveryTests(unittest.TestCase):
 
             self.memory.reset_mock()
             with (patch.object(train, "training_workers", return_value=workers),
-                  patch.dict(os.environ, SPARSECAM4D_TRAIN_MEMORY=mode),
+                  patch.dict(os.environ, SPARSECAM4D_TRAIN_MEMORY=mode, SPARSECAM4D_OVERLAP=str(int(overlap))),
                   patch.object(train.MixGaussianModel, "compute_regulation", compute),
                   patch.object(train, "training_report", report)):
                 train.training(args, args, args, range(1, 9), [], start, True, -1, 4, [0, 1], 3, 1,
@@ -239,11 +239,18 @@ class RecoveryTests(unittest.TestCase):
         self.assertGreater(expected[1][9].abs().sum().item(), 0)
         torch.testing.assert_close(expected[1][7:11], expected[2][7:11])  # pseudo-only batch
         args.lambda_depth = 0.
-        for workers, start in ((2, 1), (1, 3), (2, 0)):
-            with self.subTest(workers=workers):
+        for workers, start, overlap in ((2, 1, True), (1, 3, False), (2, 0, False)):
+            with (self.subTest(workers=workers), patch("utils.dual_training.MIN_TRANSFER_ELEMENTS", 1),
+                  patch("utils.dual_training.GradientTransfers") as transfers):
+                transfers.return_value.copy.side_effect = lambda grad: grad.clone()
                 for i in range(start + 1, 9):
                     (self.model / f"chkpnt{i}.pth").unlink()
-                metrics, calls = run(workers, self.model / f"chkpnt{start}.pth" if start else None)
+                metrics, calls = run(workers, self.model / f"chkpnt{start}.pth" if start else None, overlap=overlap)
+                if overlap:
+                    self.assertGreater(transfers.return_value.copy.call_count, 7)
+                    self.assertEqual(transfers.return_value.join.call_count, 7)
+                else:
+                    transfers.assert_not_called()
                 self.assertEqual(calls, 6 if workers == 2 else 5)
                 torch.testing.assert_close(metrics, reference_metrics[start:], rtol=1e-5, atol=1e-7)
                 for i in range(start + 1, 9):
@@ -277,6 +284,17 @@ class RecoveryTests(unittest.TestCase):
         self.assertFalse(list(self.model.glob("*.mp4")))
 
         fail_worker = False
+        with (patch.object(train, "training_workers", return_value=2),
+              patch.object(train, "differentiable_render_with_hexplane", render),
+              patch.dict(os.environ, SPARSECAM4D_OVERLAP="1"),
+              patch("utils.dual_training.MIN_TRANSFER_ELEMENTS", 1),
+              patch("utils.dual_training.GradientTransfers") as transfers):
+            transfers.return_value.copy.side_effect = RuntimeError("peer copy failed")
+            with self.assertRaisesRegex(RuntimeError, "peer copy failed"):
+                train.training(args, args, args, [], [], None, True, -1, 4, [0, 1], 3, 1,
+                               True, False, 2, [], [0, 2], [0], args)
+        self.assertFalse(list(self.model.glob("*.pth*")))
+
         after_step = train.DualTraining.after_step
 
         def corrupt_mirror(dual):
@@ -444,7 +462,8 @@ class RecoveryTests(unittest.TestCase):
                 train.training(args, args, args, [], [], checkpoint, True, -1, 4, [0, 1], 3, 1,
                                True, False, 2, [], [0, 2], [0], args)
 
-        run()
+        with patch.dict(os.environ, SPARSECAM4D_PREFETCH="0"):
+            run()
         self.assertFalse(movie.exists())
         self.assertFalse(list(self.model.glob("*.tmp")))
         expected_samples = samples[4:8]
@@ -466,7 +485,8 @@ class RecoveryTests(unittest.TestCase):
                             for q, _ in optimizer["sparsecam4d"]["poses"].values()))
 
         samples.clear()
-        run(self.model / "chkpnt2.pth")
+        with patch.dict(os.environ, SPARSECAM4D_PREFETCH="1"):
+            run(self.model / "chkpnt2.pth")
         self.assertEqual(samples[:4], expected_samples)
         self.assertTrue(all(s[-2:] == (True, True) for s in samples[:4]))
         self.assertTrue(all(s[-2:] == (False, False) for s in samples[4:]))

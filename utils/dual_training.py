@@ -1,5 +1,5 @@
 """Two simultaneous views of one video scene. Only the primary owns topology and saves."""
-from contextlib import nullcontext
+from contextlib import ExitStack
 from copy import copy, deepcopy
 from functools import partial
 
@@ -8,6 +8,7 @@ import torch
 
 POINT_PARAMETERS = ("_xyz", "_features_dc", "_features_rest", "_opacity", "_scaling",
                     "_rotation", "_t", "_scaling_t", "_rotation_r")
+MIN_TRANSFER_ELEMENTS = 65_536
 
 
 def _camera_copy(camera, device):
@@ -61,13 +62,36 @@ def _refresh_field(pending, replica, inputs):
     pending.clear()
 
 
+class GradientTransfers:
+    """Queue ready peer leaves on dedicated streams, not either render stream."""
+
+    def __init__(self, peer, owner):
+        self.send = torch.cuda.Stream(device=peer)
+        self.receive = torch.cuda.Stream(device=owner)
+
+    def copy(self, grad):
+        self.send.wait_stream(torch.cuda.current_stream(grad.device))
+        grad.record_stream(self.send)
+        # CUDA tensor copies order the current streams on both devices. Select
+        # both explicitly so no wait is inserted into the owner's backward.
+        with torch.cuda.stream(self.send), torch.cuda.stream(self.receive):
+            return grad.to(self.receive.device, non_blocking=True)
+
+    def join(self, gradients):
+        consumer = torch.cuda.current_stream(self.receive.device)
+        consumer.wait_stream(self.receive)
+        for grad in gradients:
+            grad.record_stream(consumer)
+
+
 class DualTraining:
     """Persistent render replica; exchange gradients before the single logical Adam step."""
 
-    def __init__(self, pool, model, cameras, background, perceptual, device):
+    def __init__(self, pool, model, cameras, background, perceptual, device, *, overlap=False):
         self.pool = pool
         self.device = device
         self.owner = model
+        self.transfers = GradientTransfers(device, model._xyz.device) if overlap else None
         self.primary = (model, cameras, background, perceptual)
         self.peer = copy(model)
         self.peer.optimizer = None
@@ -114,8 +138,24 @@ class DualTraining:
             }
 
     def _second(self, backward, sample):
-        with torch.cuda.device(self.device) if self.device.type == "cuda" else nullcontext():
-            return backward(1, sample, self.peer, self.cameras, self.background, self.perceptual)
+        staged = {}
+
+        def ready(leaf):
+            if leaf in staged:
+                raise RuntimeError("Peer gradient accumulated twice during one backward")
+            staged[leaf] = self.transfers.copy(leaf.grad)
+
+        with ExitStack() as stack:
+            if self.device.type == "cuda":
+                stack.enter_context(torch.cuda.device(self.device))
+            if self.transfers:
+                # Register only on this step's trainable leaves. SH still uses
+                # the sparse, bidirectional exchange after visibility is known.
+                for _, target in self.point_pairs + self.fixed_pairs:
+                    if target.requires_grad and target.numel() >= MIN_TRANSFER_ELEMENTS:
+                        stack.enter_context(target.register_post_accumulate_grad_hook(ready))
+            result = backward(1, sample, self.peer, self.cameras, self.background, self.perceptual)
+        return result, staged
 
     def backward(self, backward, batch):
         self.peer.active_sh_degree = self.owner.active_sh_degree
@@ -125,12 +165,14 @@ class DualTraining:
                 target.requires_grad_(source.requires_grad)
         pending = self.pool.submit(self._second, backward, batch[1])
         first = backward(0, batch[0], *self.primary)
-        second = pending.result()
+        second, staged = pending.result()
         _sum_sh_gradients(self.owner, self.peer, first.visible, second.visible)
+        if staged:
+            self.transfers.join(staged.values())
         for source, target in self.point_pairs + self.fixed_pairs:
             if target.grad is None:
                 continue
-            gradient = target.grad.to(source.device, non_blocking=True)
+            gradient = staged.pop(target) if target in staged else target.grad.to(source.device, non_blocking=True)
             if source.grad is None:
                 source.grad = gradient
             else:

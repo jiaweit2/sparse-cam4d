@@ -10,8 +10,8 @@ import sys
 from tempfile import TemporaryDirectory
 
 from download_models import LORA_REPO, LORA_REVISION, VGGT_REVISION, WAN_REPO, WAN_REVISION, WEIGHTS
-from preprocess.runtime import (CAPTURE_SIZE, ROOT, RUNTIME, TRAIN_ITERATIONS, ensure_python, prepare_runtime,
-                                require_capture_size)
+from preprocess.runtime import (CAPTURE_SIZE, ROOT, RUNTIME, TRAIN_ITERATIONS, capture_settings, ensure_python,
+                                prepare_runtime, require_capture_size)
 from utils.checkpoints import (EXTRACTED, PREPARED, PROJECTED, checkpoint_path, finish_stage,
                                latest_checkpoint, sha256, stage_digest)
 
@@ -206,6 +206,7 @@ def run(args):
                 if stage != "done":
                     staged.append((output, None, stage, checkpoint))
                 continue
+            expected.update(capture_settings())
             scene = Path(tmp) / str(i)
             (scene / "images").mkdir(parents=True)
             manifest = decode(videos, args.frames, scene / "images")

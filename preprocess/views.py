@@ -14,8 +14,8 @@ from tqdm import tqdm
 
 from download_models import LORA_REPO, LORA_REVISION, VGGT_DIR, WAN_REPO, WAN_REVISION
 from utils.checkpoints import PROJECTED, PREPARED, finish_stage
-from .runtime import (CLIP_FRAMES, TRAIN_ITERATIONS, check_cuda, refinement_workers, require_capture_size,
-                      turing_attention)
+from .runtime import (CLIP_FRAMES, TRAIN_ITERATIONS, capture_settings, check_cuda, refinement_workers,
+                      require_capture_size, turing_attention)
 from .utils.sfm_utils import store_ply_with_time
 from .utils.transforms_utils import extend_anchor_to_all_timestamps
 
@@ -118,7 +118,7 @@ def depth_scale(anchors, poses):
     return scale
 
 
-def unproject(camera, rgb, depth, confidence):
+def unproject(camera, rgb, depth, confidence, device=None):
     """Back-project RGB pixels using the fixed source K and pose, preserving depth edges."""
     size = (camera["width"], camera["height"])
     valid = np.isfinite(depth) & (depth > 0)
@@ -129,6 +129,9 @@ def unproject(camera, rgb, depth, confidence):
     trusted = reliable & (confidence >= threshold)
     z = np.asarray(Image.fromarray(depth.astype(np.float32)).resize(size, Image.Resampling.NEAREST))
     mask = np.asarray(Image.fromarray(trusted).resize(size, Image.Resampling.NEAREST))
+    if device is not None:
+        from .projection import unproject_tensor
+        return unproject_tensor(camera, rgb, z, mask, device)
     y, x = np.nonzero(np.isfinite(z) & (z > 0))
     z = z[y, x]
     xyz = np.column_stack(((x - camera["cx"]) * z / camera["fx"],
@@ -173,7 +176,39 @@ def projection_path(scene, t, camera):
     return scene / "preprocess" / f"time_{t:04d}" / "projected" / Path(camera["file_path"]).name
 
 
-def project_timestamp(model, scene, t, paths, size, prediction_size, views_per_gap, cameras):
+def project_group(anchors, images, depth, confidence, targets, calibrate, device=None):
+    combine, rasterize = np.concatenate, project
+    if device is not None:
+        import torch
+        from .projection import project_tensor
+        combine, rasterize = torch.cat, project_tensor
+    clouds = [unproject(cam, rgb, z, conf, device)
+              for cam, rgb, z, conf in zip(anchors, images, depth, confidence, strict=True)]
+    points, colors, trusted = (combine(parts) for parts in zip(*clouds))
+    del clouds
+    calibration = None
+    if calibrate:
+        calibration = points[trusted], colors[trusted]
+        if device is not None:
+            calibration = tuple(part.cpu().numpy() for part in calibration)
+    return calibration, [rasterize(cam, points, colors, trusted) for cam in targets]
+
+
+def project_with_fallback(group, projection, device, t):
+    import torch
+
+    try:
+        return project_group(*group, device=device)
+    except torch.cuda.OutOfMemoryError:
+        if projection != "auto" or device is None:
+            raise
+        print(f"Projection {device} out of memory at time {t}; retrying entire group on CPU", flush=True)
+    torch.cuda.empty_cache()
+    return project_group(*group)
+
+
+def project_timestamp(model, scene, t, paths, size, prediction_size, views_per_gap, cameras,
+                      projection="cpu", device=None):
     images, inputs = [], []
     for path in paths:
         with Image.open(path) as image:
@@ -186,13 +221,11 @@ def project_timestamp(model, scene, t, paths, size, prediction_size, views_per_g
         cameras = camera_path(poses, intrinsics, prediction_size, size, views_per_gap)
     anchors = [c for c in cameras if c["is_true_image"]]
     targets = [c for c in cameras if not c["is_true_image"]]
-    scale = depth_scale(anchors, poses)
-    clouds = [unproject(cam, rgb, z * scale, conf)
-              for cam, rgb, z, conf in zip(anchors, images, depth, confidence, strict=True)]
-    points, colors, trusted = (np.concatenate(parts) for parts in zip(*clouds))
-    del clouds, images, inputs
+    depth = depth * depth_scale(anchors, poses)
+    group = (anchors, images, depth, confidence, targets, t == 0)
+    calibration, projections = project_with_fallback(group, projection, device, t)
     if t == 0:
-        save_calibration(scene, cameras, points[trusted], colors[trusted])
+        save_calibration(scene, cameras, *calibration)
     workspace = scene / "preprocess" / f"time_{t:04d}"
     (workspace / "diffusion").mkdir(parents=True, exist_ok=True)
     (workspace / "projected").mkdir(exist_ok=True)
@@ -201,8 +234,7 @@ def project_timestamp(model, scene, t, paths, size, prediction_size, views_per_g
     if t == 0:
         for path, cam in zip(paths, anchors, strict=True):
             shutil.copyfile(path, workspace / cam["file_path"])
-    for target in targets:
-        rgba = project(target, points, colors, trusted)
+    for target, rgba in zip(targets, projections, strict=True):
         coverage = (rgba[..., 3] > 0).mean()
         if coverage < MIN_COVERAGE:
             raise ValueError(f"Insufficient projection coverage ({coverage:.1%}) at time {t}, "
@@ -211,7 +243,7 @@ def project_timestamp(model, scene, t, paths, size, prediction_size, views_per_g
     return cameras
 
 
-def project_worker(rank, scene, frames, views_per_gap, size, groups, rig_ready):
+def project_worker(rank, scene, frames, views_per_gap, size, groups, rig_ready, settings):
     import torch
 
     try:
@@ -229,10 +261,14 @@ def project_worker(rank, scene, frames, views_per_gap, size, groups, rig_ready):
         torch.cuda.set_device(rank)
         check_cuda(rank)
         model = load_vggt(device=f"cuda:{rank}")
-        # VGGT uses 14-pixel patches; fit the long edge to 518 without cropping.
-        prediction_size = tuple(max(1, round(37 * dim / max(size))) * 14 for dim in size)
+        patches = settings["vggt_edge"] // 14
+        prediction_size = tuple(max(1, round(patches * dim / max(size))) * 14 for dim in size)
+        mode = settings["projection"]
+        device = f"cuda:{rank}" if mode == "cuda" or (mode == "auto" and torch.cuda.is_available()) else None
+        print(f"VGGT cuda:{rank}: geometry {prediction_size}, projection {device or 'cpu'} ({mode})", flush=True)
         for t in tqdm(timestamps, desc=f"VGGT cuda:{rank} projections", position=rank):
-            cameras = project_timestamp(model, scene, t, frames[t], size, prediction_size, views_per_gap, cameras)
+            cameras = project_timestamp(model, scene, t, frames[t], size, prediction_size, views_per_gap, cameras,
+                                        mode, device)
             if t == 0:
                 print("VGGT cuda:0: fixed rig and vggt.ply ready from timestamp 0", flush=True)
                 if rig_ready is not None:
@@ -241,7 +277,7 @@ def project_worker(rank, scene, frames, views_per_gap, size, groups, rig_ready):
         raise RuntimeError(f"Interrupted VGGT worker on cuda:{rank}") from error
 
 
-def project_scene(scene, files, views_per_gap):
+def project_scene(scene, files, views_per_gap, settings=None):
     import torch.multiprocessing as mp
 
     # Only paths cross process boundaries. Each worker decodes one synchronized group at a time.
@@ -254,11 +290,12 @@ def project_scene(scene, files, views_per_gap):
     workers = min(refinement_workers(), max(1, len(frames) - 1))
     groups = [range(rank, len(frames), workers) for rank in range(workers)]
     args = (scene, frames, views_per_gap, size, groups)
+    settings = settings or capture_settings()
     if workers == 1:
-        project_worker(0, *args, None)
+        project_worker(0, *args, None, settings)
     else:
         ready = mp.get_context("spawn").Event()
-        mp.spawn(project_worker, args=(*args, ready), nprocs=workers)
+        mp.spawn(project_worker, args=(*args, ready, settings), nprocs=workers)
 
 
 def read_projection(scene, t, camera):
@@ -303,7 +340,7 @@ def refine_views(refine, scene, targets, frames):
             del video, mask, result
 
 
-def refine_worker(rank, scene, groups, frames, load_lock):
+def refine_worker(rank, scene, groups, frames, load_lock, settings):
     import torch
 
     try:
@@ -315,14 +352,14 @@ def refine_worker(rank, scene, groups, frames, load_lock):
             from .wan import WanRefiner
 
             print(f"Wan cuda:{rank}: virtual cameras {[cam['id'] for cam in groups[rank]]}", flush=True)
-            refine = WanRefiner(device=f"cuda:{rank}")
+            refine = WanRefiner(device=f"cuda:{rank}", precision=settings["wan_precision"], tile=settings["wan_tile"])
         refine_views(refine, scene, groups[rank], frames)
     except KeyboardInterrupt as error:
         # torch.multiprocessing.spawn otherwise treats an interrupted child as successful.
         raise RuntimeError(f"Interrupted Wan worker on cuda:{rank}") from error
 
 
-def refine_scene(scene, cameras, frames):
+def refine_scene(scene, cameras, frames, settings=None):
     import torch.multiprocessing as mp
 
     targets = [cam for cam in cameras if not cam["is_true_image"]]
@@ -331,12 +368,13 @@ def refine_scene(scene, cameras, frames):
         raise ValueError("Expected distinct virtual camera IDs and output paths")
     workers = min(len(targets), refinement_workers())
     groups = [targets[rank::workers] for rank in range(workers)]
+    settings = settings or capture_settings()
     if workers == 1:
-        refine_worker(0, scene, groups, frames, nullcontext())
+        refine_worker(0, scene, groups, frames, nullcontext(), settings)
     else:
         lock = mp.get_context("spawn").Lock()
         # spawn joins both workers and terminates the sibling on failure.
-        mp.spawn(refine_worker, args=(scene, groups, frames, lock), nprocs=workers)
+        mp.spawn(refine_worker, args=(scene, groups, frames, lock, settings), nprocs=workers)
 
 
 def finish_scene(scene, files, frames, num_views):
@@ -379,7 +417,7 @@ def main():
     args = parser.parse_args()
     scene = args.scene.resolve()
     capture = json.loads((scene / "capture.json").read_text())
-    require_capture_size(capture, scene)
+    settings = require_capture_size(capture, scene)
     if (capture.get("model") != WAN_REPO or capture.get("revision") != WAN_REVISION
             or capture.get("lora") != LORA_REPO or capture.get("lora_revision") != LORA_REVISION):
         raise ValueError(f"Expected a fresh Wan2.2 TI2V-5B + NonAR DMD LoRA capture: {scene / 'capture.json'}")
@@ -387,14 +425,14 @@ def main():
     files = {f"cam{i:02d}": [scene / f"images/cam{i:02d}_{t:04d}.png" for t in range(frames)]
              for i in range(len(capture["videos"]))}
     if args.stage == "project":
-        project_scene(scene, files, capture["views_per_gap"])
+        project_scene(scene, files, capture["views_per_gap"], settings)
         finish_stage(scene, PROJECTED)
     else:
         cameras = json.loads((scene / ANCHOR_FILE).read_text())
         if (sum(c["is_true_image"] for c in cameras) != len(files)
                 or len(cameras) != (len(files) - 1) * (capture["views_per_gap"] + 1) + 1):
             raise ValueError("Camera path does not match the input views")
-        refine_scene(scene, cameras, frames)
+        refine_scene(scene, cameras, frames, settings)
         finish_scene(scene, files, frames, len(cameras))
         finish_stage(scene, PREPARED)
 

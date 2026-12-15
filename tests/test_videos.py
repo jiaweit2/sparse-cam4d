@@ -20,7 +20,7 @@ import torch
 
 import download_models as models
 import run
-from preprocess import runtime, views, wan
+from preprocess import projection, runtime, views, wan
 from preprocess.views import project_worker, refine_worker
 from utils.data_utils import SharedCameraDataset
 
@@ -48,6 +48,14 @@ def geometry(model, rgb):
 
 
 class T4RuntimeTests(unittest.TestCase):
+    def test_tuning_switches_reject_ambiguous_values(self):
+        for name in ("PREFETCH", "COMPILE", "OVERLAP"):
+            with patch.dict(os.environ, {f"SPARSECAM4D_{name}": "yes"}), self.assertRaisesRegex(ValueError, name):
+                runtime.preflight_cuda(training_only=True)
+        for name in ("VGGT_EDGE", "PROJECTION", "WAN_PRECISION", "WAN_TILE"):
+            with patch.dict(os.environ, {f"SPARSECAM4D_{name}": "invalid"}), self.assertRaisesRegex(ValueError, name):
+                runtime.capture_settings()
+
     def test_preflight_checks_each_selected_worker_even_on_training_resume(self):
         gpu = SimpleNamespace(name="Tesla T4", major=7, minor=5, total_memory=15360 * 1024**2)
         with (patch.dict(os.environ, SPARSECAM4D_TRAIN_GPUS="1"),
@@ -299,7 +307,7 @@ class VideoTests(unittest.TestCase):
                 run.main()
 
         self.assertEqual(stages, ["project", "refine", "train"])
-        refiner.assert_called_once_with(device="cuda:0")
+        refiner.assert_called_once_with(device="cuda:0", precision="fp32", tile="auto")
         prepare.assert_called_once_with()
         load.assert_called_once_with(device="cuda:0")
         self.assertEqual(predict.call_count, 2)
@@ -310,6 +318,8 @@ class VideoTests(unittest.TestCase):
         self.assertEqual(originals, {p: p.read_bytes() for p in self.videos.iterdir()})
         capture = json.loads((self.scene / "capture.json").read_text())
         self.assertEqual(capture["capture_size"], [1280, 720])
+        self.assertEqual((capture["vggt_edge"], capture["projection"], capture["wan_precision"], capture["wan_tile"]),
+                         (518, "auto", "fp32", "auto"))
         self.assertEqual((capture["size"], capture["fps"], capture["frames"]), ([1920, 1080], "6", 2))
         self.assertEqual(run.resume_scene(self.scene, capture), ("train", None))
         cfg = OmegaConf.load(self.scene / "train.yaml")
@@ -369,6 +379,38 @@ class VideoTests(unittest.TestCase):
         for rgb, _, mask in data.__getitems__([0, len(data) - 1]):
             self.assertEqual(rgb.shape, (3, 720, 1280))
             self.assertEqual(mask.shape, (1, 720, 1280))
+
+    def test_stored_preprocessing_policy_survives_resume_without_changing_old_720p_receipts(self):
+        options = dict(SPARSECAM4D_VGGT_EDGE="672", SPARSECAM4D_PROJECTION="cuda",
+                       SPARSECAM4D_WAN_PRECISION="fp16", SPARSECAM4D_WAN_TILE="256")
+        args = ["run.py", str(self.videos), "--output", str(self.scene)]
+        with (patch.object(sys, "argv", args), patch.object(run, "ensure_python"),
+              patch.object(run, "prepare_runtime"), patch.object(run, "train_scene") as train):
+            with patch.dict(os.environ, options):
+                run.main()
+            args.append("--resume")
+            manifest = self.scene / "capture.json"
+            capture = json.loads(manifest.read_text())
+            self.assertEqual(runtime.capture_settings(capture),
+                             dict(vggt_edge=672, projection="cuda", wan_precision="fp16", wan_tile="256"))
+            run.main()
+            train.assert_called_with(self.scene, "project", None)
+            train.reset_mock()
+            for var, conflict in zip(options, ("518", "cpu", "fp32", "auto")):
+                with patch.dict(os.environ, {var: conflict}), self.assertRaisesRegex(SystemExit, var):
+                    run.main()
+            train.assert_not_called()
+            for key in runtime.capture_settings(capture):
+                del capture[key]
+            manifest.write_text(json.dumps(capture))
+            run.finish_stage(self.scene, run.EXTRACTED)
+            digest = run.stage_digest(self.scene, run.EXTRACTED)
+            run.main()
+            self.assertEqual(runtime.capture_settings(capture),
+                             dict(vggt_edge=518, projection="cpu", wan_precision="fp32", wan_tile="256"))
+            with patch.dict(os.environ, SPARSECAM4D_PROJECTION="auto"), self.assertRaisesRegex(SystemExit, "conflicts"):
+                run.main()
+            self.assertEqual(run.stage_digest(self.scene, run.EXTRACTED), digest)
 
     def test_resume_refuses_legacy_or_different_capture_profile_even_with_a_valid_receipt(self):
         args = ["run.py", str(self.videos), "--output", str(self.scene)]
@@ -471,7 +513,7 @@ class VideoTests(unittest.TestCase):
             views.camera_poses(np.tile(np.eye(4)[:3], (4, 1, 1)), k)
 
 
-def cpu_project_worker(rank, scene, frames, views_per_gap, size, groups, rig_ready, *, barrier=None, failure=None):
+def cpu_project_worker(rank, scene, frames, views_per_gap, size, groups, rig_ready, settings, *, barrier=None, failure=None):
     """Keep the actual scheduling, calibration, scale alignment, masking and writes."""
     seen = []
 
@@ -495,7 +537,7 @@ def cpu_project_worker(rank, scene, frames, views_per_gap, size, groups, rig_rea
     with (patch.object(torch.cuda, "set_device") as select, patch.object(views, "check_cuda") as check,
           patch.object(views, "load_vggt") as load, patch.object(views, "predict_geometry", predict),
           patch.object(views, "save_calibration", wraps=views.save_calibration) as save):
-        project_worker(rank, scene, frames, views_per_gap, size, groups, rig_ready)
+        project_worker(rank, scene, frames, views_per_gap, size, groups, rig_ready, settings)
         select.assert_called_once_with(rank)
         check.assert_called_once_with(rank)
         load.assert_called_once_with(device=f"cuda:{rank}")
@@ -506,7 +548,7 @@ def cpu_project_worker(rank, scene, frames, views_per_gap, size, groups, rig_rea
         (scene / f"vggt-{rank}").write_text(json.dumps([os.environ["CUDA_VISIBLE_DEVICES"], seen]))
 
 
-def cpu_worker(rank, scene, groups, frames, load_lock):
+def cpu_worker(rank, scene, groups, frames, load_lock, settings):
     """Run the real worker in a spawned CPU process with only CUDA and inference replaced."""
     generator = torch.Generator()
 
@@ -515,16 +557,80 @@ def cpu_worker(rank, scene, groups, frames, load_lock):
 
     with (patch.object(torch.cuda, "set_device") as select, patch.object(views, "check_cuda") as check,
           patch.object(wan, "WanRefiner", return_value=Mock(generator=generator, side_effect=complete)) as load):
-        refine_worker(rank, scene, groups, frames, load_lock)
+        refine_worker(rank, scene, groups, frames, load_lock, settings)
         select.assert_called_once_with(rank)
         check.assert_called_once_with(rank)
-        load.assert_called_once_with(device=f"cuda:{rank}")
+        load.assert_called_once_with(device=f"cuda:{rank}", precision=settings["wan_precision"], tile=settings["wan_tile"])
         (scene / f"worker-{rank}").write_text(json.dumps({
             "mask": os.environ["CUDA_VISIBLE_DEVICES"], "ids": [c["id"] for c in groups[rank]],
         }))
 
 
 class ProjectionTests(unittest.TestCase):
+    def test_tensor_unprojection_filters_invalid_rows_before_calibration(self):
+        camera = dict(width=4, height=2, fx=1, fy=1, cx=0, cy=0, transform_matrix=np.eye(4).tolist())
+        depth = np.array([[1, 0, np.nan, 3], [np.inf, -1, 2, np.finfo(np.float32).max]], np.float32)
+        colors = np.arange(24, dtype=np.uint8).reshape(2, 4, 3)
+        trusted = np.ones((2, 4), bool)
+        trusted[0, 3] = False
+        xyz, rgb, mask = projection.unproject_tensor(camera, colors, depth, trusted, "cpu")
+        np.testing.assert_array_equal(xyz, [[0, 0, 1], [9, 0, 3], [4, 2, 2]])
+        np.testing.assert_array_equal(rgb, colors.reshape(-1, 3)[[0, 3, 6]])
+        self.assertEqual(mask.tolist(), [True, False, True])
+        blank = projection.project_tensor(camera, xyz[:0], rgb[:0], mask[:0])
+        np.testing.assert_array_equal(blank, np.zeros((2, 4, 4), dtype=np.uint8))
+
+    def test_tensor_rasterizer_matches_cpu_across_chunk_ties_occluders_and_invalid_depth(self):
+        camera = dict(width=4, height=2, fx=1, fy=1, cx=0, cy=0, transform_matrix=np.eye(4).tolist())
+        points = np.array([[0, 0, 1], [2, 0, 2], [2, 0, 1], [0, 0, 1], [1, 0, 1],
+                           [2, 0, 1], [0, 0, -1], [np.nan, 0, 1], [90, 0, 1]], np.float32)
+        colors = np.arange(3 * len(points), dtype=np.uint8).reshape(-1, 3)
+        trusted = np.array([True, True, True, True, False, False, True, True, True])
+        reference = views.project(camera, points, colors, trusted)
+        self.assertEqual(reference[0, :, 3].tolist(), [255, 0, 255, 0])
+        np.testing.assert_array_equal(reference[0, 0, :3], colors[3])
+        for chunk in (1, 3, len(points)):
+            actual = projection.project_tensor(camera, *(torch.tensor(x) for x in (points, colors, trusted)),
+                                               chunk_size=chunk)
+            np.testing.assert_array_equal(actual, reference)
+
+    def compare_group(self, device):
+        images = np.random.default_rng(42).integers(0, 256, (5, 90, 160, 3), dtype=np.uint8)
+        poses, k, depth, conf = geometry(None, images[:, ::2, ::2])
+        depth[1, 3:6] = np.nan
+        cameras = views.camera_path(poses, k, (80, 45), (160, 90), 1)
+        group = cameras[::2], images, depth, conf, cameras[1::2], True
+        reference, masks = views.project_group(*group)
+        calibration, projected = views.project_group(*group, device=device)
+        np.testing.assert_allclose(calibration[0], reference[0], atol=1e-6)
+        np.testing.assert_array_equal(calibration[1], reference[1])
+        np.testing.assert_array_equal(projected, masks)
+
+    def test_tensor_calibration_depth_scaling_and_projection(self):
+        self.compare_group("cpu")
+
+    @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA")
+    def test_cuda_projection(self):
+        self.compare_group("cuda:0")
+
+    def test_auto_retries_only_projection_oom_and_explicit_cuda_fails_closed(self):
+        with (patch.object(views, "project_group", side_effect=[torch.cuda.OutOfMemoryError(), "cpu"]) as project,
+              patch.object(torch.cuda, "empty_cache")):
+            self.assertEqual(views.project_with_fallback(("same",), "auto", "cuda:1", 42), "cpu")
+            self.assertEqual(project.call_args_list, [call("same", device="cuda:1"), call("same")])
+        with patch.object(views, "project_group", side_effect=torch.cuda.OutOfMemoryError):
+            with self.assertRaises(torch.cuda.OutOfMemoryError):
+                views.project_with_fallback((), "cuda", "cuda:0", 0)
+
+    def test_high_detail_targets_correct_worker_and_patch_aligned_shape(self):
+        settings = dict(vggt_edge=672, projection="auto")
+        with (patch.object(torch.cuda, "set_device"), patch.object(torch.cuda, "is_available", return_value=True),
+              patch.object(views, "load_vggt"), patch.object(views, "check_cuda"),
+              patch.object(views, "project_timestamp") as project):
+            project_worker(0, None, [[0] * 5], 1, (1280, 720), [range(1)], None, settings)
+            self.assertEqual(project.call_args.args[5], (672, 378))
+            self.assertEqual(project.call_args.args[-2:], ("auto", "cuda:0"))
+
     def test_vggt_parallel_projection_failures_resume_and_match_serial_for_uneven_groups(self):
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, CUDA_VISIBLE_DEVICES="GPU-b,GPU-a"):
             scene = Path(tmp).resolve()

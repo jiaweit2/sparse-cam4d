@@ -1,10 +1,11 @@
 """Run the pinned Wan and adapter APIs on CPU with miniature, locally initialized components."""
+from copy import deepcopy
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import weakref
 
 from diffusers import AutoencoderKLWan, UniPCMultistepScheduler, WanPipeline, WanTransformer3DModel
@@ -66,6 +67,93 @@ def tiny_adapter(folder):
 
 
 class WanTests(unittest.TestCase):
+    @torch.inference_mode()
+    def test_selective_ffn_replays_failed_window_in_fp32_with_identical_conditioning_and_noise(self):
+        pipe = tiny_pipeline()
+        refine = wan.WanRefiner.__new__(wan.WanRefiner)
+        refine.device = torch.device("cpu")
+        refine.vae = pipe.vae.eval()
+        refine.transformer = deepcopy(pipe.transformer.eval().half())
+        refine.mean, refine.std = 0., 1.
+        refine.scheduler = pipe.scheduler
+        refine.prompt = torch.rand(1, 8, 32)
+        refine.generator = torch.Generator().manual_seed(12)
+        wan.compact_weights(refine.transformer)
+        video = np.full((5, 32, 64, 3), 124, dtype=np.uint8)
+        mask = np.ones(video.shape[:-1], bool)
+        mask[1:, :, 32:] = False
+        reference = refine(video, mask)
+        expected_state = refine.generator.get_state()
+        refine.generator.manual_seed(12)
+        refine.transformer = pipe.transformer
+        refine.ffn_linears = wan.compact_weights(refine.transformer, fp16_ffn=True)
+        allowed = {layer.weight for layer in refine.ffn_linears}
+        block = refine.transformer.blocks[0]
+        calls = []
+
+        class Observe(torch.overrides.TorchFunctionMode):
+            def __torch_function__(self, func, types, args=(), kwargs=None):
+                if func is wan.F.linear:
+                    if args[1].dtype == torch.float16:
+                        assert args[1] in allowed
+                    calls.append((args[0].dtype, args[1].dtype))
+                if func is wan.F.scaled_dot_product_attention:
+                    assert all(t.dtype == torch.float32 for t in args[:3])
+                return func(*args, **(kwargs or {}))
+
+        passes = []
+
+        def overflow(module, inputs, output):
+            passes.append(output.dtype)
+            if len(passes) == 3:
+                return torch.full_like(output, float("inf"))
+
+        with (Observe(), block.ffn.register_forward_hook(overflow),
+              patch.object(refine.scheduler, "add_noise", wraps=refine.scheduler.add_noise) as noisy,
+              patch("builtins.print") as log):
+            actual = refine(video, mask)
+        self.assertEqual(calls.count((torch.float16, torch.float16)), 3 * 30 * 2)
+        self.assertEqual(passes, [torch.float32] * 7)
+        self.assertIn("same noise", log.call_args.args[0])
+        self.assertIs(noisy.call_args_list[0].args[1], noisy.call_args_list[1].args[1])
+        torch.testing.assert_close(refine.generator.get_state(), expected_state)
+        np.testing.assert_array_equal(actual, reference)
+        with (block.ffn.register_forward_hook(lambda m, args, out: torch.full_like(out, torch.nan)),
+              self.assertRaisesRegex(FloatingPointError, "Non-finite")):
+            refine(video, mask)
+
+    def test_per_device_tile_selection_and_oom_retry(self):
+        device = torch.device("cuda:1")
+        with patch.object(torch.cuda, "mem_get_info") as memory:
+            self.assertEqual(wan.vae_tile_size(device, "256"), 256)
+            memory.assert_not_called()
+            for free, tile in ((2, 256), (3, 320), (5, 384)):
+                memory.return_value = (free * 1024**3, 15 * 1024**3)
+                self.assertEqual(wan.vae_tile_size(device, "auto"), tile)
+                memory.assert_called_with(device)
+        refiner = wan.WanRefiner.__new__(wan.WanRefiner)
+        refiner.device, refiner.tile_size, refiner.vae = device, 384, Mock()
+        video = torch.rand(1, 3, 5, 320, 640)
+        sizes = []
+
+        def encode(tile):
+            sizes.append(tile.shape[-1])
+            if len(sizes) == 2:
+                raise torch.cuda.OutOfMemoryError("tile")
+            return tile[:, :, ::4, ::16, ::16]
+
+        with patch.object(torch.cuda, "empty_cache") as release:
+            latent = refiner._tiled(video, encode)
+            refiner.vae.clear_cache.assert_called_once()
+            release.assert_called_once()
+            self.assertEqual(refiner.tile_size, 256)
+            self.assertEqual(sizes[0], 384)
+            self.assertLessEqual(max(sizes[2:]), 256)
+            torch.testing.assert_close(latent, video[:, :, ::4, ::16, ::16])
+            with self.assertRaises(torch.cuda.OutOfMemoryError):
+                refiner._tiled(video, Mock(side_effect=torch.cuda.OutOfMemoryError))
+            release.assert_called_once()
+
     def test_local_pipeline_conditions_on_the_entire_clip_and_freezes_observations(self):
         self.addCleanup(torch.set_num_threads, torch.get_num_threads())
         torch.set_num_threads(1)
@@ -229,18 +317,19 @@ class WanTests(unittest.TestCase):
 
         def encode(tile):
             self.assertEqual(tile.size(2), 17)
-            self.assertLessEqual(max(tile.shape[-2:]), 256)
+            self.assertLessEqual(max(tile.shape[-2:]), tile_size)
             return tile[:, :, ::4, ::16, ::16]
 
         def decode(tile):
             self.assertEqual(tile.size(2), 5)
-            self.assertLessEqual(max(tile.shape[-2:]), 16)
+            self.assertLessEqual(max(tile.shape[-2:]), tile_size // 16)
             return tile.repeat_interleave(16, -1).repeat_interleave(16, -2)
 
-        encoded = wan.tiled_vae(video, encode)
-        torch.testing.assert_close(encoded, video[:, :, ::4, ::16, ::16])
-        decoded = wan.tiled_vae(encoded, decode, decode=True)
-        torch.testing.assert_close(decoded, encoded.repeat_interleave(16, -1).repeat_interleave(16, -2))
+        for tile_size in (256, 320, 384):
+            encoded = wan.tiled_vae(video, encode, tile_size=tile_size)
+            torch.testing.assert_close(encoded, video[:, :, ::4, ::16, ::16])
+            decoded = wan.tiled_vae(encoded, decode, decode=True, tile_size=tile_size)
+            torch.testing.assert_close(decoded, encoded.repeat_interleave(16, -1).repeat_interleave(16, -2))
 
     @torch.inference_mode()
     def test_tiled_residual_vae_handles_first_frame_and_partial_tiles(self):

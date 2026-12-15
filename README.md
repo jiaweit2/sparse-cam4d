@@ -37,6 +37,8 @@ bash /kaggle/temp/launch-t4.sh --kaggle
 and save its output separately**. Use the cell above in a fresh Kaggle
 session without `--restore` for 720p. The launcher rejects missing or
 different capture profiles without overwriting the old data.
+See [performance controls](#dual-t4-performance-controls) before changing
+geometry or Wan settings on a new run.
 
 The [launcher](launch.sh)
 uses `dual-t4` in `/kaggle/temp/sparsecam4d-t4`. It can migrate its own clean,
@@ -186,11 +188,70 @@ storage, estimated demand, and RGB, SSIM and LPIPS hits/misses for that
 window. The peaks exclude non-PyTorch allocations and aren't whole-job peaks.
 
 Compare matching **distortion-active** windows such as 7,011–7,060, not
-the initial 11–60 before distortion starts. The trainer continues and
-repeats the measurement after each 1,000-step boundary without saving. Later matching
+the initial 11–60 before distortion starts. The trainer repeats the
+measurement every 1,000 steps, independent of the save schedule. Later matching
 windows show the effect of a warm image cache. Check point counts, SH
 degree and cache hits: densification and PCIe traffic can change throughput.
 **VRAM isn't pooled and speedup isn't guaranteed.**
+
+### Dual T4 performance controls
+
+For new scenes the normal cell uses CUDA projection when available, one
+batch of CPU read-ahead and adaptive Wan tiles. The other changes are
+opt-in. Set these variables before `bash ... --kaggle` or the Linux launcher:
+
+| Variable | Default | Alternatives |
+|---|---|---|
+| `SPARSECAM4D_PROJECTION` | `auto` | `cpu` for NumPy; `cuda` to require tensor projection without CPU fallback |
+| `SPARSECAM4D_VGGT_EDGE` | `518` | `672` for more geometry samples, not a larger training image |
+| `SPARSECAM4D_WAN_TILE` | `auto` | `256` to keep the original VAE tile size |
+| `SPARSECAM4D_WAN_PRECISION` | `fp32` | `fp16` for the transformer's feed-forward matrix multiplies only |
+| `SPARSECAM4D_PREFETCH` | `1` | `0` for synchronous image reads |
+| `SPARSECAM4D_COMPILE` | `0` | `1` to compile the fixed-resolution real-view SSIM loss |
+| `SPARSECAM4D_OVERLAP` | `0` | `1` to start large peer gradient copies during backward on two GPUs |
+
+For example, this **new-scene** cell tries the higher geometry resolution
+and the experimental compute paths together. For comparisons, change one
+option at a time. Do not launch a second job beside a running one.
+
+```bash
+%%bash
+set -euo pipefail
+mkdir -p /kaggle/temp
+curl -fsSL https://raw.githubusercontent.com/jiaweit2/sparse-cam4d/dual-t4/launch.sh -o /kaggle/temp/launch-t4.sh
+export SPARSECAM4D_VGGT_EDGE=672 SPARSECAM4D_WAN_PRECISION=fp16
+export SPARSECAM4D_COMPILE=1 SPARSECAM4D_OVERLAP=1
+bash /kaggle/temp/launch-t4.sh --kaggle
+```
+
+**Preprocessing is tied to the scene.** `capture.json` records `projection`,
+`vggt_edge`, `wan_tile` and `wan_precision`. Resume and restore use the saved
+values unless you explicitly set a conflicting value, in which case they
+stop. Unset conflicting variables or start a fresh scene. Missing fields in
+older 720p scenes mean CPU projection, 518, fixed 256 and FP32 respectively.
+Receipts stay unchanged. The last three switches in the table can change
+on resume without regenerating views.
+
+* VGGT logs the device, geometry and projection backend. For 16:9 footage,
+  672×378 replaces 518×294 for pose and depth only. This costs more VRAM
+  and is not guaranteed to improve geometry. GPU projection back-projects
+  all source pixels and resolves visibility in chunks; nearer untrusted
+  surfaces still occlude farther ones. `auto` retries the entire timestamp
+  on CPU on projection OOM, not a failed VGGT inference. Rounding at pixel
+  boundaries can differ between backends.
+* Wan logs the actual tile size per GPU after loading. `auto` selects 256,
+  320 or 384 pixels and retries a failed larger VAE operation at 256 on CUDA
+  OOM. The smaller size then stays in use on that worker. Tiling can affect
+  generated pixels. Selective FP16 leaves attention, normalization, residuals,
+  text encoding, VAE and scheduler math in FP32. Nonfinite predictions trigger
+  a logged FP32 replay using the same noise and conditioning. Finite results
+  may still differ; inspect generated regions. No option replaces trusted RGB.
+* Training logs the active switches. Read-ahead decodes only misses from the
+  next already sampled batch. SSIM compilation has a startup cost and can
+  change FP32 rounding; compiler failures are logged and fall back to eager.
+  Overlap uses dedicated CUDA streams for large non-SH gradients; the owner
+  waits before reduction. Sparse SH exchange and replica checks are unchanged.
+  Driver staging, PCIe contention and compiler overhead can outweigh any gain.
 
 ## Download models only (optional)
 
@@ -411,8 +472,8 @@ More frames also increase training memory and disk use.
    synchronized images. Missing or incompatible assets stop the run.
 3. Fit each original frame inside **1280×720** without cropping or changing
    aspect ratio or cadence. For 16:9 recordings, real images, virtual RGB
-   projections, masks and training targets are all 1280×720. VGGT still uses
-   a 518-pixel long edge for geometry; its intrinsics are scaled back to
+   projections, masks and training targets are all 1280×720. VGGT uses
+   a 518-pixel long edge by default; its intrinsics are scaled back to
    the fitted images. For Wan only, edge-pad to multiples of 32 (1280×736,
    not cropped to 704) and repeat the final frame to reach `4k+1` frames.
    The 48-channel VAE compresses space by 16 and time by 4.
@@ -423,10 +484,10 @@ More frames also increase training memory and disk use.
    It is released before loading the transformer. Wan validates all 300 LoRA
    pairs and fuses them layer by layer without changing the cached files.
    The transformer and VAE stay on the GPU across clips and cameras, storing
-   large projections and convolutions in FP16 but computing in FP32. Attention
+   large projections and convolutions in FP16 but computing in FP32 by default. Attention
    uses native PyTorch efficient kernels when available. The math fallback
    splits large queries to bound each score matrix, keeping every key and
-   value across the clip. The VAE blends 256-pixel tiles with 64-pixel
+   value across the clip. The VAE blends 256–384-pixel tiles with 64-pixel
    overlap, preserving the full timeline per tile. Rounding and tiling can
    change generated pixels relative to the 4090 workflow; trusted pixels
    are restored unchanged after removing the padding.

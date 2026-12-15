@@ -267,6 +267,11 @@ class KaggleTests(unittest.TestCase):
                 copy.assert_not_called()
                 self.assertEqual(manifest.read_text(), original)
                 self.assertEqual(self.scene.exists(), not restore)
+            manifest.write_text(json.dumps({"output": str(self.scene), "capture_size": [1280, 720]}))
+            with (patch.dict(os.environ, SPARSECAM4D_VGGT_EDGE="672"), patch.object(shutil, "copytree") as copy,
+                  self.assertRaisesRegex(ValueError, "saved vggt_edge=518")):
+                kaggle.prepare_scene(self.repo.parent, self.working, source if restore else None)
+            copy.assert_not_called()
 
     def test_disk_checks_include_shared_volume_and_existing_output_budget(self):
         with (patch.object(shutil, "disk_usage") as disk, patch.object(kaggle, "ENV", self.repo),

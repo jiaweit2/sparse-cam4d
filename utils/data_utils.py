@@ -121,6 +121,7 @@ class SharedCameraDataset(Dataset):
         self.rgb_cache = {} if rgb_cache_mib else None
         self.rgb_cache_free = rgb_cache_mib * 1024**2
         self.device_caches = []
+        self.prefetched = {}
         if self.cache_activate:
             self.shared_cached_image = shared_cache
             self.cache_lock = cache_lock  # 多线程安全保护
@@ -189,27 +190,44 @@ class SharedCameraDataset(Dataset):
     def __len__(self):
         return len(self.viewpoint_stack)
 
+    def prefetch(self, indices, pool):
+        # Inspect the caches on the training thread. The worker only opens and
+        # decodes files; all cache mutations and device work stay with the caller.
+        self.prefetched.clear()
+        for slot, index in enumerate(indices):
+            view = self.viewpoint_stack[index]
+            if not view.meta_only:
+                continue
+            key = (view.image_path, view.resolution)
+            if key in self.prefetched or (self.rgb_cache is not None and key in self.rgb_cache):
+                continue
+            if self.device_caches and key in self.device_caches[slot % len(self.device_caches)].entries:
+                continue
+            self.prefetched[key] = pool.submit(self._decode_image, view, bool(self.device_caches))
+
     def load_image(self, viewpoint_cam, compact=False):
-        path = viewpoint_cam.image_path
-        key = (path, viewpoint_cam.resolution)
+        key = (viewpoint_cam.image_path, viewpoint_cam.resolution)
         rgb = self.rgb_cache.get(key) if self.rgb_cache is not None else None
         if rgb is None:
-            with Image.open(path) as image_load:
-                # Video training uses opaque RGB PNGs. Keep alpha compositing for other inputs.
-                if (compact or self.rgb_cache is not None) and image_load.mode == "RGB" and "transparency" not in image_load.info:
-                    if image_load.size != viewpoint_cam.resolution:
-                        image_load = image_load.resize(viewpoint_cam.resolution)
-                    rgb = torch.from_numpy(np.array(image_load)).permute(2, 0, 1)
-                    # Keep the shared host copy for the other slot's independent misses.
-                    if self.rgb_cache is not None and rgb.nbytes <= self.rgb_cache_free:
-                        self.rgb_cache[key] = rgb
-                        self.rgb_cache_free -= rgb.nbytes
-                else:
-                    im_data = np.array(image_load.convert("RGBA"))
-        if rgb is not None:
-            if compact:
-                return rgb, None
-            return rgb / 255.0, torch.ones((1, *rgb.shape[1:]))
+            future = self.prefetched.get(key)
+            rgb, mask = future.result() if future is not None else self._decode_image(viewpoint_cam, compact)
+            if mask is not None:
+                return rgb, mask
+            if self.rgb_cache is not None and rgb.nbytes <= self.rgb_cache_free:
+                self.rgb_cache[key] = rgb
+                self.rgb_cache_free -= rgb.nbytes
+        if compact:
+            return rgb, None
+        return rgb / 255.0, torch.ones((1, *rgb.shape[1:]))
+
+    def _decode_image(self, viewpoint_cam, compact):
+        with Image.open(viewpoint_cam.image_path) as image_load:
+            # Video training uses opaque RGB PNGs. Keep alpha compositing for other inputs.
+            if (compact or self.rgb_cache is not None) and image_load.mode == "RGB" and "transparency" not in image_load.info:
+                if image_load.size != viewpoint_cam.resolution:
+                    image_load = image_load.resize(viewpoint_cam.resolution)
+                return torch.from_numpy(np.array(image_load)).permute(2, 0, 1), None
+            im_data = np.array(image_load.convert("RGBA"))
 
         norm_data = im_data / 255.0
         arr = norm_data[:,:,:3] * norm_data[:, :, 3:4] + self.bg * (1 - norm_data[:, :, 3:4])
@@ -292,6 +310,7 @@ class EpochAwareStratifiedSampler(torch.utils.data.Sampler):
 
         self.epoch = 0
         self.offset = 0
+        self.order = ()
 
     def set_epoch(self, epoch, offset=0):
         self.epoch = epoch
@@ -327,4 +346,5 @@ class EpochAwareStratifiedSampler(torch.utils.data.Sampler):
 
         full_batch = pseudo_sampled + real_sampled
         rng.shuffle(full_batch)
-        return iter(full_batch[self.offset:])
+        self.order = full_batch[self.offset:]
+        return iter(self.order)

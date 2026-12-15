@@ -28,11 +28,43 @@ TRAIN_ITERATIONS = MILESTONES[-1]
 VIDEO_DEPS = {"av": "15.1.0", "pillow": "11.2.1"}
 
 
+def capture_settings(capture=None):
+    """Freeze preprocessing choices per scene. Missing fields mean the original 720p pipeline."""
+    settings = {}
+    for key, choices, legacy in (
+        ("vggt_edge", (518, 672), 518),
+        ("projection", ("auto", "cpu", "cuda"), "cpu"),
+        ("wan_precision", ("fp32", "fp16"), "fp32"),
+        ("wan_tile", ("auto", "256"), "256"),
+    ):
+        variable = f"SPARSECAM4D_{key.upper()}"
+        saved = choices[0] if capture is None else capture.get(key, legacy)
+        if type(saved) is not type(legacy) or saved not in choices:
+            raise ValueError(f"Invalid {key} in capture.json: {saved!r}")
+        raw = os.environ.get(variable, str(saved))
+        if raw not in map(str, choices):
+            raise ValueError(f"Set {variable} to one of {choices}")
+        if capture is not None and raw != str(saved):
+            raise ValueError(f"{variable} conflicts with saved {key}={saved}. "
+                             "Unset it to resume or use a fresh output for different settings.")
+        settings[key] = type(legacy)(raw)
+    return settings
+
+
+def training_flag(name, default=False):
+    variable = f"SPARSECAM4D_{name}"
+    value = os.environ.get(variable, "1" if default else "0")
+    if value not in ("0", "1"):
+        raise ValueError(f"Set {variable} to 0 or 1.")
+    return value == "1"
+
+
 def require_capture_size(capture, scene):
     if not isinstance(capture, dict) or capture.get("capture_size") != list(CAPTURE_SIZE):
         raise ValueError(f"Missing or incompatible 1280x720 capture profile in {scene}. "
                          "Keep the old scene and use a fresh --output path. "
                          "On Kaggle, save the old output and start a fresh session without --restore.")
+    return capture_settings(capture)
 
 
 def command(*args):
@@ -149,6 +181,8 @@ def training_memory_mode():
 
 def preflight_cuda(training_only):
     training_memory_mode()
+    for flag in ("PREFETCH", "COMPILE", "OVERLAP"):
+        training_flag(flag)
     visible = refinement_workers()
     workers = max(training_workers(), 1 if training_only else visible)
     for device in range(workers):
@@ -189,6 +223,8 @@ def prepare_runtime(training_only=False):
     # Diffusers reads this at import. Map one checkpoint shard at a time.
     os.environ["HF_ENABLE_PARALLEL_LOADING"] = "0"
     os.environ["DIFFUSERS_ATTN_BACKEND"] = "native"
+    if training_flag("COMPILE"):
+        os.environ.setdefault("TORCHINDUCTOR_COMPILE_THREADS", "1")
     # Build the JIT rasterizer before downloading the models.
     command(sys.executable, "-c", "import train")
     stamp.write_text(digest.hexdigest())

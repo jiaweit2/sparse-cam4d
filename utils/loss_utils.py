@@ -11,6 +11,7 @@
 
 import torch
 from functools import lru_cache
+from loguru import logger
 import torch.nn.functional as F
 from torch.autograd import Variable
 from math import exp
@@ -48,13 +49,42 @@ def _fixed_target(target, cache, view):
             and target.shape[-3:] == (3, *view.resolution[::-1])
             and not torch.is_autocast_enabled(target.device.type))
 
-def ssim(img1, img2, window_size=11, size_average=True, mask=None, *, cache=None, view=None):
+def ssim(img1, img2, window_size=11, size_average=True, mask=None, *, cache=None, view=None, kernel=None):
     channel = img1.size(-3)
     window = _ssim_window(window_size, channel, img1.device, img1.dtype)
     target_stats = None
     if window_size == 11 and img2.ndim == 3 and _fixed_target(img2, cache, view):
         target_stats = cache.target("SSIM", view, lambda: _ssim_target(img2, window, window_size, channel))
+    if kernel is not None and mask is None and size_average:
+        if target_stats is None:
+            target_stats = _ssim_target(img2, window, window_size, channel)
+        return kernel(img1, img2, window, window_size, channel, True, None, target_stats)
     return _ssim(img1, img2, window, window_size, channel, size_average, mask, target_stats)
+
+
+class CompiledSSIM:
+    """One lazy, fixed-resolution graph per training device, outside cache and sampler logic."""
+
+    def __init__(self):
+        self.kernel = None
+
+    def __call__(self, prediction, *args):
+        if self.kernel is None:
+            from torch._dynamo.exc import TorchDynamoException
+
+            try:
+                compiled = torch.compile(_ssim, fullgraph=True, dynamic=False)
+                # Trigger lazy backward compilation before connecting the real training graph.
+                probe = prediction.detach().requires_grad_(True)
+                torch.autograd.grad(compiled(probe, *args), probe)
+            except (TorchDynamoException, ImportError, OSError) as error:
+                logger.warning(f"SSIM compilation failed on {prediction.device}; using eager: {error}")
+                self.kernel = _ssim
+            else:
+                self.kernel = compiled
+                logger.info(f"Compiled SSIM on {prediction.device}")
+        return self.kernel(prediction, *args)
+
 
 def _ssim_target(image, window, window_size, channel):
     mean = F.conv2d(image, window, padding=window_size // 2, groups=channel)

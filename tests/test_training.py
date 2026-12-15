@@ -1,8 +1,10 @@
 """CPU checks for the video loader and the trainer's optional densification work."""
 from argparse import ArgumentParser
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import sys
 from tempfile import TemporaryDirectory
+from threading import Event, get_ident
 from types import SimpleNamespace
 import unittest
 from unittest.mock import MagicMock, Mock, patch
@@ -15,11 +17,112 @@ import torch
 from arguments import ModelHiddenParams, ModelParams, OptimizationParams, PipelineParams
 from utils.data_utils import DeviceImageCache, SharedCameraDataset, storage_bytes
 from utils.dual_training import DualTraining, POINT_PARAMETERS
-from utils.loss_utils import PerceptualLoss, ssim
+from utils.loss_utils import CompiledSSIM, PerceptualLoss, ssim
 from utils.video_training import adjust_training_memory, training_memory_plan
 
 
 class TrainingTests(unittest.TestCase):
+    def test_miss_prefetch_overlaps_work_without_uploading_or_changing_host_cache(self):
+        with TemporaryDirectory() as tmp, ThreadPoolExecutor(max_workers=1) as pool:
+            views = []
+            for i in range(3):
+                path = Path(tmp) / f"{i}.png"
+                Image.new("RGB", (19, 17), (i, 0, 0)).save(path)
+                views.append(SimpleNamespace(image_path=path, meta_only=True, is_true_image=bool(i), resolution=(19, 17)))
+            data = SharedCameraDataset(views, True, None, None, cache_activate=False, rgb_cache_mib=1)
+            left, right = data.device_caches = [DeviceImageCache("cpu", views) for _ in range(2)]
+            left.resize(left.demand)
+            left.sample(data, 0)
+            data.rgb_cache.clear()  # Keep only the first device's copy.
+            started, release = Event(), Event()
+            main = get_ident()
+            decode = data._decode_image
+
+            def worker(view, compact):
+                self.assertNotEqual(main, get_ident())
+                started.set()
+                self.assertTrue(release.wait(5))
+                return decode(view, compact)
+
+            with patch.object(data, "_decode_image", side_effect=worker) as reads:
+                data.prefetch([0, 1], pool)
+                self.assertTrue(started.wait(5))
+                self.assertEqual(len(data.prefetched), 1)
+                self.assertFalse(data.rgb_cache)
+                self.assertFalse(right.entries)
+                release.set()
+                batch = data.__getitems__([0, 1])
+                self.assertEqual([cam for _, cam, _ in batch], views[:2])
+                reads.assert_called_once_with(views[1], True)
+                data.prefetch([0, 1], pool)
+                self.assertFalse(data.prefetched)  # Device hit and host hit.
+            views[2].image_path.unlink()
+            data.prefetch([2, 2], pool)
+            self.assertEqual(len(data.prefetched), 1)
+            with self.assertRaises(FileNotFoundError):
+                data.__getitems__([2, 2])
+
+    def test_compiled_ssim_matches_eager_gradients_and_disables_failed_compiler_once(self):
+        from torch._dynamo.exc import Unsupported
+
+        compile_fn = torch.compile
+        view = SimpleNamespace(image_path="image", is_true_image=True, meta_only=True, resolution=(19, 17))
+        cache = DeviceImageCache("cpu", [view], ssim=True)
+        cache.resize(cache.demand)
+        target = torch.rand(3, 17, 19)
+        for fail in (False, True):
+            kernel = CompiledSSIM()
+
+            def compile_graph(fn, **kwargs):
+                if fail:
+                    raise Unsupported("test backend")
+                return compile_fn(fn, backend="aot_eager", **kwargs)
+
+            with (patch.object(torch, "compile", side_effect=compile_graph) as compile_call,
+                  patch("utils.loss_utils.logger.warning") as warning):
+                for device_cache in (None, cache, cache):
+                    image = torch.rand_like(target, requires_grad=True)
+                    expected = ssim(image, target)
+                    actual = ssim(image, target, kernel=kernel, cache=device_cache, view=view)
+                    torch.testing.assert_close(actual, expected)
+                    torch.testing.assert_close(torch.autograd.grad(actual, image), torch.autograd.grad(expected, image))
+                self.assertEqual(compile_call.call_count, 1)
+                self.assertEqual(warning.call_count, int(fail))
+
+    def check_gradient_overlap(self, primary, peer, simulate):
+        tensors = {name: torch.nn.Parameter(torch.ones(65536 if name == "_xyz" else 1, device=primary))
+                   for name in POINT_PARAMETERS}
+        model = SimpleNamespace(**tensors, _distortion_list=torch.nn.ModuleList(),
+                                active_sh_degree=0, active_sh_degree_t=0)
+        model.optimizer = torch.optim.Adam([{"name": "f_rest", "params": [model._features_rest]}])
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            if simulate:
+                transfer = self.enterContext(patch("utils.dual_training.GradientTransfers")).return_value
+                transfer.copy.side_effect = lambda grad: grad.clone()
+            dual = DualTraining(pool, model, SimpleNamespace(cameras={}), torch.zeros((), device=primary),
+                                torch.nn.Identity(), peer, overlap=True)
+            with patch.object(dual.transfers, "copy", wraps=dual.transfers.copy) as copy:
+                def backward(rank, weight, replica, *args):
+                    (replica._xyz * weight).sum().backward()
+                    if rank:
+                        self.assertEqual(copy.call_count, weight - 1)  # Enqueued before backward returned.
+                    return SimpleNamespace(visible=None)
+
+                for weight in (2, 3):
+                    model._xyz.grad = None
+                    dual.backward(backward, (1, weight))
+                    torch.testing.assert_close(model._xyz.grad, torch.full_like(model._xyz, weight + 1))
+                    self.assertIsNone(dual.peer._xyz.grad)
+                    self.assertIsNone(model._t.grad)
+            self.assertEqual(copy.call_count, 2)
+
+    def test_hook_stages_each_used_gradient_once_during_backward(self):
+        self.check_gradient_overlap(torch.device("cpu"), torch.device("cpu"), True)
+
+    @unittest.skipUnless(torch.cuda.device_count() >= 2, "requires two CUDA devices")
+    def test_cuda_gradient_overlap(self):
+        self.check_gradient_overlap(torch.device("cuda:0"), torch.device("cuda:1"), False)
+
     def test_chunked_distortion_matches_full_cloud_outputs_and_gradients(self):
         with patch.dict(sys.modules, {"simple_knn._C": Mock()}):
             from scene.deformation import deform_network, poc_fre
