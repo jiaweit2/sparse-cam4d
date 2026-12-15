@@ -21,7 +21,12 @@ SUBMODULES = ROOT / "preprocess/submodules"
 WEIGHTS = RUNTIME / "models"
 MODEL_SIZE = (832, 480)
 TRAIN_ITERATIONS = 30_000
+PRESETS = {"turbo": 4, "balanced": 10, "quality": 50}
 VIDEO_DEPS = {"av": "15.1.0", "pillow": "11.2.1"}
+LIGHTX2V_REPO = "lightx2v/Wan2.1-I2V-14B-480P-StepDistill-CfgDistill-Lightx2v"
+LIGHTX2V_FILE = "loras/Wan21_I2V_14B_lightx2v_cfg_step_distill_lora_rank64.safetensors"
+LIGHTX2V_SIZE = 739_472_104
+LIGHTX2V_SHA256 = "8833bd4fd7c8eabebf0bc8ee5cfaf47f4f310ce116928a02c1adf8941dd4b0f1"
 
 
 def command(*args):
@@ -97,7 +102,7 @@ def cuda_toolkit():
     command(target / "bin/nvcc", "--version")
 
 
-def prepare_runtime():
+def prepare_runtime(*, lightx2v):
     command("git", "submodule", "update", "--init", "--checkout", "--",
             "preprocess/submodules/VGGT", "preprocess/submodules/FrameCrafter")
     lock = ROOT / "preprocess/video.lock"
@@ -131,10 +136,10 @@ AlexNet_Weights.IMAGENET1K_V1.get_state_dict(progress=True, check_hash=True)
     os.environ["DIFFSYNTH_DOWNLOAD_SOURCE"] = "huggingface"
     os.environ["PYTHONPATH"] = f"{SUBMODULES}/FrameCrafter:{SUBMODULES}/VGGT"
     command(sys.executable, "-c", "from model import FrameCrafter; from vggt.models.vggt import VGGT")
-    download_weights()
+    download_weights(lightx2v=lightx2v)
 
 
-def download_weights():
+def download_weights(*, lightx2v):
     from huggingface_hub import hf_hub_download
 
     models = {
@@ -150,11 +155,17 @@ def download_weights():
             *(f"diffusion_pytorch_model-{i:05d}-of-00007.safetensors" for i in range(1, 8)),
         ]),
     }
+    if lightx2v:
+        models[LIGHTX2V_REPO] = ("9bedb7ceaf40d43b47d892382612ff157ca15c52", [LIGHTX2V_FILE])
     cached = sum(p.stat().st_size for repo, (_, files) in models.items()
                  for name in files if (p := WEIGHTS / repo / name).is_file())
-    if shutil.disk_usage(RUNTIME).free + cached < 94_000_000_000:
-        raise RuntimeError("Insufficient disk for official weights (~88 GB) and working space; see README")
+    if shutil.disk_usage(RUNTIME).free + cached < 94_000_000_000 + (LIGHTX2V_SIZE if lightx2v else 0):
+        raise RuntimeError("Insufficient disk for official weights and working space; see README")
     for repo, (revision, files) in models.items():
         print(f"Checking {repo} weights under {WEIGHTS}", flush=True)
         for filename in files:
-            hf_hub_download(repo, filename, revision=revision, local_dir=WEIGHTS / repo)
+            path = hf_hub_download(repo, filename, revision=revision, local_dir=WEIGHTS / repo)
+            if repo == LIGHTX2V_REPO:
+                with open(path, "rb") as src:
+                    if hashlib.file_digest(src, "sha256").hexdigest() != LIGHTX2V_SHA256:
+                        raise RuntimeError(f"Failed LightX2V SHA-256 verification; remove {path} and retry")

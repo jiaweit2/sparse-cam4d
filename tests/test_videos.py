@@ -15,7 +15,7 @@ from plyfile import PlyData
 from scipy.spatial.transform import Rotation
 
 import run
-from preprocess import framecrafter as fc
+from preprocess import framecrafter as fc, runtime
 
 
 def record(path, camera, length=3, rate=6):
@@ -66,6 +66,18 @@ class VideoTests(unittest.TestCase):
             with self.subTest(path=path), patch.object(sys, "argv", ["run.py", str(self.videos), "--output", str(path)]):
                 with self.assertRaisesRegex(SystemExit, "separate output|already exists"):
                     run.main()
+
+    def test_turbo_check_input_never_prepares_models_and_steps_excludes_presets(self):
+        args = ["run.py", str(self.videos), "--preset", "turbo", "--check-input"]
+        with (patch.object(sys, "argv", args), patch.object(run, "ensure_python") as ensure,
+              patch.object(run, "prepare_runtime") as prepare):
+            run.main()
+            with patch.object(sys, "stderr"), self.assertRaises(SystemExit) as error:
+                args.extend(["--steps", "4"])
+                run.main()
+            self.assertEqual(error.exception.code, 2)
+            ensure.assert_called_once_with(True)
+            prepare.assert_not_called()
 
     def test_batch_accepts_a_single_scene_and_rejects_mixed_inputs(self):
         args = ["run.py", str(self.videos), "--batch", "--output", str(self.scene)]
@@ -126,14 +138,15 @@ class VideoTests(unittest.TestCase):
         with (patch.object(sys, "argv", args), patch.object(run, "ensure_python"),
               patch.object(run, "prepare_runtime") as prepare, patch.object(run.subprocess, "run", launch)):
             run.main()
-        prepare.assert_called_once_with()
+        prepare.assert_called_once_with(lightx2v=True)
         self.assertEqual(stages, [(self.scene / f.name, stage) for f in folders
                                   for stage in ("calibrate", "generate", "train")])
         for folder in folders:
             output = self.scene / folder.name
             capture = json.loads((output / "capture.json").read_text())
             self.assertEqual(capture["videos"], [str(p) for p in sorted(folder.iterdir())])
-            self.assertEqual((capture["frames"], capture["steps"], capture["views_per_gap"]), (3, 50, 1))
+            self.assertEqual((capture["frames"], capture["steps"], capture["views_per_gap"]), (3, 4, 1))
+            self.assertEqual(capture["preset"], "turbo")
             self.assertEqual(len(list((output / "images").glob("*.png"))), 15)
 
     def test_missing_generated_target_is_not_replaced_by_a_context(self):
@@ -151,14 +164,23 @@ class VideoTests(unittest.TestCase):
         self.assertFalse((self.scene / "preprocess/time_0000/diffusion/frame_00001.png").exists())
 
     def test_wrapper_to_native_trainer(self):
+        for options, steps, turbo in [([], 4, True), (["--preset", "quality"], 50, False),
+                                      (["--preset", "balanced"], 10, False), (["--steps", "4"], 4, False),
+                                      (["--steps", "12"], 12, False)]:
+            with self.subTest(options=options):
+                self.scene = self.videos.parent.resolve() / ("test scene " + " ".join(options or ["default"]))
+                self.check_training(options, steps, turbo)
+
+    def check_training(self, options, steps, turbo):
         originals = {p: p.read_bytes() for p in self.videos.iterdir()}
         model = Mock()
         calls = []
 
-        def generate(*, images, w2c_poses, intrinsics, width, height, resize_mode, num_inference_steps, seed):
+        def generate(*, images, w2c_poses, intrinsics, width, height, resize_mode, num_inference_steps, seed, cfg_scale):
             t, gap = divmod(len(calls), 2)
             calls.append((t, gap))
-            self.assertEqual((width, height, resize_mode, num_inference_steps), (832, 480, None, 12))
+            self.assertEqual((width, height, resize_mode, num_inference_steps, cfg_scale), (832, 480, None, steps, 1.0))
+            self.assertEqual(enable.called, turbo)
             self.assertEqual(w2c_poses.shape, (4, 4, 4))
             np.testing.assert_allclose(w2c_poses[:, 0, 3], [0, -1, -2, -gap - 0.5])
             np.testing.assert_allclose(intrinsics, np.tile([[270, 0, 416], [0, 480, 240], [0, 0, 1]], (4, 1, 1)))
@@ -184,17 +206,25 @@ class VideoTests(unittest.TestCase):
             with patch.object(sys, "argv", [str(arg) for arg in cmd[2:]]):
                 fc.main()
 
-        args = ["run.py", str(self.videos), "--output", str(self.scene), "--frames", "2", "--steps", "12"]
+        args = ["run.py", str(self.videos), "--output", str(self.scene), "--frames", "2", *options]
         # Initialize tqdm's multiprocessing lock before patching the module cache.
         fc.tqdm.get_lock()
         with (patch.object(sys, "argv", args), patch.object(run, "ensure_python"),
-              patch.object(run, "prepare_runtime"), patch.object(run.subprocess, "run", launch),
+              patch.object(run, "prepare_runtime") as prepare, patch.object(run.subprocess, "run", launch),
+              patch("preprocess.lightx2v.enable_lightx2v") as enable,
               patch.object(fc, "predict_geometry", geometry), patch.dict(sys.modules, model=model)):
             with self.assertRaisesRegex(SystemExit, "without the final checkpoint"):
                 run.main()
 
         self.assertEqual(stages, ["calibrate", "generate", "train"])
         self.assertEqual(len(calls), 4)
+        prepare.assert_called_once_with(lightx2v=turbo)
+        if turbo:
+            enable.assert_called_once_with(model.FrameCrafter.return_value.pipe,
+                                           runtime.WEIGHTS / runtime.LIGHTX2V_REPO / runtime.LIGHTX2V_FILE)
+        else:
+            enable.assert_not_called()
+        self.assertTrue(model.FrameCrafter.call_args.args[0].endswith("szqwu/FrameCrafter/framecrafter.safetensors"))
         self.assertEqual(model.FrameCrafter.call_args.kwargs["vram_limit"], 22)
         self.assertEqual(originals, {p: p.read_bytes() for p in self.videos.iterdir()})
         cfg = OmegaConf.load(self.scene / "train.yaml")

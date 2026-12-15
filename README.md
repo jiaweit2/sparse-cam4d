@@ -14,7 +14,21 @@ distortion fields, not separate splats per frame.
 
 ## Train from videos (Ubuntu, one RTX 4090)
 
-Upload your videos to `~/4DGS` and run **one command** in Bash on the GPU host:
+**Only the bundled `pp_02_back_to_mat` scene:** from the root of a fresh
+clone of this fork, run this one command in Bash on the GPU host:
+
+```bash
+bash launch.sh 4DGS/pp_02_back_to_mat
+```
+
+This uses the five included videos and writes
+`~/4DGS-results/pp_02_back_to_mat/model/chkpnt30000.pth`. No other scene is
+trained. Both `launch.sh` and `run.py` default to **turbo**: four denoising
+steps with LightX2V **in addition to** FrameCrafter's camera LoRA. This
+combination is experimental. It may change view consistency or reconstructed
+geometry, and no end-to-end speedup on a 4090 has been established.
+
+**Your own videos:** upload them to `~/4DGS` and run:
 
 ```bash
 (f=$(mktemp) && trap 'rm -f "$f"' EXIT && curl -fsSL https://raw.githubusercontent.com/jiaweit2/sparse-cam4d/main/launch.sh -o "$f" && bash "$f" ~/4DGS)
@@ -42,7 +56,7 @@ a fresh results parent, append a second path after `~/4DGS` inside the parenthes
 NVIDIA driver for CUDA 12.4 (550.54.15 or newer recommended), Bash, curl and HTTPS access,
 a free 24 GB GPU, and enough system RAM for Wan CPU offload (plan for 96 GB or
 more). Budget **at least 130 GB free** for the environment, caches and about
-88 GB of model files, **plus space for all scenes' images and checkpoints**.
+89 GB of model files, **plus space for all scenes' images and checkpoints**.
 
 The command runs [launch.sh](launch.sh) only after a successful download.
 It uses apt as root or via sudo **only for missing** `git`, `python3`,
@@ -67,18 +81,41 @@ timing and dimensions, **not** whether the action is in sync. Trim or
 synchronize recordings before running. It will not guess offsets, drop
 frames to match the shortest clip, or switch generators on failure.
 
-### Optional: run from an existing clone
+### Novel-view sampling
+
+Append **one** option after the input and optional results path, e.g.
+`bash launch.sh 4DGS/pp_02_back_to_mat ~/quality-results --preset quality`.
+The same options work with `run.py`.
+
+| Option | Steps per target | Adapters |
+| --- | ---: | --- |
+| `--preset turbo` (default) | 4 | FrameCrafter + LightX2V |
+| `--preset balanced` | 10 | FrameCrafter only |
+| `--preset quality` (previous default) | 50 | FrameCrafter only |
+| `--steps N` | Any positive integer | FrameCrafter only, even for `--steps 4` |
+
+Only turbo downloads the [pinned LightX2V rank-64 adapter](https://huggingface.co/lightx2v/Wan2.1-I2V-14B-480P-StepDistill-CfgDistill-Lightx2v/tree/9bedb7ceaf40d43b47d892382612ff157ca15c52/loras)
+(739 MB, SHA-256 checked). It uses the [Wan DMD2 sampler](https://github.com/ModelTC/LightX2V/blob/20701d4ad68fcb884fe42f37deda70b8bdf33215/lightx2v/models/schedulers/wan/step_distill/scheduler.py)
+and [four-step settings](https://github.com/ModelTC/LightX2V/blob/20701d4ad68fcb884fe42f37deda70b8bdf33215/configs/distill/wan21/wan_i2v_distill_lora_4step_cfg.json):
+`[1000, 750, 500, 250]` before shift 5, guidance 1 (no CFG) and adapter
+strength 1. The wrapper merges the deltas on CPU without changing the
+cached weights or the 384 camera-ray channels. An incompatible adapter stops
+the run rather than switching to unaccelerated inference. Presets affect
+only novel views, not calibration or the 30,000 native 4DGS training iterations.
+
+### Optional: use the current clone instead of the launcher's managed clone
 
 From a writable Git clone with the host prerequisites already installed,
-`python3 run.py /data/take01` still writes to `output/take01`; `--output`
+`python3 run.py 4DGS/pp_02_back_to_mat` writes to `output/pp_02_back_to_mat`; `--output`
 sets the **exact** new scene path. Add `--batch` to accept either layout
 and treat `--output` as the **parent** of the scene directories instead.
-`--check-input` performs only the CPU decode/timing check. Quote paths with spaces;
+`--check-input` performs only the CPU decode/timing check, with no model downloads
+even in turbo mode. Quote paths with spaces;
 the CUDA build requires a checkout path without spaces.
 
-By default the wrapper processes **all frames**, with `--views-per-gap 1`
-and `--steps 50`. FrameCrafter runs once per virtual camera per timestamp:
-three cameras and 222 frames require 444 generations. This can be very slow
+By default the wrapper processes **all frames**, with `--views-per-gap 1`.
+FrameCrafter runs once per virtual camera per timestamp: the five cameras
+and 114 frames in `pp_02_back_to_mat` require 456 generations. This can be slow
 on one card. `--frames` selects an exact prefix, not a sampling interval.
 More frames also increase training memory and disk use.
 

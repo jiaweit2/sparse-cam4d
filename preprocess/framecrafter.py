@@ -10,7 +10,7 @@ from PIL import Image
 from scipy.spatial.transform import Rotation, Slerp
 from tqdm import tqdm
 
-from .runtime import MODEL_SIZE, TRAIN_ITERATIONS, WEIGHTS
+from .runtime import LIGHTX2V_FILE, LIGHTX2V_REPO, MODEL_SIZE, PRESETS, TRAIN_ITERATIONS, WEIGHTS
 from .utils.sfm_utils import store_ply_with_time
 from .utils.transforms_utils import extend_anchor_to_all_timestamps
 
@@ -147,7 +147,7 @@ def generate_views(model, scene, cameras, files, steps):
             video = model.generate(
                 images=images, w2c_poses=w2c[indices], intrinsics=intrinsics[indices],
                 width=MODEL_SIZE[0], height=MODEL_SIZE[1], resize_mode=None,
-                num_inference_steps=steps, seed=42,
+                num_inference_steps=steps, seed=42, cfg_scale=1.0,
             )
             if len(video) != len(indices) or video[-1].size != MODEL_SIZE:
                 raise RuntimeError(f"Invalid FrameCrafter output for time {t}, target {cam['id']}")
@@ -202,9 +202,17 @@ def main():
     else:
         from model import FrameCrafter
 
+        # Older captures recorded only a custom step count, never a speed adapter.
+        preset = capture.get("preset", "custom")
+        if preset != "custom" and (preset not in PRESETS or capture["steps"] != PRESETS[preset]):
+            raise ValueError(f"Invalid sampling preset or step count in {scene / 'capture.json'}")
         cameras = json.loads((scene / ANCHOR_FILE).read_text())
         model = FrameCrafter(str(WEIGHTS / "szqwu/FrameCrafter/framecrafter.safetensors"),
                              base_model_dir=str(WEIGHTS), device="cuda", vram_limit=22)
+        if preset == "turbo":
+            from .lightx2v import enable_lightx2v
+
+            enable_lightx2v(model.pipe, WEIGHTS / LIGHTX2V_REPO / LIGHTX2V_FILE)
         generate_views(model, scene, cameras, files, capture["steps"])
         finish_scene(scene, files, frames, len(cameras))
 

@@ -44,9 +44,23 @@ class LauncherTests(unittest.TestCase):
         subprocess.run(["git", "-c", "user.name=Test", "-c", "user.email=test@example.org", *args],
                        cwd=self.source, env=self.env, check=True, capture_output=True)
 
-    def launch(self, missing="", check=True):
-        return subprocess.run(["bash", "-c", HOST, "bash", LAUNCH, self.videos], cwd=self.home,
+    def launch(self, *args, missing="", check=True):
+        return subprocess.run(["bash", "-c", HOST, "bash", LAUNCH, self.videos, *args], cwd=self.home,
                               env=dict(self.env, MISSING=missing), check=check, text=True, capture_output=True)
+
+    def test_forward_sampling_choice_with_or_without_results_parent(self):
+        result = self.launch("--preset", "quality", "--steps", "4", check=False)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(self.clone.exists())
+        result = self.launch("--preset", "balanced")
+        self.assertEqual(json.loads(result.stdout.splitlines()[-1]),
+                         [str(self.videos), "--batch", "--output", str(self.home / "4DGS-results"),
+                          "--preset", "balanced"])
+        results = str(self.home / "other output")
+        for options in ([], ["--steps", "4"], ["--preset", "turbo"]):
+            result = self.launch(results, *options)
+            self.assertEqual(json.loads(result.stdout.splitlines()[-1]),
+                             [str(self.videos), "--batch", "--output", results, *options])
 
     def test_install_only_missing_packages_and_fast_forward_on_reuse(self):
         result = self.launch(missing="python3-venv")

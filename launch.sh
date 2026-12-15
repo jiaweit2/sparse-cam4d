@@ -7,18 +7,34 @@ stop() {
     exit 1
 }
 
-[[ $# -ge 1 && $# -le 2 ]] || stop "Usage: bash launch.sh VIDEO_DIRECTORY [RESULTS_DIRECTORY]"
+usage="Usage: bash launch.sh VIDEO_DIRECTORY [RESULTS_DIRECTORY] [--preset turbo|balanced|quality | --steps N]"
+[[ $# -ge 1 ]] || stop "$usage"
 [[ -d $1 ]] || stop "Not a video directory: $1"
+videos=$1
+shift
+results=
+if [[ $# -gt 0 && $1 != --* ]]; then
+    results=$1
+    shift
+fi
+if (( $# )); then
+    [[ $# == 2 ]] || stop "$usage"
+    case "$1" in
+        --preset) [[ $2 == turbo || $2 == balanced || $2 == quality ]] || stop "$usage" ;;
+        --steps) [[ $2 =~ ^[1-9][0-9]*$ ]] || stop "$usage" ;;
+        *) stop "$usage" ;;
+    esac
+fi
 [[ $(uname -sm) == "Linux x86_64" ]] || stop "Training requires x86-64 Ubuntu with an NVIDIA GPU."
 
 # Prefer distro tools over an activated provider environment. Keep the driver on PATH.
 export PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
 unset PYTHONHOME PYTHONPATH VIRTUAL_ENV CONDA_PREFIX CC CXX GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE
 export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
-input=$(realpath "$1")
+input=$(realpath "$videos")
 home=$(realpath "$HOME")
 repo="$home/.sparsecam4d-launcher"
-results=${2:-"$home/4DGS-results"}
+results=${results:-"$home/4DGS-results"}
 url=https://github.com/jiaweit2/sparse-cam4d.git
 [[ $repo != *" "* ]] || stop "The CUDA build requires a home directory without spaces."
 [[ $input != / && $repo/ != "$input/"* && $input/ != "$repo/"* ]] || stop "Keep videos separate from $repo."
@@ -70,4 +86,4 @@ if [[ $fresh == false ]]; then
     git -C "$repo" merge --ff-only --no-overwrite-ignore FETCH_HEAD
 fi
 
-exec /usr/bin/python3 "$repo/run.py" "$input" --batch --output "$results"
+exec /usr/bin/python3 "$repo/run.py" "$input" --batch --output "$results" "$@"
