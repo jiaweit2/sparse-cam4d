@@ -603,15 +603,20 @@ def read_projection(scene, t, camera, *, guidance=False):
 
 
 def refine_views(refine, scene, cameras, frames, *, guidance=False, enhanced=False):
+    from .wan_progress import generation_progress
+
     if frames < 2:
         raise ValueError("Wan refinement requires at least two synchronized frames")
     targets = [cam for cam in cameras if not cam["is_true_image"]]
+    progress = generation_progress(scene, PROJECTED, cameras, frames, refine) if enhanced and guidance else None
     start = write_from = 0
     while True:
         stop = min(start + CLIP_FRAMES, frames)
         # Select each timestamp from the window with more context at the seam.
         write_until = stop if stop == frames else stop - CLIP_OVERLAP // 2
         for cam in tqdm(targets, desc=f"Wan2.2 frames {start}-{stop - 1}"):
+            if progress and progress.temporal(cam, start, stop, write_from, write_until):
+                continue
             # Re-read real projections in the overlap. Never feed completions back.
             clip = [read_projection(scene, t, cam, guidance=guidance) for t in range(start, stop)]
             rgb, observed, *hints = (np.stack(parts) for parts in zip(*clip))
@@ -633,6 +638,8 @@ def refine_views(refine, scene, cameras, frames, *, guidance=False, enhanced=Fal
                     path = workspace / "temporal" / path.name
                     path.parent.mkdir(exist_ok=True)
                 Image.fromarray(rgba).save(path)
+            if progress:
+                progress.save()
         if stop == frames:
             break
         start, write_from = stop - CLIP_OVERLAP, write_until
@@ -648,6 +655,7 @@ def _check_score(score, shape, source):
 
 def spatial_views(refine, scene, cameras, files, frames, *, color_model=None):
     from .spatial import select_candidate, spatial_candidates
+    from .wan_progress import generation_progress
 
     anchors = [cam for cam in cameras if cam["is_true_image"]]
     inputs = {cam["id"]: (i, paths) for i, (cam, paths) in enumerate(zip(anchors, files.values(), strict=True))}
@@ -671,8 +679,16 @@ def spatial_views(refine, scene, cameras, files, frames, *, color_model=None):
 
     # The spatial pass must start identically after a temporal-stage restart.
     refine.generator.manual_seed(43)
+    progress = generation_progress(scene, TEMPORAL, cameras, frames, refine)
     proposals = supported = 0
     for t in tqdm(range(frames), desc="Wan spatial views"):
+        if progress:
+            saved = progress.spatial(t, targets)
+            if saved is not None:
+                proposals += saved[0]
+                supported += saved[1]
+                continue
+            before = proposals, supported
         folder = scene / "preprocess" / f"time_{t:04d}"
         (folder / "spatial").mkdir(exist_ok=True)
         sweep = spatial_candidates(refine, cameras, t, load)
@@ -694,6 +710,8 @@ def spatial_views(refine, scene, cameras, files, frames, *, color_model=None):
             Image.fromarray(confidence).save(folder / "spatial" / path.name)
             proposals += len(candidates)
             supported += np.count_nonzero(confidence)
+        if progress:
+            progress.save(proposals - before[0], supported - before[1])
     print(f"Wan spatial: {proposals:,} proposals, {supported:,} supported pixels before motion and pose checks",
           flush=True)
 
