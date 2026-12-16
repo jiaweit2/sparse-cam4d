@@ -159,6 +159,7 @@ class VideoTests(unittest.TestCase):
                 (output / "model").mkdir()
                 (output / "train.yaml").write_text("fixture")
                 (output / "vggt.ply").write_text("fixture")
+                (output / views.CALIBRATION).write_text("{}")
                 (output / "sfm_transforms_extend.json").write_text('[{"file_path":"images/cam00_0000.png","is_true_image":1}]')
                 run.finish_stage(output, run.PREPARED)
                 digest = (output / run.PREPARED).read_text().strip()
@@ -319,6 +320,14 @@ class VideoTests(unittest.TestCase):
             with (patch.dict(os.environ, SPARSECAM4D_CAMERA_PATH="linear"),
                   self.assertRaisesRegex(SystemExit, "CAMERA_PATH conflicts")):
                 run.main()
+            capture["video_policy"] = "matched-v1"
+            manifest.write_text(json.dumps(capture))
+            run.finish_stage(self.scene, run.EXTRACTED)
+            run.main()
+            with (patch.object(sys, "argv", ["views", "project", str(self.scene)]),
+                  patch.object(views, "project_scene") as project, patch.object(views, "finish_stage")):
+                views.main()
+                self.assertFalse(project.call_args.kwargs["calibrate"])
             del capture["trajectory"], capture["video_policy"]
             capture.update(views_per_gap=1, virtual_supervision="wan", wan_refinement="consensus-v1")
             manifest.write_text(json.dumps(capture))
@@ -403,6 +412,7 @@ class VideoTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Invalid wan_refinement"):
                 views.geometry_options(dict(capture, virtual_supervision="wan"))
             stage("project")
+            corrupt(self.scene / views.CALIBRATION)
             factory.return_value.side_effect = lambda video, mask, **kw: video + 5
             with patch.object(spatial, "spatial_candidates", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
                 stage("refine")
@@ -412,6 +422,7 @@ class VideoTests(unittest.TestCase):
             self.assertTrue((self.scene / run.TEMPORAL).is_file())
             self.assertFalse((self.scene / run.SPATIAL).exists())
             corrupt(temporal)
+            corrupt(self.scene / views.CALIBRATION)
             temporal_digest = run.sha256(temporal)
             (folder / "diffusion/frame_00000.png").write_bytes(b"not a source")
             self.assertEqual(run.resume_scene(self.scene, {}), ("refine", None))
@@ -423,6 +434,7 @@ class VideoTests(unittest.TestCase):
             self.assertEqual(run.sha256(temporal), temporal_digest)
             self.assertTrue((self.scene / run.SPATIAL).is_file())
             corrupt(folder / "spatial/frame_00001.png")
+            corrupt(self.scene / views.CALIBRATION)
             corrupt(folder / "diffusion/frame_00001.png")
             run.main()
             runtime.assert_called_with(training_only=False, wan=False, lpips=True)
@@ -434,6 +446,7 @@ class VideoTests(unittest.TestCase):
             self.assertTrue(cfg.ModelParams.wan_enhanced and cfg.ModelParams.wan_appearance)
             self.assertEqual(cfg.OptimizationParams.lambda_lpips, .02)
             corrupt(folder / "appearance/frame_00001.png")
+            corrupt(self.scene / views.CALIBRATION)
             run.main()
             runtime.assert_called_with(training_only=True, wan=False, lpips=True)
             train.assert_called_with(self.scene, "train", None)
@@ -765,6 +778,64 @@ class VideoTests(unittest.TestCase):
 
 
 class ProjectionTests(unittest.TestCase):
+    def test_refined_rig_uses_original_depth_gauge_and_only_corrects_virtual_rgb(self):
+        from preprocess import calibration
+
+        colors = np.array([90, 105, 120])
+        correction = np.zeros((3, 2, 3))
+        correction[:, 0] = 1
+        correction[:, 1] = (105 - colors)[:, None]
+        size = (112, 56)
+        raw = np.stack([np.full((*size[::-1], 3), c, np.uint8) for c in colors])
+        poses, k, depth, confidence = geometry(None, raw)
+        refined = poses.copy()
+        refined[2, 0, 3] += .003
+        report = {"accepted": True, "reason": "fixture", "color_model": correction.tolist(),
+                  "photometric": {"accepted": True, "reason": "verified"}}
+        seen = []
+
+        def predict(_, images):
+            np.testing.assert_array_equal(images, raw)
+            return poses, k, depth, confidence
+
+        def unproject(cam, rgb, z, *args, **kwargs):
+            np.testing.assert_array_equal(z, depth[0])
+            return original(cam, rgb, z, *args, **kwargs)
+
+        def complete(video, observed, *, hints, spatial=False):
+            self.assertTrue((video[observed | hints] == 105).all())
+            seen.append(spatial)
+            return video
+
+        complete.generator = torch.Generator()
+        original = views._unproject
+        with (tempfile.TemporaryDirectory() as tmp, patch.object(views, "load_vggt"),
+              patch.object(views, "predict_geometry", predict), patch.object(views, "_unproject", unproject),
+              patch.object(calibration, "refine_rig", return_value=(refined, k, correction, report)) as solve):
+            root = Path(tmp)
+            files = {i: [root / f"{i}_{t}.png" for t in range(3)] for i in range(3)}
+            for i, paths in files.items():
+                for path in paths:
+                    Image.fromarray(raw[i]).save(path)
+            for mode in ("real", "wan-enhanced"):
+                scene = root / mode
+                scene.mkdir()
+                views.project_scene(scene, files, 1, vggt_edge=112, projection="cpu",
+                                    virtual_supervision=mode, calibrate=True)
+                cameras = json.loads((scene / views.ANCHOR_FILE).read_text())
+                np.testing.assert_array_equal([c["transform_matrix"] for c in cameras if c["is_true_image"]], refined)
+            self.assertEqual(solve.call_count, 2)
+            self.assertEqual((root / "real" / views.CLOUD_FILE).read_bytes(), (scene / views.CLOUD_FILE).read_bytes())
+            cloud = PlyData.read(scene / views.CLOUD_FILE)["vertex"]
+            np.testing.assert_array_equal(np.unique(cloud["red"]), colors)
+            views.refine_views(complete, scene, cameras, 3, guidance=True, enhanced=True)
+            views.spatial_views(complete, scene, cameras, files, 3, color_model=correction)
+            self.assertEqual(set(seen), {True, False})
+            for i, paths in files.items():
+                for path in paths:
+                    with Image.open(path) as image:
+                        np.testing.assert_array_equal(np.asarray(image), raw[i])
+
     def check_consensus(self, device):
         camera = dict(width=9, height=1, fx=1, fy=1, cx=0, cy=0, transform_matrix=np.eye(4).tolist())
         for n in (3, 5):

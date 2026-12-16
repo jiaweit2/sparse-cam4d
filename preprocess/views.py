@@ -14,8 +14,8 @@ from scipy.spatial.transform import Rotation, Slerp
 from tqdm import tqdm
 
 from download_models import LORA_REPO, LORA_REVISION, VGGT_DIR, WAN_REPO, WAN_REVISION
-from utils.checkpoints import PREPARED, PROJECTED, SPATIAL, TEMPORAL, finish_stage
-from utils.video_options import ENHANCED, WAN_REFINEMENTS, appearance_path, geometry_options
+from utils.checkpoints import CALIBRATION, PREPARED, PROJECTED, SPATIAL, TEMPORAL, finish_stage
+from utils.video_options import ENHANCED, VIDEO_POLICY, WAN_REFINEMENTS, appearance_path, geometry_options
 from .runtime import CLIP_FRAMES, TRAIN_ITERATIONS, check_capture_size
 from .utils.sfm_utils import store_ply_with_time
 from .utils.transforms_utils import extend_anchor_to_all_timestamps
@@ -394,7 +394,7 @@ def projection_path(scene, t, camera):
     return scene / "preprocess" / f"time_{t:04d}" / "projected" / Path(camera["file_path"]).name
 
 
-def _aligned_frames(model, files, size, prediction_size, views_per_gap, subject_arc):
+def _aligned_frames(model, files, size, prediction_size):
     for t, paths in enumerate(zip(*files.values(), strict=True)):
         images, inputs = [], []
         for path in paths:
@@ -406,25 +406,44 @@ def _aligned_frames(model, files, size, prediction_size, views_per_gap, subject_
         inputs = np.stack(inputs)
         poses, intrinsics, depth, confidence = predict_geometry(model, inputs)
         if t == 0:
-            cameras = camera_path(poses, intrinsics, prediction_size, size, views_per_gap, subject_arc=subject_arc)
-            anchors = [c for c in cameras if c["is_true_image"]]
+            # Normalize every depth map to the original VGGT gauge, not the
+            # adjusted baselines. In particular frame zero stays at scale one.
+            anchors = [{"id": i, "position": pose[:3, 3]} for i, pose in enumerate(poses)]
         depth = depth * depth_scale(anchors, poses)
         trusted = np.stack([depth_trust(cam, z, conf)
                             for cam, z, conf in zip(anchors, depth, confidence, strict=True)])
-        yield cameras, RigFrame(paths, images, inputs, depth, trusted)
+        yield poses, intrinsics, RigFrame(paths, images, inputs, depth, trusted)
 
 
 def project_scene(scene, files, views_per_gap, *, vggt_edge=518, projection="auto", virtual_supervision="consensus",
-                  matched_video=True, trajectory="linear"):
+                  matched_video=True, trajectory="linear", calibrate=False):
     wan = virtual_supervision in WAN_REFINEMENTS
     real_only = virtual_supervision == "real"
     model = load_vggt()
     with Image.open(next(iter(files.values()))[0]) as first:
         size = first.size
     prediction_size = tuple(max(1, round((vggt_edge // 14) * dim / max(size))) * 14 for dim in size)
-    frames = _aligned_frames(model, files, size, prediction_size, 0 if real_only else views_per_gap,
-                             trajectory == "arc150" and not real_only)
-    cameras, current = next(frames)
+    frames = _aligned_frames(model, files, size, prediction_size)
+    poses, intrinsics, current = next(frames)
+    color_model = None
+    if calibrate:
+        from .calibration import refine_rig
+
+        scaled = np.diag([size[0] / prediction_size[0], size[1] / prediction_size[1], 1]) @ intrinsics
+        poses, intrinsics, color_model, report = refine_rig(files, poses, scaled, size, subject_arc=trajectory == "arc150")
+        (scene / CALIBRATION).write_text(json.dumps(report, indent=2, allow_nan=False))
+        print(f"Fixed rig: {'refined' if report['accepted'] else 'kept VGGT'}: {report['reason']}; "
+              f"fit/held-out tracks: {report.get('pair_counts', {})}", flush=True)
+        if "candidate_px" in report:
+            print(f"Held-out median/p90 px, VGGT {report['before_px']['overall']} vs "
+                  f"candidate {report['candidate_px']['overall']}", flush=True)
+        color = report["photometric"]
+        if not real_only:
+            print(f"Virtual color: {color['reason']}; see {scene / CALIBRATION}", flush=True)
+        if not color["accepted"]:
+            color_model = None
+    cameras = camera_path(poses, intrinsics, size if calibrate else prediction_size, size,
+                          0 if real_only else views_per_gap, subject_arc=trajectory == "arc150" and not real_only)
     device = projection_device(projection) or "cpu"
     print(f"VGGT grid {prediction_size}, projection: {device} ({projection})", flush=True)
     anchors = [c for c in cameras if c["is_true_image"]]
@@ -442,7 +461,7 @@ def project_scene(scene, files, views_per_gap, *, vggt_edge=518, projection="aut
     guidance = wan and matched_video
     coverage_sum = np.zeros(len(targets))
     for t in tqdm(range(count), desc="VGGT calibration" if real_only else "VGGT projections"):
-        following = next(frames)[1] if t + 1 < count else None
+        following = next(frames)[2] if t + 1 < count else None
         clouds, stationary = [], []
         for i, cam in enumerate(anchors):
             trusted = current.trusted[i]
@@ -457,6 +476,13 @@ def project_scene(scene, files, views_per_gap, *, vggt_edge=518, projection="aut
             del cloud, rgb
             if real_only:
                 return
+        if color_model is not None:
+            from .photometric import apply_photometric
+
+            # Initialization and real training use the original sensor RGB.
+            for i, (points, _, trusted) in enumerate(clouds):
+                corrected = apply_photometric(current.images[i], color_model[i])
+                clouds[i] = points, torch.tensor(corrected, device=device).view(-1, 3), trusted
         workspace = scene / "preprocess" / f"time_{t:04d}"
         (workspace / "projected").mkdir(parents=True, exist_ok=True)
         if guidance:
@@ -564,21 +590,26 @@ def _check_score(score, shape, source):
         raise ValueError(f"Expected aligned {source} confidence in [0, 1]")
 
 
-def spatial_views(refine, scene, cameras, files, frames):
+def spatial_views(refine, scene, cameras, files, frames, *, color_model=None):
     from .spatial import select_candidate, spatial_candidates
 
     anchors = [cam for cam in cameras if cam["is_true_image"]]
-    inputs = {cam["id"]: paths for cam, paths in zip(anchors, files.values(), strict=True)}
+    inputs = {cam["id"]: (i, paths) for i, (cam, paths) in enumerate(zip(anchors, files.values(), strict=True))}
     targets = [cam for cam in cameras if not cam["is_true_image"]]
 
     def load(t, cam):
         if not cam["is_true_image"]:
             return read_projection(scene, t, cam, guidance=True)
-        path = inputs[cam["id"]][t]
+        i, paths = inputs[cam["id"]]
+        path = paths[t]
         with Image.open(path) as image:
             if image.mode != "RGB" or image.size != (cam["width"], cam["height"]):
                 raise ValueError(f"Invalid spatial anchor: {path}")
             rgb = np.asarray(image)
+        if color_model is not None:
+            from .photometric import apply_photometric
+
+            rgb = apply_photometric(rgb, color_model[i])
         observed = np.ones(rgb.shape[:2], dtype=bool)
         return rgb, observed, ~observed
 
@@ -809,6 +840,7 @@ def main():
     enhanced = geometry["virtual_supervision"] == ENHANCED
     real_only = geometry["virtual_supervision"] == "real"
     matched_video = "video_policy" in capture
+    calibrate = capture.get("video_policy") == VIDEO_POLICY
     views_per_gap = 0 if real_only else capture["views_per_gap"]
     if (capture.get("model") != WAN_REPO or capture.get("revision") != WAN_REVISION
             or capture.get("lora") != LORA_REPO or capture.get("lora_revision") != LORA_REVISION):
@@ -817,7 +849,7 @@ def main():
     files = {f"cam{i:02d}": [scene / f"images/cam{i:02d}_{t:04d}.png" for t in range(frames)]
              for i in range(len(capture["videos"]))}
     if args.stage == "project":
-        project_scene(scene, files, views_per_gap, matched_video=matched_video, **geometry)
+        project_scene(scene, files, views_per_gap, matched_video=matched_video, calibrate=calibrate, **geometry)
         finish_stage(scene, PROJECTED)
     else:
         cameras = json.loads((scene / ANCHOR_FILE).read_text())
@@ -832,7 +864,12 @@ def main():
                 if not (scene / TEMPORAL).is_file():
                     refine_views(refine, scene, cameras, frames, guidance=True, enhanced=True)
                     finish_stage(scene, TEMPORAL)
-                spatial_views(refine, scene, cameras, files, frames)
+                colors = None
+                if calibrate:
+                    report = json.loads((scene / CALIBRATION).read_text())
+                    if report["photometric"]["accepted"]:
+                        colors = np.asarray(report["color_model"])
+                spatial_views(refine, scene, cameras, files, frames, color_model=colors)
                 finish_stage(scene, SPATIAL)
                 del refine
             verify_appearance(scene, [c for c in cameras if not c["is_true_image"]], frames, enhanced=True)

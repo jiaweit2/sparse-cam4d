@@ -9,7 +9,13 @@ open arc bounded by 150°. `SPARSECAM4D_VIRTUAL_SUPERVISION=real` calibrates
 and initializes from the first real batch, without virtual views.
 
 Fresh video runs default to **`wan-enhanced`**. Virtual modes use
-per-timestamp VGGT projections in `views.py`. Static
+per-timestamp VGGT projections in `views.py`. For `matched-v2`, `calibration.py`
+tests a single robust camera fit on disjoint times and background tracks,
+and `photometric.py` checks fixed virtual-only color corrections. Both
+can decline the fit; inspect `calibration.json` for the reasons and before/after
+measurements when available. Raw real RGB still feeds VGGT, initialization
+and real training. See the [calibration gates](../README.md#experimental-novel-views).
+Static
 depth spikes lose confidence after scale alignment. Subpixel color footprints
 must pass visibility and depth checks. Alpha in `projected/` selects pixels
 supported by at least two real cameras. Training pairs each sampled virtual

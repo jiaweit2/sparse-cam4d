@@ -6,7 +6,7 @@ from pathlib import Path
 WAN_REFINEMENT = "appearance-v1"
 ENHANCED = "wan-enhanced"
 WAN_REFINEMENTS = {"wan": WAN_REFINEMENT, ENHANCED: "spatiotemporal-v1"}
-VIDEO_POLICY = "matched-v1"
+VIDEO_POLICY = "matched-v2"
 SUPERVISION_MODES = (*WAN_REFINEMENTS, "consensus", "real")
 
 
@@ -40,7 +40,8 @@ def geometry_options(capture=None, *, preparing=False):
         raise ValueError("SPARSECAM4D_CAMERA_PATH conflicts with the saved trajectory or camera count")
     if saved_supervision not in SUPERVISION_MODES:
         raise ValueError(f"Invalid virtual_supervision in capture.json: {saved_supervision!r}")
-    if ("video_policy" in capture or saved_supervision in ("real", ENHANCED)) and capture.get("video_policy") != VIDEO_POLICY:
+    if (("video_policy" in capture or saved_supervision in ("real", ENHANCED))
+            and capture.get("video_policy") not in ("matched-v1", VIDEO_POLICY)):
         raise ValueError(f"Invalid video_policy in capture.json: {capture.get('video_policy')!r}")
     if supervision is not None and supervision != saved_supervision:
         raise ValueError(f"SPARSECAM4D_VIRTUAL_SUPERVISION conflicts with saved mode {saved_supervision}; "

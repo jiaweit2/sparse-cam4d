@@ -86,7 +86,7 @@ The following are **optional, separate comparison runs**, not additional
 steps. Keep the same four inputs, frame schedule, grid and training budget:
 
 ```bash
-SPARSECAM4D_VIRTUAL_SUPERVISION=real bash launch.sh ~/pp02-02-05 ~/pp02-real
+SPARSECAM4D_CAMERA_PATH=arc150 SPARSECAM4D_VIRTUAL_SUPERVISION=real bash launch.sh ~/pp02-02-05 ~/pp02-real
 SPARSECAM4D_CAMERA_PATH=arc150 SPARSECAM4D_VIRTUAL_SUPERVISION=consensus bash launch.sh ~/pp02-02-05 ~/pp02-consensus
 SPARSECAM4D_CAMERA_PATH=arc150 SPARSECAM4D_VIRTUAL_SUPERVISION=wan bash launch.sh ~/pp02-02-05 ~/pp02-wan
 ```
@@ -98,6 +98,19 @@ estimated from the current calibration. It interpolates azimuth, elevation,
 framing and apparent scale relative to the estimated focus, never adds coverage past
 the endpoints and rejects an unsupported rig or a span above 150°. The input
 folder determines the camera selection; the launcher never silently drops a view.
+
+For a short input check and a separate reduced-video trial:
+
+```bash
+python3 run.py ~/pp02-02-05 --check-input --frames 20
+SPARSECAM4D_CAMERA_PATH=arc150 python3 run.py ~/pp02-02-05 --frames 20 --output ~/pp02-trial
+```
+
+Only the first command is CPU-only. The second generates 480 virtual images
+and still runs all 30,000 training steps. Compare `calibration.json`, observed
+coverage by pose, and the admitted static/moving counts. Zero admissions mean
+no generated texture loss. Check camera order, overlap, actual action timing and
+sharpness rather than relaxing the gates. A short prefix may miss later motion.
 
 **Your own videos:** upload them to `~/4DGS` and run from the checkout:
 
@@ -153,7 +166,7 @@ SPARSECAM4D_VGGT_EDGE=672 SPARSECAM4D_CONCURRENT_VIEWS=1 \
 | `SPARSECAM4D_COMPILE` | `0` | Legacy Wan resumes only: set `1` to compile the spatial AlexNet LPIPS loss head. The first use checks outputs and gradients against eager execution and logs a fallback if compilation or parity fails. |
 
 `capture.json` records `virtual_supervision`, `trajectory`, `views_per_gap`,
-`vggt_edge`, `projection` and the new `video_policy: matched-v1`.
+`vggt_edge`, `projection` and the new `video_policy: matched-v2`.
 Leave these overrides unset on `--resume` to reuse each scene's settings.
 Conflicting overrides stop the launcher. You can change the three training
 switches on resume. Compilation adds startup cost; compare the logged steps/s
@@ -163,7 +176,8 @@ and peak memory on your own hardware.
 explicit `wan` uses `appearance-v1`. Omitting the mode on resume always reuses
 the saved policy, not the current default. Binary and graded masks are not interchangeable.
 Existing scenes without `video_policy` keep their original trajectory, sampling,
-normalization and initialization. `consensus-v1` keeps its binary mask only,
+normalization and initialization. `matched-v1` keeps its first-frame calibration
+and uncorrected colors, including on interrupted preprocessing. `consensus-v1` keeps its binary mask only,
 without the texture loss. Already prepared 720p scenes without `wan_refinement` in Wan
 mode (including those without `virtual_supervision`) keep their original RGB
 targets, LPIPS and checkpoint hashes on resume. Missing geometry fields mean
@@ -259,15 +273,42 @@ frames to match the shortest clip, or switch generators on failure.
 
 ### Experimental novel views
 
-**Matched training.** All four modes use the same first synchronized VGGT
-batch for calibration and initialization (up to 120,000 points), real-camera
+**Matched training.** All four modes use the same fixed rig and first
+synchronized VGGT batch for initialization (up to 120,000 points), real-camera
 normalization, seeds, frame schedule, resolution, batch size two, 30,000 steps
 and 600,000 Gaussian budget. Constructing virtual distortion fields does not
 advance the Gaussian time RNG. First-frame real views supply the validation
 camera list; these are **not held out**. `real` needs no subsequent VGGT
 predictions, projections, Wan, AlexNet or distortion fields.
 
-**Consensus (also used by both Wan modes).** VGGT estimates the fixed rig once and
+**Fixed calibration (`matched-v2`).** Start from VGGT's first-frame rig. Use
+15–20 evenly spaced synchronized times (15 fit + 5 validation for a full
+PP02 recording). Require recurring mutual RootSIFT matches outside moving
+patches. Reserve different times **and** exclude tracks within six pixels
+of held-out locations across every pair. Fit one camera rig and triangulated
+landmarks with robust sparse bundle adjustment, fixing camera zero's pose,
+the first baseline length, principal points and focal aspect ratios.
+Keep VGGT's original scale reference for every depth map.
+
+Each adjacent pair needs at least 24 distributed fit and 10 held-out tracks.
+Reject weak parallax, nearly planar support, excessive pose/focal changes or
+an invalid requested arc. On the same unseen tracks the overall median
+reprojection error must fall by at least 0.25 pixel **and** 10%; neither
+median nor p90 may worsen by over 0.1 pixel overall, per pair or per camera.
+Otherwise, including for clips shorter than 15 frames, retain the VGGT rig.
+The selected rig stays fixed during generation. This check measures geometry,
+not render quality. `calibration.json` records the original and selected
+rigs, sample times, pair counts, decisions and any compared [median, p90]
+errors in fitted-image pixels. Camera indices in this report start at zero.
+
+Separate held-out checks can approve fixed RGB gains and offsets for the
+virtual projection sources and spatial sweep endpoints. Only static
+patches reprojecting within two pixels are eligible. Weak coverage, clipping,
+unsafe changes or insufficient independent color improvement keep identity.
+VGGT inputs, first-frame point colors, real training targets and recordings
+are always uncorrected. The calibration report is included in recovery hashes.
+
+**Consensus (also used by both Wan modes).** VGGT supplies the initial rig and
 predicts depth from all real cameras **at each timestamp**. The wrapper aligns
 depth scale to the original baselines before comparing three frames. In static
 neighborhoods (RGB spread at most 12/255, reliable neighboring depth within 2%),

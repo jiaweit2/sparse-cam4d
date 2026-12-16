@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 from tempfile import NamedTemporaryFile
 
-from utils.video_options import WAN_REFINEMENTS, appearance_path
+from utils.video_options import VIDEO_POLICY, WAN_REFINEMENTS, appearance_path
 
 
 MILESTONES = (7_000, 15_000, 30_000)
@@ -16,6 +16,7 @@ PROJECTED = "projected.sha256"
 TEMPORAL = "temporal.sha256"
 SPATIAL = "spatial.sha256"
 PREPARED = "prepared.sha256"
+CALIBRATION = "calibration.json"
 
 
 @contextmanager
@@ -50,6 +51,8 @@ def stage_digest(scene, stage):
     manifest = json.loads(capture.read_text())
     appearance = manifest.get("wan_refinement") in WAN_REFINEMENTS.values()
     paths = [capture]
+    if stage != EXTRACTED and manifest.get("video_policy") == VIDEO_POLICY:
+        paths.append(scene / CALIBRATION)
     if stage == PREPARED:
         transforms = scene / "sfm_transforms_extend.json"
         paths.extend([scene / "train.yaml", scene / "vggt.ply", transforms])
