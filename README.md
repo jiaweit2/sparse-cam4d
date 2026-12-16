@@ -272,8 +272,8 @@ More frames also increase training memory and disk use.
    space as training phases and point counts change, using free VRAM,
    allocator usage, recent peaks and room for new Adam buffers and cloud
    growth. It moves frozen camera Adam state to CPU after step 7,000,
-   distortion Adam state at 15,000 and densification statistics when
-   growth stops. Resume maps checkpoints on CPU first; rendering weights
+   distortion Adam state and densification statistics at step 15,000.
+   Resume maps checkpoints on CPU first; rendering weights
    stay on the GPU. Both color parameter groups share one contiguous
    buffer, avoiding per-view assembly without changing their learning rates.
 
@@ -289,8 +289,14 @@ More frames also increase training memory and disk use.
    image data) ahead and fall back to on-demand copies under pressure.
    These estimates do not guarantee a fit or reduce
    the resolution, number of frames, points or training steps.
-   During densification the trainer reuses real-view RGB gradients from
-   normal backpropagation. It computes grid smoothness once per batch with
+   The **600,000 Gaussian budget** limits additions, not density control.
+   Real-view gradients and scheduled pruning stay active until step 15,000.
+   After pruning, clones and two-child splits compete for open slots by
+   average screen-space gradient. Healthy points are not evicted to make
+   room. If an older checkpoint exceeds the budget, the next scheduled
+   update removes only the lowest-opacity excess after normal pruning.
+   The trainer reuses real-view RGB gradients from normal backpropagation.
+   It computes grid smoothness once per batch with
    the same weight per generated view and reuses it once the grids freeze.
    Default video training skips depth, alpha and flow outputs and their
    gradients, not depth sorting or RGB blending. Enabling depth, flow, motion

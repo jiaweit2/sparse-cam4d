@@ -243,7 +243,7 @@ class MixGaussianModel:
                 # Older checkpoints have two independent allocations.
                 buffer = torch.cat((dc, rest), dim=1)
             self._set_features(buffer.to(device))
-            if training_args is not None and densifying(iteration + 1, len(self._xyz), training_args):
+            if training_args is not None and densifying(iteration + 1, len(self._xyz), training_args, video=True):
                 self.max_radii2D = self.max_radii2D.to(device)
                 xyz_gradient_accum = xyz_gradient_accum.to(device)
                 t_gradient_accum = t_gradient_accum.to(device)
@@ -431,6 +431,7 @@ class MixGaussianModel:
 
     def training_setup(self, training_args, differentiable_cameras=None, *, restoring=False):
         self.percent_dense = training_args.percent_dense
+        self.point_budget = training_args.densify_until_num_points if self.video_training else -1
         if not restoring:
             self.xyz_gradient_accum = self._xyz.new_zeros((self.get_xyz.shape[0], 1))
             self.denom = torch.zeros_like(self.xyz_gradient_accum)
@@ -581,29 +582,27 @@ class MixGaussianModel:
                 optimizable_tensors[group["name"]] = group["params"][0]
         return optimizable_tensors
 
-    def _prune_optimizer(self, mask):
+    def _select_points(self, rows, new_count=0):
+        """Reindex the cloud and Adam together. New children occupy the last rows."""
         optimizable_tensors = {}
         features = {}
         if self._sh is not None:
-            self._set_features(self._sh[mask])
+            self._set_features(self._sh[rows])
             features = {"f_dc": self._features_dc, "f_rest": self._features_rest}
         for group in self.optimizer.param_groups:
-            if group['name'] in ["cam_rotation", "cam_translation"] or len(group["params"]) > 1:
+            if group["name"].startswith(("cam_", "grid_", "deformation_")) or len(group["params"]) != 1:
                 continue
             old = group["params"][0]
             stored_state = self.optimizer.state.pop(old, None)
             name = group["name"]
-            param = features[name] if name in features else nn.Parameter(old[mask])
+            param = features[name] if name in features else nn.Parameter(old[rows])
             if stored_state is not None:
-                stored_state["exp_avg"] = stored_state["exp_avg"][mask]
-                stored_state["exp_avg_sq"] = stored_state["exp_avg_sq"][mask]
+                for key in ("exp_avg", "exp_avg_sq"):
+                    stored_state[key] = stored_state[key][rows]
+                    if new_count:
+                        stored_state[key][-new_count:].zero_()
                 self.optimizer.state[param] = stored_state
             group["params"][0] = optimizable_tensors[name] = param
-        return optimizable_tensors
-
-    def prune_points(self, mask):
-        valid_points_mask = ~mask
-        optimizable_tensors = self._prune_optimizer(valid_points_mask)
 
         self._xyz = optimizable_tensors["xyz"]
         self._features_dc = optimizable_tensors["f_dc"]
@@ -611,17 +610,21 @@ class MixGaussianModel:
         self._opacity = optimizable_tensors["opacity"]
         self._scaling = optimizable_tensors["scaling"]
         self._rotation = optimizable_tensors["rotation"]
+        if self.gaussian_dim == 4:
+            self._t = optimizable_tensors['t']
+            self._scaling_t = optimizable_tensors['scaling_t']
+            if self.rot_4d:
+                self._rotation_r = optimizable_tensors['rotation_r']
 
+    def prune_points(self, mask):
+        valid_points_mask = ~mask
+        self._select_points(valid_points_mask)
         self.xyz_gradient_accum = self.xyz_gradient_accum[valid_points_mask]
 
         self.denom = self.denom[valid_points_mask]
         self.max_radii2D = self.max_radii2D[valid_points_mask]
 
         if self.gaussian_dim == 4:
-            self._t = optimizable_tensors['t']
-            self._scaling_t = optimizable_tensors['scaling_t']
-            if self.rot_4d:
-                self._rotation_r = optimizable_tensors['rotation_r']
             self.t_gradient_accum = self.t_gradient_accum[valid_points_mask]
 
     def cat_tensors_to_optimizer(self, tensors_dict):
@@ -682,8 +685,11 @@ class MixGaussianModel:
             self._scaling_t = optimizable_tensors['scaling_t']
             if self.rot_4d:
                 self._rotation_r = optimizable_tensors['rotation_r']
-            self.t_gradient_accum = self._xyz.new_zeros((len(self._xyz), 1))
+        self._reset_density_stats()
 
+    def _reset_density_stats(self):
+        if self.gaussian_dim == 4:
+            self.t_gradient_accum = self._xyz.new_zeros((len(self._xyz), 1))
         self.xyz_gradient_accum = self._xyz.new_zeros((len(self._xyz), 1))
         self.denom = torch.zeros_like(self.xyz_gradient_accum)
         self.max_radii2D = self._xyz.new_zeros(len(self._xyz))
@@ -698,42 +704,45 @@ class MixGaussianModel:
                                               torch.max(self.get_scaling, dim=1).values > self.percent_dense*scene_extent)
         # logger.info(f"num_to_densify_pos: {torch.where(padded_grad >= grad_threshold, True, False).sum()}, num_to_split_pos: {selected_pts_mask.sum()}")
 
-        new_scaling = self.scaling_inverse_activation(self.get_scaling[selected_pts_mask].repeat(N,1) / (0.8*N))
+        new_xyz, new_scaling, new_t, new_scaling_t = self._split_geometry(selected_pts_mask, N)
         new_rotation = self._rotation[selected_pts_mask].repeat(N,1)
+        new_rotation_r = self._rotation_r[selected_pts_mask].repeat(N,1) if self.rot_4d else None
         new_features_dc = self._features_dc[selected_pts_mask].repeat(N,1,1)
         new_features_rest = self._features_rest[selected_pts_mask].repeat(N,1,1)
         new_opacity = self._opacity[selected_pts_mask].repeat(N,1)
-
-        if not self.rot_4d:
-            stds = self.get_scaling[selected_pts_mask].repeat(N,1)
-            means = torch.zeros((stds.size(0), 3),device="cuda")
-            samples = torch.normal(mean=means, std=stds)
-            rots = build_rotation(self._rotation[selected_pts_mask]).repeat(N,1,1)
-            new_xyz = torch.bmm(rots, samples.unsqueeze(-1)).squeeze(-1) + self.get_xyz[selected_pts_mask].repeat(N, 1)
-            new_t = None
-            new_scaling_t = None
-            new_rotation_r = None
-            if self.gaussian_dim == 4:
-                stds_t = self.get_scaling_t[selected_pts_mask].repeat(N,1)
-                means_t = torch.zeros((stds_t.size(0), 1),device="cuda")
-                samples_t = torch.normal(mean=means_t, std=stds_t)
-                new_t = samples_t + self.get_t[selected_pts_mask].repeat(N, 1)
-                new_scaling_t = self.scaling_inverse_activation(self.get_scaling_t[selected_pts_mask].repeat(N,1) / (0.8*N))
-        else:
-            stds = self.get_scaling_xyzt[selected_pts_mask].repeat(N,1)
-            means = torch.zeros((stds.size(0), 4),device="cuda")
-            samples = torch.normal(mean=means, std=stds)
-            rots = build_rotation_4d(self._rotation[selected_pts_mask], self._rotation_r[selected_pts_mask]).repeat(N,1,1)
-            new_rotation_r = self._rotation_r[selected_pts_mask].repeat(N,1)
-            new_xyzt = torch.bmm(rots, samples.unsqueeze(-1)).squeeze(-1) + self.get_xyzt[selected_pts_mask].repeat(N, 1)
-            new_xyz = new_xyzt[...,0:3]
-            new_t = new_xyzt[...,3:4]
-            new_scaling_t = self.scaling_inverse_activation(self.get_scaling_t[selected_pts_mask].repeat(N,1) / (0.8*N))
 
         self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacity, new_scaling, new_rotation, new_t, new_scaling_t, new_rotation_r)
 
         prune_filter = torch.cat((selected_pts_mask, torch.zeros(N * selected_pts_mask.sum(), device="cuda", dtype=bool)))
         self.prune_points(prune_filter)
+
+    def _split_geometry(self, selected_pts_mask, N):
+        new_scaling = self.scaling_inverse_activation(self.get_scaling[selected_pts_mask].repeat(N,1) / (0.8*N))
+        if not self.rot_4d:
+            stds = self.get_scaling[selected_pts_mask].repeat(N,1)
+            means = torch.zeros_like(stds)
+            samples = torch.normal(mean=means, std=stds)
+            rots = build_rotation(self._rotation[selected_pts_mask]).repeat(N,1,1)
+            new_xyz = torch.bmm(rots, samples.unsqueeze(-1)).squeeze(-1) + self.get_xyz[selected_pts_mask].repeat(N, 1)
+            new_t = None
+            new_scaling_t = None
+            if self.gaussian_dim == 4:
+                stds_t = self.get_scaling_t[selected_pts_mask].repeat(N,1)
+                means_t = torch.zeros_like(stds_t)
+                samples_t = torch.normal(mean=means_t, std=stds_t)
+                new_t = samples_t + self.get_t[selected_pts_mask].repeat(N, 1)
+                new_scaling_t = self.scaling_inverse_activation(self.get_scaling_t[selected_pts_mask].repeat(N,1) / (0.8*N))
+        else:
+            stds = self.get_scaling_xyzt[selected_pts_mask].repeat(N,1)
+            means = torch.zeros_like(stds)
+            samples = torch.normal(mean=means, std=stds)
+            rots = build_rotation_4d(self._rotation[selected_pts_mask], self._rotation_r[selected_pts_mask]).repeat(N,1,1)
+            new_xyzt = torch.bmm(rots, samples.unsqueeze(-1)).squeeze(-1) + self.get_xyzt[selected_pts_mask].repeat(N, 1)
+            new_xyz = new_xyzt[...,0:3]
+            new_t = new_xyzt[...,3:4]
+            new_scaling_t = self.scaling_inverse_activation(self.get_scaling_t[selected_pts_mask].repeat(N,1) / (0.8*N))
+
+        return new_xyz, new_scaling, new_t, new_scaling_t
 
     def densify_and_clone(self, grads, grad_threshold, scene_extent, grads_t, grad_t_threshold):
         # Extract points that satisfy the gradient condition
@@ -759,8 +768,46 @@ class MixGaussianModel:
 
         self.densification_postfix(new_xyz, new_features_dc, new_features_rest, new_opacities, new_scaling, new_rotation, new_t, new_scaling_t, new_rotation_r)
 
+    @torch.no_grad()
+    def _bounded_density_update(self, prune_mask, max_grad, extent, prune_only):
+        keep, = torch.where(~prune_mask)
+        room = self.point_budget - len(keep)
+        if room < 0:
+            # An older checkpoint can already exceed the budget. Trim only the excess.
+            order = self._opacity[keep, 0].argsort(descending=True, stable=True)
+            keep = keep[order[:self.point_budget].sort().values]
+
+        rows = keep
+        new_count = split_count = 0
+        if room > 0 and not prune_only:
+            # A clone adds one row; replacing a parent with two children also costs one.
+            scores = (self.xyz_gradient_accum / self.denom).flatten()
+            candidates, = torch.where(~prune_mask & torch.isfinite(scores) & (scores >= max_grad))
+            if len(candidates) > room:
+                order = scores[candidates].argsort(descending=True, stable=True)
+                candidates = candidates[order[:room]]
+            if len(candidates):
+                large = self.scaling_activation(self._scaling[candidates]).amax(1) > self.percent_dense * extent
+                clones, splits = candidates[~large], candidates[large]
+                split_count = 2 * len(splits)
+                if split_count:
+                    geometry = self._split_geometry(splits, 2)
+                    prune_mask[splits] = True
+                    keep, = torch.where(~prune_mask)
+                rows = torch.cat((keep, clones, splits.repeat(2)))
+                new_count = len(clones) + split_count
+
+        # Never materialize an oversized cloud or replace live gradients for a no-op.
+        if new_count or len(rows) != len(self._xyz):
+            self._select_points(rows, new_count)
+            if split_count:
+                self._xyz[-split_count:], self._scaling[-split_count:] = geometry[:2]
+                if self.gaussian_dim == 4:
+                    self._t[-split_count:], self._scaling_t[-split_count:] = geometry[2:]
+        self._reset_density_stats()
+
     def densify_and_prune(self, max_grad, min_opacity, extent, max_screen_size, max_grad_t=None, prune_only=False):
-        prune_mask_opacity = (self.get_opacity < min_opacity).squeeze()
+        prune_mask_opacity = (self.get_opacity < min_opacity).flatten()
         # logger.info(f"opacity min = {self.get_opacity.min().item()}, max = {self.get_opacity.max().item()}, mean = {self.get_opacity.mean().item()}, median = {self.get_opacity.median().item()}")
         if max_screen_size:
             big_points_vs = self.max_radii2D > max_screen_size
@@ -768,6 +815,8 @@ class MixGaussianModel:
             prune_mask = torch.logical_or(torch.logical_or(prune_mask_opacity, big_points_vs), big_points_ws)
         else:
             prune_mask = prune_mask_opacity
+        if self.point_budget > 0:
+            return self._bounded_density_update(prune_mask, max_grad, extent, prune_only)
         self.prune_points(prune_mask)
         # logger.info(f"num_to_prune: {prune_mask.sum()}, opacity prune: {prune_mask_opacity.sum()}, scale prune: {prune_mask.sum()-prune_mask_opacity.sum()} | max scale: {self.get_scaling.max().item()}")
 

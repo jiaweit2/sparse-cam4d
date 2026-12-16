@@ -544,7 +544,8 @@ class TrainingTests(unittest.TestCase):
         self.assertLess(plan(7001, growth=300_000), plan(7001))
         self.assertGreater(plan(15000), plan(14999))
         self.assertEqual(plan(15000), plan(30000))
-        self.assertGreater(plan(7001, 600_000), plan(7001, 599_999))
+        self.assertEqual(plan(7001, 600_000), plan(7001, 599_999))
+        self.assertLess(plan(7001, 635_781), plan(15000, 635_781))
         self.assertLess(plan(30000, peak_workspace=10 * 1024**3), plan(30000))
         # Small recoveries in free memory should not keep toggling recomputation.
         steady = training_phase(30000, points, opt, hyper)
@@ -575,6 +576,7 @@ class TrainingTests(unittest.TestCase):
         self.assertEqual(pending_adam_bytes(adam, TrainingPhase(True, True, True)), 0)
         statistics = ("max_radii2D", "xyz_gradient_accum", "t_gradient_accum", "denom")
         original = {key: torch.arange(4, device=device) for key in statistics}
+        opt.densify_until_num_points = len(params[0])
         model = SimpleNamespace(optimizer=adam, get_xyz=params[0], **original)
         initial = [adam.state[p]["exp_avg"] for p in params]
         for step, retired in ((100, ()), (7000, ()), (7001, (1, 2)), (15000, (1, 2, 3, 4))):

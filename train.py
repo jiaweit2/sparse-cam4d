@@ -245,6 +245,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     # Pose regularization is independent of the screen-space and time coordinates.
     reuse_backward = dataset.video_recovery and not any(
         (opt.lambda_depth, opt.lambda_flow, opt.lambda_motion, opt.lambda_lifespan))
+    bounded_video = dataset.video_recovery and opt.densify_until_num_points > 0
     frozen_tv = None
 
     switches = {first_iter, opt.cam_optim_from_iter + 1, opt.cam_optim_until_iter + 1,
@@ -273,7 +274,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             if (iteration - 1) == debug_from:
                 pipe.debug = True
 
-            grow = densifying(iteration, len(gaussians.get_xyz), opt)
+            grow = densifying(iteration, len(gaussians.get_xyz), opt, video=dataset.video_recovery)
+            single_stats = batch_size == 1 and (not bounded_video or batch_data[0][1].is_true_image)
             if grow:
                 batch_point_grad = []
                 batch_visibility_filter = []
@@ -303,7 +305,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                     viewpoint_cam, differentiable_cam, gaussians, pipe, background,
                     apply_distortion=(iteration >= hyper.distortion_optim_from_iter), # apply distortion fields after warmup stage
                     rgb_only=reuse_backward,
-                    screen_grad=not dataset.video_recovery or collect or (grow and batch_size == 1),
+                    screen_grad=not dataset.video_recovery or collect or (grow and single_stats),
                     time_logger=time_logger, batch_idx=batch_idx
                 )
                 #! Get Render Results
@@ -447,7 +449,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 if gaussians.gaussian_dim == 4:
                     batch_t_grad = (torch.stack(batch_t_grad, 1).sum(1) * batch_size / count).unsqueeze(1)
                 del count, visibility_count
-            elif grow and batch_size == 1 and gaussians.gaussian_dim == 4:
+            elif grow and single_stats and gaussians.gaussian_dim == 4:
                 batch_t_grad = gaussians._t.grad
             time_logger.update(f"Batch Grad")
 
@@ -514,11 +516,11 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 #! Densification
                 if grow:
                     # Keep track of max radii in image-space for pruning
-                    if batch_size == 1 or batch_visibility_filter or not dataset.video_recovery:
+                    if single_stats or batch_visibility_filter or not dataset.video_recovery:
                         maxima = gaussians.max_radii2D
                         maxima.copy_(torch.where(visibility_filter, torch.maximum(maxima, radii), maxima))
                         del maxima
-                    if batch_size == 1:
+                    if single_stats:
                         gaussians.add_densification_stats(viewspace_point_tensor, visibility_filter, batch_t_grad if gaussians.gaussian_dim == 4 else None)
                     else:
                         #! Draw Grad from Real Image Only

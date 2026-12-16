@@ -17,9 +17,11 @@ class TrainingPhase:
     growth: bool
 
 
-def densifying(step, points, opt):
+def densifying(step, points, opt, *, video=False):
+    # A positive video budget limits additions, not pruning or its statistics.
+    limit = opt.densify_until_num_points
     return ((opt.densify_until_iter < 0 or step < opt.densify_until_iter)
-            and (opt.densify_until_num_points < 0 or points < opt.densify_until_num_points))
+            and (limit < 0 or points < limit or (video and limit > 0)))
 
 
 def training_phase(step, points, opt, hyper):
@@ -27,7 +29,7 @@ def training_phase(step, points, opt, hyper):
     return TrainingPhase(
         opt.lambda_pose > 0 and opt.cam_optim_from_iter < step <= opt.cam_optim_until_iter,
         step >= hyper.distortion_optim_from_iter and (opt.densify_until_iter < 0 or step < opt.densify_until_iter),
-        densifying(step, points, opt),
+        densifying(step, points, opt, video=True),
     )
 
 
@@ -65,7 +67,7 @@ def retire_video_state(model, step, opt):
                 if torch.is_tensor(value) and value.is_cuda:
                     released += value.nbytes
                     state[key] = value.cpu()
-    if not densifying(step, len(model.get_xyz), opt):
+    if not densifying(step, len(model.get_xyz), opt, video=True):
         for name in ("max_radii2D", "xyz_gradient_accum", "t_gradient_accum", "denom"):
             value = getattr(model, name)
             if value.is_cuda:

@@ -123,6 +123,7 @@ class RecoveryTests(unittest.TestCase):
                 radii = (torch.arange(len(ts)) + frame).remainder(3)
                 visible = radii > 0
                 value = (means3D[visible].mean() + means2D[visible].mean() + ts[visible].mean() / 100 + shs[visible].mean()
+                         + kwargs["opacities"][visible].mean()
                          + viewmatrix[0, 1] + viewmatrix[3, 1])
                 image = (value + raster_settings.timestamp).expand(3, raster_settings.image_height,
                                                                      raster_settings.image_width) / 10
@@ -224,8 +225,88 @@ class RecoveryTests(unittest.TestCase):
                 self.assertEqual(saved[2].data_ptr(), packed.get_features.data_ptr())
             update()
 
+    def test_video_budget_ranks_clones_and_splits_together_and_recycles_pruned_rows(self):
+        train, _, args = self.cpu_trainer()
+        args.densify_until_num_points = 6
+        model = train.MixGaussianModel(1, gaussian_dim=4, rot_4d=True, distortion_args=args, video_training=True)
+        cloud = SimpleNamespace(points=np.arange(12).reshape(4, 3), colors=np.full((4, 3), .4), time=np.ones((4, 1)))
+        model.create_from_pcd(cloud, 1.)
+        model.training_setup(args)
+        params = [g["params"][0] for g in model.optimizer.param_groups]
+        for p in params:
+            p.grad = torch.arange(1., 5.).reshape(4, *([1] * (p.ndim - 1))).expand_as(p)
+        model.optimizer.step()
+        model.optimizer.zero_grad(set_to_none=True)
+        with torch.no_grad():
+            model._features_dc[:, 0, 0] = torch.arange(4.)
+            model._scaling[::2] = -6  # Small: clone.
+            model._scaling[1::2] = -3  # Large: split.
+        before = model.get_features.detach().clone()
+        moments = [model.optimizer.state[p].copy() for p in params]
+
+        def update(grad, denom):
+            model.xyz_gradient_accum[:, 0] = torch.tensor(grad)
+            model.denom[:, 0] = torch.tensor(denom)
+            model.t_gradient_accum.fill_(1)
+            with patch.object(model, "_set_features", wraps=model._set_features) as allocations:
+                model.densify_and_prune(1., .005, 1., 20)
+            self.assertTrue(all(len(call.args[0]) <= 6 for call in allocations.call_args_list))
+            self.assertTrue(model.get_features.is_contiguous())
+            for stat in model.capture()[7:11]:
+                self.assertEqual(len(stat), len(model.get_xyz))
+                self.assertEqual(stat.count_nonzero().item(), 0)
+
+        # Mean scores [2, 5, 4, 1] compete for two slots. Only row 1 splits and row 2 clones.
+        update([20, 10, 12, 8], [10, 2, 3, 8])
+        torch.testing.assert_close(model.get_features, before[[0, 2, 3, 2, 1, 1]])
+        self.assertTrue((model.get_scaling[-2:] < .04).all())
+        for g, old in zip(model.optimizer.param_groups, moments, strict=True):
+            state = model.optimizer.state[g["params"][0]]
+            self.assertEqual(state["step"], old["step"])
+            for key in ("exp_avg", "exp_avg_sq"):
+                torch.testing.assert_close(state[key][:3], old[key][[0, 2, 3]])
+                self.assertEqual(state[key][3:].count_nonzero().item(), 0)
+
+        # A full healthy cloud must not churn, draw split samples or drop this step's gradients.
+        xyz = model.get_xyz
+        xyz.sum().backward()
+        rng = torch.get_rng_state()
+        update([10] * 6, [1] * 6)
+        self.assertIs(model.get_xyz, xyz)
+        torch.testing.assert_close(xyz.grad, torch.ones_like(xyz))
+        torch.testing.assert_close(torch.get_rng_state(), rng)
+
+        # Prune weak and oversized rows first, even when they have the largest gradients.
+        with torch.no_grad():
+            model._opacity[0] = -20
+        model.max_radii2D[2] = 21
+        update([99, 2, 90, 8, 6, 3], [1, 1, 1, 0, 1, 1])
+        torch.testing.assert_close(model.get_features, before[[2, 2, 1, 1, 1, 1]])
+        model.get_features.sum().backward()
+        model.optimizer.step()
+
+    def test_oversized_video_resume_trims_only_excess_after_pruning(self):
+        train, _, args = self.cpu_trainer()
+        args.densify_until_num_points = 3
+        model = train.MixGaussianModel(1, gaussian_dim=4, rot_4d=True, distortion_args=args, video_training=True)
+        model.create_from_pcd(SimpleNamespace(points=np.arange(15).reshape(5, 3),
+                                              colors=np.full((5, 3), .4), time=np.ones((5, 1))), 1.)
+        model.training_setup(args)
+        with torch.no_grad():
+            model._opacity[:, 0] = torch.tensor([-2., -20., 2., 1., 0.])
+        model.denom.fill_(1)
+        model.xyz_gradient_accum.fill_(10)
+        path = self.root / "oversized.pth"
+        torch.save(model.capture(), path)
+        resumed = train.MixGaussianModel(1, gaussian_dim=4, rot_4d=True, distortion_args=args, video_training=True)
+        resumed.restore(torch.load(path, weights_only=True, mmap=True), args, iteration=2)
+        torch.testing.assert_close(resumed.get_xyz, model.get_xyz)
+        resumed.densify_and_prune(1., .005, 1., None)
+        torch.testing.assert_close(resumed.get_xyz, model.get_xyz[2:])
+
     def test_restore_places_only_live_training_state_on_camera_device(self):
         train, _, args = self.cpu_trainer()
+        args.densify_until_num_points = 2
         device = "cuda" if torch.cuda.is_available() else "meta"
 
         def cameras(where):
@@ -268,6 +349,7 @@ class RecoveryTests(unittest.TestCase):
 
     def test_native_resume_replays_updates_without_extra_renders_or_video(self):
         train, gaussian_renderer, args = self.cpu_trainer()
+        args.densify_until_num_points = 3
         samples = []
         screen_grads = []
 
@@ -384,10 +466,10 @@ class RecoveryTests(unittest.TestCase):
                 self.assertEqual(samples, expected)
         self.assertEqual({p: p.read_bytes() for p in self.model.glob("recovery-*")}, original_files)
 
-    def test_screen_gradients_follow_point_cap_and_single_view_stats(self):
+    def test_video_point_cap_keeps_real_stats_pruning_and_opacity_resets_until_cutoff(self):
         train, renderer, args = self.cpu_trainer()
-        args.iterations = 2
-        args.densify_until_iter = 5
+        args.iterations = args.densify_until_iter = 6
+        args.densify_from_iter, args.densification_interval, args.opacity_reset_interval = 1, 2, 4
         flags = []
 
         def render(view, *inputs, **kwargs):
@@ -396,17 +478,23 @@ class RecoveryTests(unittest.TestCase):
                 # The video fixtures normally have no flow supervision.
                 view.flow = torch.ones(view.image_height, view.image_width, 2)
                 self.assertIsNotNone(result["flow"])
-            flags.append(result["viewspace_points"].requires_grad)
+            flags.append((view.is_true_image, result["viewspace_points"].requires_grad))
             return result
 
         train.differentiable_render_with_hexplane = render
-        for batch, cap, flow in ((1, -1, 0.), (2, 3, 0.), (2, 3, 1.)):
+        model = train.MixGaussianModel
+        for batch, cap, flow in ((1, -1, 0.), (1, 3, 0.), (2, 3, 0.), (2, 3, 1.), (2, 0, 0.)):
             args.densify_until_num_points = cap
             args.lambda_flow = flow
             flags.clear()
-            train.training(args, args, args, [], [], None, True, -1, 4, [0, 1], 3, 1,
-                           True, False, batch, [], [0, 2], [0], args)
-            self.assertEqual(flags, [cap < 0] * (batch * args.iterations))
+            with (patch.object(model, "densify_and_prune", autospec=True, side_effect=model.densify_and_prune) as update,
+                  patch.object(model, "reset_opacity", autospec=True, side_effect=model.reset_opacity) as reset):
+                train.training(args, args, args, [], [], None, True, -1, 4, [0, 1], 3, 1,
+                               True, False, batch, [], [0, 2], [0], args)
+            self.assertEqual(update.call_count, 2 if cap else 0)
+            self.assertEqual(reset.call_count, 1 if cap else 0)
+            for i, (real, tracked) in enumerate(flags):
+                self.assertEqual(tracked, cap != 0 and i // batch < 5 and (real or (batch == 1 and cap < 0)))
 
     def test_single_view_retains_all_screen_gradients_with_the_full_renderer(self):
         train, renderer, args = self.cpu_trainer()
