@@ -81,12 +81,20 @@ def load_component(cls, folder, device, dtype):
     return model.eval()
 
 
-def encode_prompt(device, scheduler):
+def encode_prompt(device, scheduler, *, enhanced=False):
     tokenizer = T5TokenizerFast.from_pretrained(WAN_DIR / "tokenizer", local_files_only=True)
     encoder = load_component(UMT5EncoderModel, "text_encoder", device, torch.bfloat16)
     pipe = WanPipeline(tokenizer=tokenizer, text_encoder=encoder, vae=None, scheduler=scheduler)
+    text = "Continuous real footage from a fixed camera, natural detail and consistent motion."
+    if enhanced:
+        text = [
+            "Continuous real footage from a fixed camera. Preserve the subject's motion and timing, "
+            "identity, clothing and background. Natural, stable fine detail.",
+            "A smooth camera sweep around a scene frozen at a single instant. Only the viewpoint changes. "
+            "The subject's pose, expression, clothing and lighting stay fixed. Natural fine detail and parallax.",
+        ]
     prompt, _ = pipe.encode_prompt(
-        prompt="Continuous real footage from a fixed camera, natural detail and consistent motion.",
+        prompt=text,
         do_classifier_free_guidance=False, max_sequence_length=512, device=device, dtype=torch.bfloat16,
     )
     return prompt
@@ -146,7 +154,7 @@ def decode_video(vae, latents):
 
 class WanRefiner:
     @torch.inference_mode()
-    def __init__(self, device="cuda"):
+    def __init__(self, device="cuda", *, enhanced=False):
         self.device = torch.device(device)
         if self.device.type == "cuda" and self.device.index is None:
             self.device = torch.device("cuda", torch.cuda.current_device())
@@ -159,7 +167,9 @@ class WanRefiner:
                 or self.scheduler.config.flow_shift != 5.0):
             raise RuntimeError(f"Incompatible Wan2.2 TI2V-5B configuration in {WAN_DIR}")
 
-        self.prompt = encode_prompt(self.device, self.scheduler)
+        prompts = encode_prompt(self.device, self.scheduler, enhanced=enhanced)
+        self.prompt = prompts[:1]
+        self.spatial_prompt = prompts[1:] if enhanced else None
         # Release UMT5, including any reference cycles, before allocating the resident models.
         gc.collect()
         if self.device.type == "cuda":
@@ -172,7 +182,7 @@ class WanRefiner:
         if (not vae.is_residual or vae.patch_size != 2 or vae.z_dim != 48
                 or (vae.scale_factor_temporal, vae.scale_factor_spatial) != (4, 16)
                 or (dit.in_channels, dit.out_channels) != (48, 48) or tuple(dit.patch_size) != (1, 2, 2)
-                or self.prompt.shape != (1, 512, dit.text_dim)):
+                or prompts.shape != (2 if enhanced else 1, 512, dit.text_dim)):
             raise RuntimeError(f"Incompatible Wan2.2 TI2V-5B configuration in {WAN_DIR}")
         stats = torch.tensor([vae.latents_mean, vae.latents_std], device=self.device, dtype=torch.float32)
         if stats.shape != (2, 48) or not torch.isfinite(stats).all() or (stats[1] <= 0).any():
@@ -180,7 +190,10 @@ class WanRefiner:
         self.mean, self.std = stats.view(2, 1, 48, 1, 1, 1)
 
     @torch.inference_mode()
-    def __call__(self, video, observed, *, hints=None):
+    def __call__(self, video, observed, *, hints=None, spatial=False):
+        prompt = self.spatial_prompt if spatial else self.prompt
+        if prompt is None:
+            raise ValueError("Spatial Wan sweeps require WanRefiner(enhanced=True)")
         frames, height, width = observed.shape
         if (video.shape != (frames, height, width, 3) or video.dtype != np.uint8 or observed.dtype != bool
                 or not 5 <= frames <= CLIP_FRAMES or frames % 4 != 1 or height % 32 or width % 32):
@@ -216,7 +229,7 @@ class WanRefiner:
             latents = torch.lerp(clean, latents, missing)
             velocity = self.transformer(
                 hidden_states=latents.to(self.transformer.dtype), timestep=tokens * t,
-                encoder_hidden_states=self.prompt, return_dict=False,
+                encoder_hidden_states=prompt, return_dict=False,
             )[0]
             latents = self.scheduler.step(velocity.float(), t, latents, return_dict=False)[0]
         latents = torch.lerp(clean, latents, missing)
