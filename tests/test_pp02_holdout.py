@@ -51,7 +51,8 @@ class HoldoutTests(unittest.TestCase):
                 self.assertEqual([c["id"] for c in sources], [0, 18, 27])
                 self.assertEqual([c["id"] for c in targets], [8, 9, 10])
                 np.testing.assert_array_equal(color, colors[[0, 2, 3]])
-                diagnostics["subject_pose_match_upper_bound"] = [1000] * 7
+                diagnostics["subject_support_upper_bound"] = dict(
+                    by_frame=[0] + [512] * 5 + [0] * 3, lag_pixels=2560, edge_pairs=512, temporal_pairs=512)
                 for t in range(44, 55):
                     read(t)
             else:
@@ -120,20 +121,81 @@ class HoldoutTests(unittest.TestCase):
         self.assertGreater((self.root / "rig" / views.CLOUD_FILE).stat().st_size, 0)
         self.assertTrue((self.root / "rig-0.png").is_file())
 
-    def test_failed_gate_never_downloads_or_calls_wan(self):
-        report = dict(timings={}, calls=[])
+    def test_subject_bound_preserves_both_paths_and_full_frame_neighbors(self):
+        frames = []
+        for t in range(5):
+            keys = np.full((32, 64), -1, np.int32)
+            # Only the center of this static stencil survives, even though
+            # its left column is outside the ROI and its 7x7 patch has holes.
+            keys[3:6, 31:34] = np.arange(9).reshape(3, 3)
+            # Moving hints can change keys and have strong measured neighbors.
+            keys[12, 45] = 9 + t
+            keys[22, 45] = 14  # Unsupported surroundings.
+            observed = np.zeros_like(keys, bool)
+            observed[9:16, 42:49] = True
+            observed[12, 45] = False
+            left = np.full_like(keys, -1)
+            left[0, :3] = [4, 9 + t, 14]  # Only one side matches, outside its ROI.
+            frames.append(trial._subject_frame([(left, None), (keys, observed), (np.full_like(keys, -1), None)],
+                                               np.arange(15) < 9))
+        bound = trial._subject_ceiling(frames)
+        self.assertEqual(bound["by_frame"], [0, 2, 2, 2, 0])
+        self.assertEqual(bound["temporal_pairs"], 4)
+
+    def test_impossible_support_stops_before_wan_download_or_scoring(self):
+        poses, k = rig([0, 25, 82, 122])
+        project = trial.project
+
+        def project_holdout(scene, output, diagnostics, times, read, sources, targets, colors, *, holdout):
+            return not holdout or project(scene, output, diagnostics, times, lambda t: t, sources, targets,
+                                          colors, holdout=True)
+
+        y, x = np.indices((32, 64))
+        roi = (x >= 4) & (x < 60) & (y >= 4) & (y < 28)
+        rgba = np.zeros((32, 64, 4), np.uint8)
+        hints = np.zeros_like(rgba)
+        rgba[~roi, 3] = hints[roi, 3] = 255
+
+        def projection(cam, t, **kwargs):
+            keys = np.where(roi, y * 64 + x, -1).astype(np.int32)
+            if cam["id"] != 9:
+                # Fail exactly one floor: disjoint halves, a checkerboard, or
+                # only four eligible frames despite a well-supported endpoint.
+                keep = {"temporal": (x < 32) == (t % 2 == 0), "edge": (x + y) % 2 == 0,
+                        "frame": (x < 32) & (t <= 49)}[missing]
+                keys[roi & ~keep] += keys.size
+            return rgba, hints, keys.ravel()
+
         with (patch.object(trial, "gpu_profile", return_value="dual-t4"),
               patch.object(trial, "geometry_options", return_value=dict(
                   trajectory="arc150", virtual_supervision="wan-enhanced", vggt_edge=518, projection="auto")),
               patch.object(trial, "preflight_cuda"), patch.object(trial, "recordings"),
-              patch.object(trial, "torch") as fake, patch.object(trial, "download_weights") as download,
-              patch.object(trial, "geometry", return_value=None)):
+              patch.object(trial, "torch") as fake,
+              patch.object(trial, "decode", return_value={"fps": "24000/1001", "size": (1920, 1080)}),
+              patch.object(views, "load_vggt"), patch.object(views, "_rig_frame", return_value=(poses, k, None)),
+              patch.object(trial, "refine_rig", return_value=(poses, k, None, {"photometric": {"accepted": False}})),
+              patch.object(trial, "SUBJECT", (4, 4, 60, 28)), patch.object(trial, "project", project_holdout),
+              patch.object(trial, "_clouds", side_effect=lambda s, f, d: (f[1], np.zeros(4096, bool))),
+              patch.object(views, "project_consensus", projection), patch.object(trial, "sheet")):
             fake.__version__, fake.version.cuda = "2.6.0", "12.4"
             fake.cuda.get_device_name.return_value = "Tesla T4"
             fake.cuda.max_memory_allocated.return_value = fake.cuda.max_memory_reserved.return_value = 0
-            trial.evaluate(self.root, self.root, report, wan=True, download=True)
-        download.assert_called_once_with(wan=False, lpips=False)
-        self.assertEqual(report["calls"], [])
+            for missing in ("temporal", "edge", "frame"):
+                with self.subTest(missing=missing), patch.object(trial, "download_weights") as download:
+                    work = self.root / missing
+                    work.mkdir()
+                    report = dict(timings={}, calls=[], four_camera={})
+                    trial.evaluate(work, self.root, report, wan=True, download=True)
+                    bound = report["three_source"]["subject_support_upper_bound"]
+                    n = 4 if missing == "frame" else 7
+                    self.assertEqual(bound["by_frame"], [0] + [672] * n + [0] * (8 - n))
+                    for kind in ("temporal", "edge"):
+                        self.assertEqual(bound[kind + "_pairs"] >= metrics.MIN_PAIRS, kind != missing)
+                    self.assertFalse(report["three_source"]["passed"])
+                    self.assertIn("before Wan", report["reason"])
+                    download.assert_called_once_with(wan=False, lpips=False)
+                    self.assertEqual(report["calls"], [])
+                    self.assertFalse((work / "truth").exists())
 
     def test_native_wide_sweep_motion_and_adjacent_verification_with_echo_refiner(self):
         poses, k = rig([0, 25, 82, 122])

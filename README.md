@@ -239,8 +239,12 @@ only, or `--download` to require cached weights. The diagnostic first checks
 all 24 virtual poses at frames 0, 21 and 42. Earlier frames from all four
 cameras establish the rig. At frames **45–53**, only 02, 04 and 05 supply
 evidence for the actual camera-03 pose and two neighboring poses. It requires
-20% corroborated coverage at every checked pose/time and enough potentially
-verifiable subject hints before downloading or running Wan (at most 21 calls).
+20% corroborated coverage at every checked pose/time. Before downloading or
+running Wan (at most 21 calls), `three_source.subject_support_upper_bound`
+in `report.json` must allow at least 512 subject pixels in five frames,
+512 spatial edge pairs and 512 same-pixel consecutive-frame pairs. This
+counts potentially verifiable static **or** moving hints in the fixed region,
+not guaranteed admissions or measured improvements.
 
 Read `report.json` and the support sheets, not just the exit status. With
 `--wan`, the evaluator compares accepted texture and its projected reference

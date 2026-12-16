@@ -43,20 +43,31 @@ def _mean(values):
     return round(float(np.abs(values).mean()), 5) if values.size else None
 
 
+def support_masks(mask):
+    """Count eligible pixels and return the exact derivative masks used for scoring."""
+    counts = mask.sum(axis=(1, 2))
+    temporal = mask[1:] & mask[:-1]
+    horizontal = mask[:, :, 1:] & mask[:, :, :-1]
+    vertical = mask[:, 1:] & mask[:, :-1]
+    result = dict(pixels=int(counts.sum()), by_frame=counts.tolist(), lag_pixels=int(mask[1:-1].sum()),
+                  edge_pairs=int(horizontal.sum() + vertical.sum()), temporal_pairs=int(temporal.sum()))
+    return result, temporal, horizontal, vertical
+
+
+def enough_support(result, counts):
+    return (sum(n >= MIN_CHANGED for n in counts) >= MIN_FRAMES
+            and min(result["edge_pairs"], result["temporal_pairs"], result["lag_pixels"]) >= MIN_PAIRS)
+
+
 def compare(truth, evidence, proposal, mask):
     """Both derivative endpoints must be masked. Lag order: truth at t-1, t, t+1."""
     if (mask.dtype != bool or mask.shape != truth.shape[:3] or truth.shape[-1:] != (3,)
             or any(x.shape != truth.shape or x.dtype != np.uint8 for x in (truth, evidence, proposal))):
         raise ValueError("Expected aligned uint8 RGB clips and a boolean time/pixel mask")
-    counts = mask.sum(axis=(1, 2))
-    changed = ((proposal != evidence).any(axis=3) & mask).sum(axis=(1, 2))
-    result = dict(pixels=int(counts.sum()), by_frame=counts.tolist(), changed_by_frame=changed.tolist())
-    pairs = mask[1:] & mask[:-1]
-    horizontal = mask[:, :, 1:] & mask[:, :, :-1]
-    vertical = mask[:, 1:] & mask[:, :-1]
-    edge_count = int(horizontal.sum() + vertical.sum())
+    result, pairs, horizontal, vertical = support_masks(mask)
+    result["changed_by_frame"] = ((proposal != evidence).any(axis=3) & mask).sum(axis=(1, 2)).tolist()
+    edge_count = result["edge_pairs"]
     interior = mask[1:-1]
-    result.update(edge_pairs=edge_count, temporal_pairs=int(pairs.sum()), lag_pixels=int(interior.sum()))
     for label, clip in (("evidence", evidence), ("proposal", proposal)):
         error = clip.astype(np.int16) - truth
         # Difference of signed gradients, not a reward for additional high frequencies.
@@ -81,8 +92,7 @@ def review_blockers(scores):
         result = group["admitted"]
         base, pred = result["evidence"], result["proposal"]
         changed = np.array(result["changed_by_frame"])
-        if (np.count_nonzero(changed >= MIN_CHANGED) < MIN_FRAMES or changed.sum() < .01 * group["pixels"]
-                or min(result["edge_pairs"], result["temporal_pairs"], result["lag_pixels"]) < MIN_PAIRS):
+        if not enough_support(result, changed) or changed.sum() < .01 * group["pixels"]:
             reasons.append(f"{name}: inadequate changed, spatial or temporal support")
             continue
         improvements = sum(n >= MIN_CHANGED and a < b for n, a, b in

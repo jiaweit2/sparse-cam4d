@@ -20,16 +20,17 @@ from time import monotonic
 
 import numpy as np
 from PIL import Image
+from scipy.ndimage import minimum_filter
 import torch
 
 from download_models import download_weights
-from preprocess import views
+from preprocess import motion, views
 from preprocess.arc import arc_path
 from preprocess.calibration import refine_rig
 from preprocess.photometric import apply_photometric
 from preprocess.runtime import CAPTURE_SIZE, ROOT, preflight_cuda
 from run import decode
-from scripts.pp02_metrics import MIN_CHANGED, MIN_FRAMES, SUBJECT, review_blockers, score, sheet
+from scripts.pp02_metrics import MIN_CHANGED, SUBJECT, enough_support, review_blockers, score, sheet, support_masks
 from utils.video_options import ENHANCED, appearance_path, geometry_options, gpu_profile
 
 
@@ -96,11 +97,40 @@ def _save_projection(scene, i, target, rgba, hints, support, stationary):
     return pixels, keys
 
 
+def _subject_frame(matches, stationary):
+    """Only necessary mask/key checks. Neighbors and patches may extend outside the ROI."""
+    (left, _), (keys, observed), (right, _) = matches
+    x0, y0, x1, y1 = SUBJECT
+    roi = np.s_[y0:y1, x0:x1]
+    hints = keys >= 0
+    nearby = np.concatenate((left[left >= 0], right[right >= 0]))
+    paired = hints[roi] & np.isin(keys[roi], nearby)
+    stable = np.zeros_like(paired)
+    stable[paired] = stationary[keys[roi][paired]]
+    # Static verification requires the same key and a full hint stencil at all three times.
+    interior = minimum_filter(hints, size=3, mode="constant")
+    fixed = np.where(interior[roi], keys[roi], -1)
+    # motion_confidence requires the original pixel and 80% patch support at all three times.
+    known = observed | hints
+    moving = known[roi] & (motion._mean(known.astype(np.uint8))[roi] >= .8)
+    return paired, stable, fixed, moving
+
+
+def _subject_ceiling(frames):
+    paired, stable, fixed, moving = (np.stack(values) for values in zip(*frames, strict=True))
+    static = (fixed[1:-1] >= 0) & (fixed[1:-1] == fixed[:-2]) & (fixed[1:-1] == fixed[2:])
+    dynamic = moving[:-2] & moving[1:-1] & moving[2:]
+    possible = np.zeros_like(paired)
+    possible[1:-1] = paired[1:-1] & np.where(stable[1:-1], static, dynamic)
+    return support_masks(possible)[0]
+
+
 def project(scene, output, diagnostics, times, read, sources, targets, colors, *, holdout):
     """Record even rejected views. Native _project_frames stops before writing a failing mask."""
     scene.mkdir()
     diagnostics.update(min_coverage=views.MIN_COVERAGE, views=[], rejected=[])
     cache = {}
+    subject = []
     for i, t in enumerate(times):
         for u in range(max(0, t - 1), t + 2):
             if u not in cache:
@@ -131,7 +161,8 @@ def project(scene, output, diagnostics, times, read, sources, targets, colors, *
             if coverage < views.MIN_COVERAGE:
                 diagnostics["rejected"].append([t, target["id"]])
             if holdout:
-                matches.append(_save_projection(scene, i, target, rgba, guidance, support, stationary))
+                _save_projection(scene, i, target, rgba, guidance, support, stationary)
+                matches.append((support.reshape(observed.shape), observed))
             representative = holdout or target["id"] in (4, 13, 22)
             if representative or worst is None or coverage < worst[0]:
                 seed = np.where(observed[..., None], rgba[..., :3], np.where(hints[..., None], guidance[..., :3], 127))
@@ -149,15 +180,13 @@ def project(scene, output, diagnostics, times, read, sources, targets, colors, *
             samples.append(worst[1])
         tag = "holdout" if holdout else "rig"
         sheet(output / f"{tag}-{t}.png", ("evidence", "measured / hint", "crop", "crop support"), samples, 256)
-        if holdout and 0 < i < len(times) - 1:
-            pixels, keys = matches[1]
-            y, x = np.divmod(pixels, CAPTURE_SIZE[0])
-            x0, y0, x1, y1 = SUBJECT
-            possible = np.isin(keys, np.concatenate((matches[0][1], matches[2][1])))
-            subject = (x >= x0) & (x < x1) & (y >= y0) & (y < y1)
-            diagnostics.setdefault("subject_pose_match_upper_bound", []).append(int((possible & subject).sum()))
+        if holdout and len(times) >= 3:
+            subject.append(_subject_frame(matches, stationary))
         del clouds
         cache = {u: cache[u] for u in (t, t + 1)}
+    if subject:
+        diagnostics["subject_pose_match_upper_bound"] = [int(frame[0].sum()) for frame in subject[1:-1]]
+        diagnostics["subject_support_upper_bound"] = _subject_ceiling(subject)
     diagnostics["passed"] = not diagnostics["rejected"]
     return diagnostics["passed"]
 
@@ -201,9 +230,10 @@ def geometry(work, output, videos, report):
                    holdout=True):
         report["reason"] = "Three-source holdout below native coverage; four-camera preflight passed"
         return None
-    possible = diagnostic["subject_pose_match_upper_bound"]
-    if sum(count >= MIN_CHANGED for count in possible) < MIN_FRAMES:
-        report["reason"] = "Too few potentially verifiable subject hints even before Wan"
+    possible = diagnostic["subject_support_upper_bound"]
+    if not enough_support(possible, possible["by_frame"]):
+        diagnostic["passed"] = False
+        report["reason"] = "Subject support cannot meet the per-frame, edge or temporal floors before Wan"
         return None
     endpoints = {c: sources[c][TIMES.start:TIMES.stop] for c in (2, 4)}
     return sweep, endpoints, None if colors is None else colors[[0, 2]]
