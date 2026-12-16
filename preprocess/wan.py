@@ -1,6 +1,8 @@
 """Masked video refinement with Wan2.2 TI2V-5B and the four-step NonAR DMD LoRA."""
+from contextlib import nullcontext
 import gc
 import json
+import os
 
 from diffusers import AutoencoderKLWan, UniPCMultistepScheduler, WanPipeline, WanTransformer3DModel
 from diffusers.models.autoencoders.autoencoder_kl_wan import unpatchify
@@ -12,6 +14,7 @@ from transformers import T5TokenizerFast, UMT5EncoderModel
 import yaml
 
 from download_models import LORA_DIR, WAN_DIR
+from . import wan_t4
 from .runtime import CLIP_FRAMES
 
 
@@ -64,7 +67,8 @@ def merge_lora(transformer):
             a, b = (tensor.to(weight.device) for tensor in pair(name))
             merged = torch.addmm(weight.float(), b, a, alpha=config["lora_alpha"] / config["r"]).to(weight.dtype)
             if not torch.isfinite(merged).all():
-                raise ValueError("Non-finite weights after Wan2.2 LoRA fusion")
+                raise ValueError(f"Non-finite weights after Wan2.2 LoRA fusion: {dest} "
+                                 f"({weight.dtype} on {weight.device})")
             weight.copy_(merged)
 
 
@@ -81,9 +85,12 @@ def load_component(cls, folder, device, dtype):
     return model.eval()
 
 
-def encode_prompt(device, scheduler, *, enhanced=False):
+def encode_prompt(device, scheduler, *, enhanced=False, dual_t4=False):
     tokenizer = T5TokenizerFast.from_pretrained(WAN_DIR / "tokenizer", local_files_only=True)
-    encoder = load_component(UMT5EncoderModel, "text_encoder", device, torch.bfloat16)
+    storage = torch.device("cpu") if dual_t4 else device
+    encoder = load_component(UMT5EncoderModel, "text_encoder", storage, torch.bfloat16)
+    if dual_t4:
+        wan_t4.stage_umt5(encoder, device)
     pipe = WanPipeline(tokenizer=tokenizer, text_encoder=encoder, vae=None, scheduler=scheduler)
     text = "Continuous real footage from a fixed camera, natural detail and consistent motion."
     if enhanced:
@@ -95,15 +102,19 @@ def encode_prompt(device, scheduler, *, enhanced=False):
         ]
     prompt, _ = pipe.encode_prompt(
         prompt=text,
-        do_classifier_free_guidance=False, max_sequence_length=512, device=device, dtype=torch.bfloat16,
+        do_classifier_free_guidance=False, max_sequence_length=512, device=device,
+        dtype=torch.float32 if dual_t4 else torch.bfloat16,
     )
+    if dual_t4:
+        wan_t4.checked(prompt, "UMT5 embeddings")
+        return wan_t4.checked(prompt.half(), "UMT5 embeddings after FP16 conversion")
     return prompt
 
 
-def decode_video(vae, latents):
+def decode_video(vae, latents, *, dual_t4=False):
     """Keep Wan's global attention intact; bound only the high-resolution FP32 decoder."""
-    # Small frames already fit the activation budget of one full-height strip.
-    if latents.shape[-2] * latents.shape[-1] <= 1600:
+    # Even for small frames, dual-t4 must check for overflow before native decode clamps infinities.
+    if not dual_t4 and latents.shape[-2] * latents.shape[-1] <= 1600:
         return vae.decode(latents).sample
 
     # Diffusers 0.35.1's built-in tiler omits Wan2.2 unpatchify and first_chunk.
@@ -129,7 +140,8 @@ def decode_video(vae, latents):
     # six 3x3 convolutions per block, two nearest + 3x3 upsamplers and the head.
     # Discard halos rather than blending predictions at strip boundaries.
     width = features[0].shape[-1]
-    core, halo = 40, 12
+    # Five T4 strips limit the widest activation to 56 columns including halos.
+    core, halo = (32 if dual_t4 else 40), 12
     strips = []
     for left in range(0, width, core):
         start = max(0, left - halo)
@@ -149,15 +161,24 @@ def decode_video(vae, latents):
                 tail = x[:, :, -2:].clone()
             frames.append(decoded[..., offset:offset + core * 4])
         strips.append(torch.cat(frames, dim=2))
-    return unpatchify(torch.cat(strips, dim=-1), vae.config.patch_size).clamp_(-1, 1)
+    decoded = unpatchify(torch.cat(strips, dim=-1), vae.config.patch_size)
+    return decoded if dual_t4 else decoded.clamp_(-1, 1)
 
 
 class WanRefiner:
+    def _stage(self, name):
+        return wan_t4.stage(name, self.device, self.vae_device) if self.dual_t4 else nullcontext()
+
     @torch.inference_mode()
     def __init__(self, device="cuda", *, enhanced=False):
+        self.dual_t4 = os.environ.get("SPARSECAM4D_GPU_PROFILE") == "dual-t4"
         self.device = torch.device(device)
-        if self.device.type == "cuda" and self.device.index is None:
-            self.device = torch.device("cuda", torch.cuda.current_device())
+        if self.dual_t4:
+            self.device, self.vae_device = wan_t4.devices(self.device)
+        else:
+            if self.device.type == "cuda" and self.device.index is None:
+                self.device = torch.device("cuda", torch.cuda.current_device())
+            self.vae_device = self.device
         self.generator = torch.Generator(device=self.device).manual_seed(42)
         config = WanPipeline.load_config(WAN_DIR, local_files_only=True)
         self.scheduler = UniPCMultistepScheduler.from_pretrained(WAN_DIR / "scheduler", local_files_only=True)
@@ -167,16 +188,22 @@ class WanRefiner:
                 or self.scheduler.config.flow_shift != 5.0):
             raise RuntimeError(f"Incompatible Wan2.2 TI2V-5B configuration in {WAN_DIR}")
 
-        prompts = encode_prompt(self.device, self.scheduler, enhanced=enhanced)
+        with self._stage("UMT5 prompt encoding"):
+            prompts = encode_prompt(self.device, self.scheduler, enhanced=enhanced, dual_t4=self.dual_t4)
         self.prompt = prompts[:1]
         self.spatial_prompt = prompts[1:] if enhanced else None
         # Release UMT5, including any reference cycles, before allocating the resident models.
         gc.collect()
         if self.device.type == "cuda":
             torch.cuda.empty_cache()
-        self.transformer = load_component(WanTransformer3DModel, "transformer", self.device, torch.bfloat16)
-        merge_lora(self.transformer)
-        self.vae = load_component(AutoencoderKLWan, "vae", self.device, torch.float32)
+        with self._stage("transformer loading and LoRA fusion"):
+            dtype = torch.float16 if self.dual_t4 else torch.bfloat16
+            self.transformer = load_component(WanTransformer3DModel, "transformer", self.device, dtype)
+            if self.dual_t4:
+                wan_t4.prepare_transformer(self.transformer)
+            merge_lora(self.transformer)
+        with self._stage("VAE loading"):
+            self.vae = load_component(AutoencoderKLWan, "vae", self.vae_device, torch.float32)
         vae = self.vae.config
         dit = self.transformer.config
         if (not vae.is_residual or vae.patch_size != 2 or vae.z_dim != 48
@@ -184,10 +211,11 @@ class WanRefiner:
                 or (dit.in_channels, dit.out_channels) != (48, 48) or tuple(dit.patch_size) != (1, 2, 2)
                 or prompts.shape != (2 if enhanced else 1, 512, dit.text_dim)):
             raise RuntimeError(f"Incompatible Wan2.2 TI2V-5B configuration in {WAN_DIR}")
-        stats = torch.tensor([vae.latents_mean, vae.latents_std], device=self.device, dtype=torch.float32)
+        stats = torch.tensor([vae.latents_mean, vae.latents_std], device=self.vae_device, dtype=torch.float32)
         if stats.shape != (2, 48) or not torch.isfinite(stats).all() or (stats[1] <= 0).any():
             raise RuntimeError("Invalid Wan2.2 VAE latent normalization")
         self.mean, self.std = stats.view(2, 1, 48, 1, 1, 1)
+        self._largest_clip = 0
 
     @torch.inference_mode()
     def __call__(self, video, observed, *, hints=None, spatial=False):
@@ -201,13 +229,37 @@ class WanRefiner:
                              "and multiples of 32 pixels")
         if hints is not None and (hints.shape != observed.shape or hints.dtype != bool or (hints & observed).any()):
             raise ValueError("Wan guidance must be a disjoint, aligned boolean mask")
-        pixels = torch.from_numpy(video).to(self.device, torch.float32).permute(3, 0, 1, 2).unsqueeze(0)
-        encoded = self.vae.encode(pixels.div_(127.5).sub_(1)).latent_dist.mode()
-        del pixels
-        if encoded.shape != (1, 48, 1 + frames // 4, height // 16, width // 16) or not torch.isfinite(encoded).all():
-            raise RuntimeError(f"Invalid Wan2.2 encoded latents: {encoded.shape}")
-        clean = (encoded - self.mean) / self.std
+        with self._stage("VAE encode"):
+            pixels = torch.from_numpy(video).to(self.vae_device, torch.float32).permute(3, 0, 1, 2).unsqueeze(0)
+            encoded = self.vae.encode(pixels.div_(127.5).sub_(1)).latent_dist.mode()
+            del pixels
+            if encoded.shape != (1, 48, 1 + frames // 4, height // 16, width // 16):
+                raise RuntimeError(f"Invalid Wan2.2 encoded latents: {encoded.shape}")
+            if not torch.isfinite(encoded).all():
+                raise RuntimeError(f"Non-finite Wan2.2 encoded latents on {encoded.device}")
+            clean = ((encoded - self.mean) / self.std).to(self.device)
+            del encoded
 
+        with self._stage("masked denoising"):
+            latents = self._denoise(clean, observed, hints, prompt)
+        with self._stage("VAE decode"):
+            z = latents.to(self.vae_device) * self.std + self.mean
+            if self.dual_t4:
+                wan_t4.checked(z, "VAE decoder input")
+            decoded = decode_video(self.vae, z, dual_t4=self.dual_t4)
+            if decoded.shape != (1, 3, frames, height, width):
+                raise RuntimeError(f"Invalid Wan2.2 decoded video: {decoded.shape}")
+            if not torch.isfinite(decoded).all():
+                raise RuntimeError(f"Non-finite Wan2.2 decoded video on {decoded.device}")
+            rgb = decoded[0].permute(1, 2, 3, 0).clamp(-1, 1)
+            output = ((rgb + 1) * 127.5).round().byte().cpu().numpy()
+        if self.dual_t4 and video.size > self._largest_clip:
+            self._largest_clip = video.size
+            print(f"Wan dual-t4 {frames}x{height}x{width}: {wan_t4.memory(self.device)}; "
+                  f"{wan_t4.memory(self.vae_device)}", flush=True)
+        return output
+
+    def _denoise(self, clean, observed, hints, prompt):
         # One timestep per transformer patch. The causal VAE encodes frame zero
         # alone, then groups of four. Fully observed patches stay clean at t=0.
         known = torch.from_numpy(observed).to(self.device, torch.float32)
@@ -225,18 +277,23 @@ class WanRefiner:
         timesteps = self.scheduler.timesteps
         noise = torch.randn(clean.shape, device=self.device, generator=self.generator)
         latents = self.scheduler.add_noise(clean, noise, timesteps[:1])
-        for t in timesteps:
+        if self.dual_t4:
+            wan_t4.checked(latents, "initial noisy latents")
+        for step, t in enumerate(timesteps, 1):
             latents = torch.lerp(clean, latents, missing)
+            inputs = latents.to(self.transformer.dtype)
+            if self.dual_t4:
+                wan_t4.checked(inputs, f"transformer input at step {step}")
             velocity = self.transformer(
-                hidden_states=latents.to(self.transformer.dtype), timestep=tokens * t,
+                hidden_states=inputs, timestep=tokens * t,
                 encoder_hidden_states=prompt, return_dict=False,
             )[0]
+            if self.dual_t4:
+                wan_t4.checked(velocity, f"transformer velocity at step {step}")
             latents = self.scheduler.step(velocity.float(), t, latents, return_dict=False)[0]
+            if self.dual_t4:
+                wan_t4.checked(latents, f"UniPC output at step {step}")
         latents = torch.lerp(clean, latents, missing)
         if not torch.isfinite(latents).all():
             raise RuntimeError("Non-finite Wan2.2 denoising result")
-        decoded = decode_video(self.vae, latents * self.std + self.mean)
-        if decoded.shape != (1, 3, frames, height, width) or not torch.isfinite(decoded).all():
-            raise RuntimeError(f"Invalid Wan2.2 decoded video: {decoded.shape}")
-        rgb = decoded[0].permute(1, 2, 3, 0).clamp(-1, 1)
-        return ((rgb + 1) * 127.5).round().byte().cpu().numpy()
+        return latents
