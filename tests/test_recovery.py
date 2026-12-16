@@ -233,6 +233,8 @@ class RecoveryTests(unittest.TestCase):
     def test_dual_training_matches_serial_adam_topology_and_cross_device_resume(self):
         def rasterizer(raster_settings):
             def rasterize(means3D, means2D, viewmatrix, ts, shs, opacities, **kwargs):
+                self.assertEqual(raster_settings.rgb_only, not args.lambda_depth)
+                self.assertEqual(kwargs["flow_2d"] is None, raster_settings.rgb_only)
                 # Match native SH support, including invisible rows and inactive bands.
                 frame = round(raster_settings.timestamp * 0.3)
                 radii = (torch.arange(len(ts)) + frame).remainder(3)
@@ -531,6 +533,7 @@ class RecoveryTests(unittest.TestCase):
 
         train, gaussian_renderer, args = self.cpu_trainer(rasterizer)
         samples = []
+        screen_grads = []
         movie = self.model / "preview15000.mp4"
         self.enterContext(patch("av.open", side_effect=AssertionError("training must not open videos")))
 
@@ -538,7 +541,14 @@ class RecoveryTests(unittest.TestCase):
             self.assertTrue(torch.is_grad_enabled(), "only training renders should run")
             samples.append((view.uid, random.random(), np.random.rand(), torch.rand(()).item(),
                             camera.q.requires_grad, next(model._distortion_list.parameters()).requires_grad))
-            return gaussian_renderer.differentiable_render_with_hexplane(view, camera, model, pipe, bg, **kwargs)
+            result = gaussian_renderer.differentiable_render_with_hexplane(view, camera, model, pipe, bg, **kwargs)
+            self.assertTrue(result["viewspace_points"].is_leaf)
+            screen_grads.append(result["viewspace_points"].requires_grad)
+            if not view.is_true_image:
+                self.assertFalse(screen_grads[-1])
+            torch.testing.assert_close(camera.raster_tangents, (torch.tan(camera.FoVx / 2), torch.tan(camera.FoVy / 2)),
+                                       rtol=0, atol=0)
+            return result
 
         train.differentiable_render_with_hexplane = render
 
@@ -551,6 +561,8 @@ class RecoveryTests(unittest.TestCase):
 
         with patch.dict(os.environ, SPARSECAM4D_PREFETCH="0"):
             run()
+        self.assertTrue(any(screen_grads[:8]))
+        self.assertFalse(any(screen_grads[8:]))  # Densification stops before step five.
         self.assertFalse(movie.exists())
         self.assertFalse(list(self.model.glob("*.tmp")))
         expected_samples = samples[4:8]

@@ -241,24 +241,28 @@ def differentiable_render_with_hexplane(
     override_color   = None,
     apply_distortion = False,
     time_logger      = None,
-    batch_idx        = 0
+    batch_idx        = 0,
+    rgb_only         = False,
+    screen_grad      = True
 ):
     """
     Render the scene along with HexPlane.
 
     Background tensor (bg_color) must be on GPU!
     """
-    # assert pipe.compute_cov3D_python == True
-    # Create zero tensor. We will use it to make pytorch return gradients of the 2D (screen-space) means
-    screenspace_points = torch.zeros_like(pc.get_xyz, dtype=pc.get_xyz.dtype, requires_grad=True, device="cuda") + 0
-    try:
-        screenspace_points.retain_grad()
-    except:
-        pass
+    rgb_only = rgb_only and not pipe.env_map_res
+    # The native op uses this input only as a destination for screen-space gradients.
+    if rgb_only:
+        screenspace_points = pc.get_xyz.new_zeros(()).expand_as(pc.get_xyz).requires_grad_(screen_grad)
+    else:
+        screenspace_points = torch.zeros_like(pc.get_xyz, requires_grad=screen_grad)
 
     # Set up rasterization configuration
-    tanfovx = torch.tan(differentiable_camera.FoVx * 0.5)
-    tanfovy = torch.tan(differentiable_camera.FoVy * 0.5)
+    if rgb_only and not (differentiable_camera.fl_x.requires_grad or differentiable_camera.fl_y.requires_grad):
+        tanfovx, tanfovy = differentiable_camera.raster_tangents
+    else:
+        tanfovx = torch.tan(differentiable_camera.FoVx * 0.5)
+        tanfovy = torch.tan(differentiable_camera.FoVy * 0.5)
 
     raster_settings = GaussianRasterizationSettings(
         image_height=int(viewpoint_camera.image_height),
@@ -278,7 +282,8 @@ def differentiable_render_with_hexplane(
         gaussian_dim=pc.gaussian_dim,
         force_sh_3d=pc.force_sh_3d,
         prefiltered=False,
-        debug=pipe.debug
+        debug=pipe.debug,
+        rgb_only=rgb_only
     )
     rasterizer = GaussianRasterizer(raster_settings=raster_settings)
     if time_logger is not None:
@@ -286,7 +291,7 @@ def differentiable_render_with_hexplane(
 
     means3D = pc.get_xyz
     means2D = screenspace_points
-    flow_2d = torch.zeros_like(pc.get_xyz[:,:2])
+    flow_2d = None if rgb_only else torch.zeros_like(pc.get_xyz[:,:2])
     # if pc.gaussian_dim == 4:
     #     velocity = pc.get_velocity(scaling_modifier)
     #     delta_mean = (velocity * (viewpoint_camera.timestamp - pc.get_t)).squeeze(-1)
@@ -488,6 +493,7 @@ def differentiable_render_with_hexplane(
             "visibility_filter" : radii_all > 0,
             "radii": radii_all,
             "depth": depth,
+            "flow": flow,
 
             "distort_dx": distort_dx,
             "distort_ds": distort_ds,

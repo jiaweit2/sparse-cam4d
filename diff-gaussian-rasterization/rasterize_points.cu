@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <cuda_runtime_api.h>
 #include <memory>
+#include "rasterize_points.h"
 #include "cuda_rasterizer/config.h"
 #include "cuda_rasterizer/rasterizer.h"
 #include "cuda_rasterizer/rasterizer_impl.h"
@@ -64,7 +65,8 @@ RasterizeGaussiansCUDA(
 	const int gaussian_dim,
 	const bool force_sh_3d,
 	const bool prefiltered,
-	const bool debug)
+	const bool debug,
+	const bool rgb_only)
 {
   const c10::cuda::CUDAGuard guard(means3D.device());
   if (means3D.ndimension() != 2 || means3D.size(1) != 3) {
@@ -78,12 +80,16 @@ RasterizeGaussiansCUDA(
   auto int_opts = means3D.options().dtype(torch::kInt32);
   auto float_opts = means3D.options().dtype(torch::kFloat32);
 
-  torch::Tensor out_color = torch::full({NUM_CHANNELS, H, W}, 0.0, float_opts);
-  torch::Tensor out_flow = torch::full({2, H, W}, 0.0, float_opts);
-  torch::Tensor out_depth = torch::full({1, H, W}, 0.0, float_opts);
-  torch::Tensor out_T = torch::full({1, H, W}, 0.0, float_opts);
-  torch::Tensor radii = torch::full({P}, 0, means3D.options().dtype(torch::kInt32));
-  torch::Tensor out_means3D = means3D.clone();
+  const auto empty = torch::empty({0}, float_opts);
+  // The render kernel writes every pixel, even for tiles with no contributions.
+  torch::Tensor out_color = P ? torch::empty({NUM_CHANNELS, H, W}, float_opts) : torch::zeros({NUM_CHANNELS, H, W}, float_opts);
+  torch::Tensor out_flow = rgb_only ? empty : torch::zeros({2, H, W}, float_opts);
+  torch::Tensor out_depth = rgb_only ? empty : torch::zeros({1, H, W}, float_opts);
+  torch::Tensor out_T = rgb_only ? empty : torch::zeros({1, H, W}, float_opts);
+  torch::Tensor radii = torch::empty({P}, int_opts);  // Initialized before any culling in preprocessCUDA.
+  // Conditional 4D preprocessing writes every mean read by backward (positive radius).
+  torch::Tensor out_means3D = rgb_only && rot_4d && !cov3D_precomp.numel()
+      ? torch::empty({P, 3}, float_opts) : means3D.clone();
 
   const auto device = means3D.device();
   torch::TensorOptions options(torch::kByte);
@@ -114,7 +120,7 @@ RasterizeGaussiansCUDA(
 		out_means3D.contiguous().data<float>(),
 		sh.contiguous().data_ptr<float>(),
 		colors.contiguous().data<float>(),
-		flows.contiguous().data<float>(),
+		rgb_only ? nullptr : flows.contiguous().data<float>(),
 		opacity.contiguous().data<float>(),
 		ts.contiguous().data_ptr<float>(),
 		scales.contiguous().data_ptr<float>(),
@@ -135,16 +141,18 @@ RasterizeGaussiansCUDA(
 		tan_fovy,
 		prefiltered,
 		out_color.contiguous().data<float>(),
-		out_flow.contiguous().data<float>(),
-		out_depth.contiguous().data<float>(),
-		out_T.contiguous().data<float>(),
+		rgb_only ? nullptr : out_flow.data_ptr<float>(),
+		rgb_only ? nullptr : out_depth.data_ptr<float>(),
+		rgb_only ? nullptr : out_T.data_ptr<float>(),
 		radii.contiguous().data<int>(),
 		debug);
   }
-  char* geo_ptr = reinterpret_cast<char*>(geomBuffer.contiguous().data_ptr());
-  CudaRasterizer::GeometryState geoState = CudaRasterizer::GeometryState::fromChunk(geo_ptr, P);
-
-  torch::Tensor covs3D_com = torch::from_blob(geoState.cov3D, {P, 6}, float_opts);
+  torch::Tensor covs3D_com = rgb_only ? empty : torch::empty({0, 6}, float_opts);
+  if (!rgb_only && P != 0) {
+    char* geo_ptr = reinterpret_cast<char*>(geomBuffer.data_ptr());
+    CudaRasterizer::GeometryState geoState = CudaRasterizer::GeometryState::fromChunk(geo_ptr, P);
+    covs3D_com = torch::from_blob(geoState.cov3D, {P, 6}, float_opts);
+  }
   return std::make_tuple(rendered, out_color, out_flow, out_depth, out_T, radii, geomBuffer, binningBuffer, imgBuffer, covs3D_com, out_means3D);
 }
 
@@ -185,7 +193,9 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
 	const int R,
 	const torch::Tensor& binningBuffer,
 	const torch::Tensor& imageBuffer,
-	const bool debug)
+	const bool debug,
+	const bool rgb_only,
+	const std::array<bool, 5>& camera_grads)
 {
   const c10::cuda::CUDAGuard guard(means3D.device());
   const int P = means3D.size(0);
@@ -198,17 +208,18 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
 	M = sh.size(1);
   }
   //-------------------------------- Camera Pose Optimization - dL_dviewmatrix, dL_dtanfovx, dL_dtanfovy -----------------------------//
-  torch::Tensor dL_dtanfovx = torch::zeros({1}, means3D.options());
-  torch::Tensor dL_dtanfovy = torch::zeros({1}, means3D.options());
-  torch::Tensor dL_dviewmatrix = torch::zeros({4, 4}, means3D.options());
-  torch::Tensor dL_dprojmatrix = torch::zeros({4, 4}, means3D.options());
-  torch::Tensor dL_dcampos = torch::zeros({3}, means3D.options());
+  const auto empty = torch::empty({0}, means3D.options());
+  torch::Tensor dL_dtanfovx = camera_grads[0] ? torch::zeros({1}, means3D.options()) : empty;
+  torch::Tensor dL_dtanfovy = camera_grads[1] ? torch::zeros({1}, means3D.options()) : empty;
+  torch::Tensor dL_dviewmatrix = camera_grads[2] ? torch::zeros({4, 4}, means3D.options()) : empty;
+  torch::Tensor dL_dprojmatrix = camera_grads[3] ? torch::zeros({4, 4}, means3D.options()) : empty;
+  torch::Tensor dL_dcampos = camera_grads[4] ? torch::zeros({3}, means3D.options()) : empty;
   //---------------------------------------------------------------------------------------------------------------------------------//
 
   torch::Tensor dL_dmeans3D = torch::zeros({P, 3}, means3D.options());
   torch::Tensor dL_dmeans2D = torch::zeros({P, 3}, means3D.options());
   torch::Tensor dL_dcolors = torch::zeros({P, NUM_CHANNELS}, means3D.options());
-  torch::Tensor dL_dflows = torch::zeros({P, 2}, means3D.options());
+  torch::Tensor dL_dflows = rgb_only ? empty : torch::zeros({P, 2}, means3D.options());
   torch::Tensor dL_dconic = torch::zeros({P, 2, 2}, means3D.options());
   torch::Tensor dL_dopacity = torch::zeros({P, 1}, means3D.options());
   torch::Tensor dL_dts = torch::zeros({P, 1}, means3D.options());
@@ -228,7 +239,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
 	  out_means3D.contiguous().data<float>(),
 	  sh.contiguous().data<float>(),
 	  colors.contiguous().data<float>(),
-	  flows_2d.contiguous().data<float>(),
+	  rgb_only ? nullptr : flows_2d.contiguous().data<float>(),
 	  opacities.contiguous().data<float>(),
 	  ts.contiguous().data<float>(),
 	  scales.data_ptr<float>(),
@@ -252,9 +263,9 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
 	  reinterpret_cast<char*>(binningBuffer.contiguous().data_ptr()),
 	  reinterpret_cast<char*>(imageBuffer.contiguous().data_ptr()),
 	  dL_dout_color.contiguous().data<float>(),
-	  dL_dout_depth.contiguous().data<float>(),
-	  dL_dout_mask.contiguous().data<float>(),
-	  dL_dout_flow.contiguous().data<float>(),
+	  rgb_only ? nullptr : dL_dout_depth.contiguous().data<float>(),
+	  rgb_only ? nullptr : dL_dout_mask.contiguous().data<float>(),
+	  rgb_only ? nullptr : dL_dout_flow.contiguous().data<float>(),
 	  dL_dmeans2D.contiguous().data<float>(),
 	  dL_dconic.contiguous().data<float>(),
 	  dL_dopacity.contiguous().data<float>(),
@@ -262,18 +273,18 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
 	  dL_dmeans3D.contiguous().data<float>(),
 	  dL_dcov3D.contiguous().data<float>(),
 	  dL_dsh.contiguous().data<float>(),
-	  dL_dflows.contiguous().data<float>(),
+	  rgb_only ? nullptr : dL_dflows.data_ptr<float>(),
 	  dL_dts.contiguous().data<float>(),
 	  dL_dscales.contiguous().data<float>(),
 	  dL_dscales_t.contiguous().data<float>(),
 	  dL_drotations.contiguous().data<float>(),
 	  dL_drotations_r.contiguous().data<float>(),
 
-	  dL_dtanfovx.contiguous().data<float>(),
-	  dL_dtanfovy.contiguous().data<float>(),
-	  dL_dviewmatrix.contiguous().data<float>(),
-	  dL_dprojmatrix.contiguous().data<float>(),
-	  dL_dcampos.contiguous().data<float>(),
+	  camera_grads[0] ? dL_dtanfovx.data_ptr<float>() : nullptr,
+	  camera_grads[1] ? dL_dtanfovy.data_ptr<float>() : nullptr,
+	  camera_grads[2] ? dL_dviewmatrix.data_ptr<float>() : nullptr,
+	  camera_grads[3] ? dL_dprojmatrix.data_ptr<float>() : nullptr,
+	  camera_grads[4] ? dL_dcampos.data_ptr<float>() : nullptr,
 
 	  debug);
   }

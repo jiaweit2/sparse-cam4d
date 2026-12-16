@@ -110,6 +110,11 @@ class DifferentiableCamera:
 
     # Intrinsics are fixed; only q and T participate in pose optimization.
     @cached_property
+    def raster_tangents(self):
+        # The native binding consumes host floats in both forward and backward.
+        return torch.stack((torch.tan(self.FoVx * 0.5), torch.tan(self.FoVy * 0.5))).cpu().unbind()
+
+    @cached_property
     def projection_matrix(self):
         if self.cx > 0:
             return getProjectionMatrixCenterShift(self.znear, self.zfar, self.cx, self.cy, self.fl_x, self.fl_y, self.width, self.height).transpose(0,1).float().to(self.data_device)

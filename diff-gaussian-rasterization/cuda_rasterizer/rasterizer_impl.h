@@ -50,7 +50,7 @@ namespace CudaRasterizer
 		uint32_t* n_contrib;
 		float* accum_alpha;
 
-		static ImageState fromChunk(char*& chunk, size_t N);
+		static ImageState fromChunk(char*& chunk, size_t N, size_t tiles);
 	};
 
 	struct BinningState
@@ -62,14 +62,14 @@ namespace CudaRasterizer
 		uint32_t* point_list;
 		char* list_sorting_space;
 
-		static BinningState fromChunk(char*& chunk, size_t P);
+		static BinningState fromChunk(char*& chunk, size_t P, int end_bit);
 	};
 
-	template<typename T> 
-	size_t required(size_t P)
+	template<typename T, typename... Args>
+	size_t required(size_t P, Args... args)
 	{
 		char* size = nullptr;
-		T::fromChunk(size, P);
+		T::fromChunk(size, P, args...);
 		return ((size_t)size) + 128;
 	}
 };

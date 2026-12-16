@@ -144,11 +144,12 @@ __device__ void computeColorFromSH(
 	// Account for normalization of direction
 	float3 dL_dmean = dnormvdv(float3{ dir_orig.x, dir_orig.y, dir_orig.z }, float3{ dL_ddir.x, dL_ddir.y, dL_ddir.z });
 
-	//-------------------------------- Camera Pose Optimization - dL_dviewmatrix, dL_dtanfovx, dL_dtanfovy -----------------------------//
-	atomicAdd(&dL_dcampos[0], -dL_dmean.x);
-	atomicAdd(&dL_dcampos[1], -dL_dmean.y);
-	atomicAdd(&dL_dcampos[2], -dL_dmean.z);
-	//---------------------------------------------------------------------------------------------------------------------------------//
+	if (dL_dcampos)
+	{
+		atomicAdd(&dL_dcampos[0], -dL_dmean.x);
+		atomicAdd(&dL_dcampos[1], -dL_dmean.y);
+		atomicAdd(&dL_dcampos[2], -dL_dmean.z);
+	}
 
 	// Gradients of loss w.r.t. Gaussian means, but only the portion
 	// that is caused because the mean affects the view-dependent color.
@@ -492,11 +493,12 @@ __device__ void computeColorFromSH_4D(int idx, int deg, int deg_t, int max_coeff
 	// Account for normalization of direction
 	float3 dL_dmean = dnormvdv(float3{ dir_orig.x, dir_orig.y, dir_orig.z }, float3{ dL_ddir.x, dL_ddir.y, dL_ddir.z });
 
-	//-------------------------------- Camera Pose Optimization - dL_dviewmatrix, dL_dtanfovx, dL_dtanfovy -----------------------------//
-	atomicAdd(&dL_dcampos[0], -dL_dmean.x);
-	atomicAdd(&dL_dcampos[1], -dL_dmean.y);
-	atomicAdd(&dL_dcampos[2], -dL_dmean.z);
-	//---------------------------------------------------------------------------------------------------------------------------------//
+	if (dL_dcampos)
+	{
+		atomicAdd(&dL_dcampos[0], -dL_dmean.x);
+		atomicAdd(&dL_dcampos[1], -dL_dmean.y);
+		atomicAdd(&dL_dcampos[2], -dL_dmean.z);
+	}
 
 	// Gradients of loss w.r.t. Gaussian means, but only the portion
 	// that is caused because the mean affects the view-dependent color.
@@ -626,31 +628,26 @@ __global__ void computeCov2DCUDA(int P,
 	float dL_dJ11 = W[1][0] * dL_dT10 + W[1][1] * dL_dT11 + W[1][2] * dL_dT12;
 	float dL_dJ12 = W[2][0] * dL_dT10 + W[2][1] * dL_dT11 + W[2][2] * dL_dT12;
 
-	//-------------------------------- Camera Pose Optimization - dL_dviewmatrix, dL_dtanfovx, dL_dtanfovy -----------------------------//
-	float dL_dW00 = J[0][0] * dL_dT00 + J[1][0] * dL_dT10; // + J[2][0] * dL_dT20; 0
-	float dL_dW01 = J[0][0] * dL_dT01 + J[1][0] * dL_dT11; // + J[2][0] * dL_dT21; 4
-	float dL_dW02 = J[0][0] * dL_dT02 + J[1][0] * dL_dT12; // + J[2][0] * dL_dT22; 8
-	float dL_dW10 = J[0][1] * dL_dT00 + J[1][1] * dL_dT10; // + J[2][1] * dL_dT20; 1
-	float dL_dW11 = J[0][1] * dL_dT01 + J[1][1] * dL_dT11; // + J[2][1] * dL_dT21; 5
-	float dL_dW12 = J[0][1] * dL_dT02 + J[1][1] * dL_dT12; // + J[2][1] * dL_dT22; 9
-	float dL_dW20 = J[0][2] * dL_dT00 + J[1][2] * dL_dT10; // + J[2][2] * dL_dT20; 2
-	float dL_dW21 = J[0][2] * dL_dT01 + J[1][2] * dL_dT11; // + J[2][2] * dL_dT21; 6
-	float dL_dW22 = J[0][2] * dL_dT02 + J[1][2] * dL_dT12; // + J[2][2] * dL_dT22; 10
-	atomicAdd(&dL_dviewmatrix[0], dL_dW00);
-	atomicAdd(&dL_dviewmatrix[4], dL_dW01);
-	atomicAdd(&dL_dviewmatrix[8], dL_dW02);
-	atomicAdd(&dL_dviewmatrix[1], dL_dW10);
-	atomicAdd(&dL_dviewmatrix[5], dL_dW11);
-	atomicAdd(&dL_dviewmatrix[9], dL_dW12);
-	atomicAdd(&dL_dviewmatrix[2], dL_dW20);
-	atomicAdd(&dL_dviewmatrix[6], dL_dW21);
-	atomicAdd(&dL_dviewmatrix[10], dL_dW22);
-
-	float dL_dfocal_x = dL_dJ00 * (1 / t.z) + dL_dJ02 * ((- t.x) / (t.z * t.z));
-	float dL_dfocal_y = dL_dJ11 * (1 / t.z) + dL_dJ12 * ((- t.y) / (t.z * t.z));
-	atomicAdd(&dL_dtanfovx[0], dL_dfocal_x * h_x * (-1.0f / tan_fovx));
-	atomicAdd(&dL_dtanfovy[0], dL_dfocal_y * h_y * (-1.0f / tan_fovy));
-	//---------------------------------------------------------------------------------------------------------------------------------//
+	if (dL_dviewmatrix)
+	{
+		#pragma unroll
+		for (int i = 0; i < 3; ++i)
+		{
+			atomicAdd(&dL_dviewmatrix[i], J[0][i] * dL_dT00 + J[1][i] * dL_dT10);
+			atomicAdd(&dL_dviewmatrix[4+i], J[0][i] * dL_dT01 + J[1][i] * dL_dT11);
+			atomicAdd(&dL_dviewmatrix[8+i], J[0][i] * dL_dT02 + J[1][i] * dL_dT12);
+		}
+	}
+	if (dL_dtanfovx)
+	{
+		float dL_dfocal_x = dL_dJ00 * (1 / t.z) + dL_dJ02 * ((- t.x) / (t.z * t.z));
+		atomicAdd(&dL_dtanfovx[0], dL_dfocal_x * h_x * (-1.0f / tan_fovx));
+	}
+	if (dL_dtanfovy)
+	{
+		float dL_dfocal_y = dL_dJ11 * (1 / t.z) + dL_dJ12 * ((- t.y) / (t.z * t.z));
+		atomicAdd(&dL_dtanfovy[0], dL_dfocal_y * h_y * (-1.0f / tan_fovy));
+	}
 
 	float tz = 1.f / t.z;
 	float tz2 = tz * tz;
@@ -664,21 +661,22 @@ __global__ void computeCov2DCUDA(int P,
 	// Account for transformation of mean to t
 	// t = transformPoint4x3(mean, view_matrix);
 	float3 dL_dmean = transformVec4x3Transpose({ dL_dtx, dL_dty, dL_dtz+dL_dmean2D[idx].z }, view_matrix);
-	//-------------------------------- Camera Pose Optimization - dL_dviewmatrix -----------------------------//
-	dL_dtz = dL_dtz+dL_dmean2D[idx].z;
-	atomicAdd(&dL_dviewmatrix[0], dL_dtx * mean.x);
-	atomicAdd(&dL_dviewmatrix[4], dL_dtx * mean.y);
-	atomicAdd(&dL_dviewmatrix[8], dL_dtx * mean.z);
-	atomicAdd(&dL_dviewmatrix[12], dL_dtx);
-	atomicAdd(&dL_dviewmatrix[1], dL_dty * mean.x);
-	atomicAdd(&dL_dviewmatrix[5], dL_dty * mean.y);
-	atomicAdd(&dL_dviewmatrix[9], dL_dty * mean.z);
-	atomicAdd(&dL_dviewmatrix[13], dL_dty);
-	atomicAdd(&dL_dviewmatrix[2], dL_dtz * mean.x);
-	atomicAdd(&dL_dviewmatrix[6], dL_dtz * mean.y);
-	atomicAdd(&dL_dviewmatrix[10], dL_dtz * mean.z);
-	atomicAdd(&dL_dviewmatrix[14], dL_dtz);
-	//---------------------------------------------------------------------------------------------------------//
+	if (dL_dviewmatrix)
+	{
+		dL_dtz += dL_dmean2D[idx].z;
+		atomicAdd(&dL_dviewmatrix[0], dL_dtx * mean.x);
+		atomicAdd(&dL_dviewmatrix[4], dL_dtx * mean.y);
+		atomicAdd(&dL_dviewmatrix[8], dL_dtx * mean.z);
+		atomicAdd(&dL_dviewmatrix[12], dL_dtx);
+		atomicAdd(&dL_dviewmatrix[1], dL_dty * mean.x);
+		atomicAdd(&dL_dviewmatrix[5], dL_dty * mean.y);
+		atomicAdd(&dL_dviewmatrix[9], dL_dty * mean.z);
+		atomicAdd(&dL_dviewmatrix[13], dL_dty);
+		atomicAdd(&dL_dviewmatrix[2], dL_dtz * mean.x);
+		atomicAdd(&dL_dviewmatrix[6], dL_dtz * mean.y);
+		atomicAdd(&dL_dviewmatrix[10], dL_dtz * mean.z);
+		atomicAdd(&dL_dviewmatrix[14], dL_dtz);
+	}
 
 	// Gradients of loss w.r.t. Gaussian means, but only the portion
 	// that is caused because the mean affects the covariance matrix.
@@ -951,36 +949,30 @@ __global__ void preprocessCUDA(
 	float4 m_hom = transformPoint4x4(m, proj);
 	float m_w = 1.0f / (m_hom.w + 0.0000001f);
 
-	//------------------------------ Camera Pose Optimization @COGS - dL_dprojmatrix -------------------------------//
-	float dL_dp_hom_x = dL_dmean2D[idx].x * m_w;
-	float dL_dp_hom_y = dL_dmean2D[idx].y * m_w;
-	float dL_dp_hom_w = - m_w * m_w * (dL_dmean2D[idx].x * ((proj[0] * m.x + proj[4] * m.y + proj[8] * m.z + proj[12])) + dL_dmean2D[idx].y * ((proj[1] * m.x + proj[5] * m.y + proj[9] * m.z + proj[13])));
-	atomicAdd(&dL_dprojmatrix[0], dL_dp_hom_x * m.x);
-	atomicAdd(&dL_dprojmatrix[1], dL_dp_hom_y * m.x);
-	// atomicAdd(&dL_dprojmatrix[2], 0. * m.x);
-	atomicAdd(&dL_dprojmatrix[3], dL_dp_hom_w * m.x);
-
-	atomicAdd(&dL_dprojmatrix[4], dL_dp_hom_x * m.y);
-	atomicAdd(&dL_dprojmatrix[5], dL_dp_hom_y * m.y);
-	// atomicAdd(&dL_dprojmatrix[6], 0. * m.y);
-	atomicAdd(&dL_dprojmatrix[7], dL_dp_hom_w * m.y);
-
-	atomicAdd(&dL_dprojmatrix[8], dL_dp_hom_x * m.z);
-	atomicAdd(&dL_dprojmatrix[9], dL_dp_hom_y * m.z);
-	// atomicAdd(&dL_dprojmatrix[10], 0. * m.z);
-	atomicAdd(&dL_dprojmatrix[11], dL_dp_hom_w * m.z);
-
-	atomicAdd(&dL_dprojmatrix[12], dL_dp_hom_x);
-	atomicAdd(&dL_dprojmatrix[13], dL_dp_hom_y);
-	// atomicAdd(&dL_dprojmatrix[14], 0.);
-	atomicAdd(&dL_dprojmatrix[15], dL_dp_hom_w);
-	//--------------------------------------------------------------------------------------------------------------//
+	if (dL_dprojmatrix)
+	{
+		float dL_dp_hom_x = dL_dmean2D[idx].x * m_w;
+		float dL_dp_hom_y = dL_dmean2D[idx].y * m_w;
+		float dL_dp_hom_w = -m_w * m_w * (dL_dmean2D[idx].x * m_hom.x + dL_dmean2D[idx].y * m_hom.y);
+		atomicAdd(&dL_dprojmatrix[0], dL_dp_hom_x * m.x);
+		atomicAdd(&dL_dprojmatrix[1], dL_dp_hom_y * m.x);
+		atomicAdd(&dL_dprojmatrix[3], dL_dp_hom_w * m.x);
+		atomicAdd(&dL_dprojmatrix[4], dL_dp_hom_x * m.y);
+		atomicAdd(&dL_dprojmatrix[5], dL_dp_hom_y * m.y);
+		atomicAdd(&dL_dprojmatrix[7], dL_dp_hom_w * m.y);
+		atomicAdd(&dL_dprojmatrix[8], dL_dp_hom_x * m.z);
+		atomicAdd(&dL_dprojmatrix[9], dL_dp_hom_y * m.z);
+		atomicAdd(&dL_dprojmatrix[11], dL_dp_hom_w * m.z);
+		atomicAdd(&dL_dprojmatrix[12], dL_dp_hom_x);
+		atomicAdd(&dL_dprojmatrix[13], dL_dp_hom_y);
+		atomicAdd(&dL_dprojmatrix[15], dL_dp_hom_w);
+	}
 
 	// Compute loss gradient w.r.t. 3D means due to gradients of 2D means
 	// from rendering procedure
 	glm::vec3 dL_dmean;
-	float mul1 = (proj[0] * m.x + proj[4] * m.y + proj[8] * m.z + proj[12]) * m_w * m_w;
-	float mul2 = (proj[1] * m.x + proj[5] * m.y + proj[9] * m.z + proj[13]) * m_w * m_w;
+	float mul1 = m_hom.x * m_w * m_w;
+	float mul2 = m_hom.y * m_w * m_w;
 	dL_dmean.x = (proj[0] * m_w - proj[3] * mul1) * dL_dmean2D[idx].x + (proj[1] * m_w - proj[3] * mul2) * dL_dmean2D[idx].y;
 	dL_dmean.y = (proj[4] * m_w - proj[7] * mul1) * dL_dmean2D[idx].x + (proj[5] * m_w - proj[7] * mul2) * dL_dmean2D[idx].y;
 	dL_dmean.z = (proj[8] * m_w - proj[11] * mul1) * dL_dmean2D[idx].x + (proj[9] * m_w - proj[11] * mul2) * dL_dmean2D[idx].y;
@@ -1019,7 +1011,7 @@ __global__ void preprocessCUDA(
 }
 
 // Backward version of the rendering procedure.
-template <uint32_t C>
+template <uint32_t C, bool AUX>
 __global__ void __launch_bounds__(BLOCK_X * BLOCK_Y)
 renderCUDA(
 	const uint2* __restrict__ ranges,
@@ -1064,8 +1056,8 @@ renderCUDA(
 	__shared__ float2 collected_xy[BLOCK_SIZE];
 	__shared__ float4 collected_conic_opacity[BLOCK_SIZE];
 	__shared__ float collected_colors[C * BLOCK_SIZE];
-	__shared__ float collected_depths[BLOCK_SIZE];
-	__shared__ float collected_flows[2*BLOCK_SIZE];
+	__shared__ float collected_depths[AUX ? BLOCK_SIZE : 1];
+	__shared__ float collected_flows[AUX ? 2 * BLOCK_SIZE : 1];
 
 	// In the forward, we stored the final value for T, the
 	// product of all (1 - alpha) factors.
@@ -1085,15 +1077,19 @@ renderCUDA(
 	float dL_mask = 0;
 	float accum_depth_rec = 0;
 	float accum_mask_rec = 0;
+	float bg_dot_dpixel = 0;
 	if (inside){
 		for (int i = 0; i < C; i++){
 			dL_dpixel[i] = dL_dpixels[i * H * W + pix_id];
+			bg_dot_dpixel += bg_color[i] * dL_dpixel[i];
 		}
-		for (int i = 0; i < 2; i++){
-			dL_dflow[i] = dL_dpix_flow[i * H * W + pix_id];
+		if constexpr (AUX)
+		{
+			for (int i = 0; i < 2; i++)
+				dL_dflow[i] = dL_dpix_flow[i * H * W + pix_id];
+			dL_depth = dL_depths[pix_id];
+			dL_mask = dL_masks[pix_id];
 		}
-		dL_depth = dL_depths[pix_id];
-		dL_mask = dL_masks[pix_id];
 	}
 
 	float last_alpha = 0;
@@ -1118,12 +1114,15 @@ renderCUDA(
 			const int coll_id = point_list[range.y - progress - 1];
 			collected_id[block.thread_rank()] = coll_id;
 			collected_xy[block.thread_rank()] = points_xy_image[coll_id];
-			collected_depths[block.thread_rank()] = depths[coll_id];
 			collected_conic_opacity[block.thread_rank()] = conic_opacity[coll_id];
 			for (int i = 0; i < C; i++)
 				collected_colors[i * BLOCK_SIZE + block.thread_rank()] = colors[coll_id * C + i];
-			for (int i = 0; i < 2; i++)
-				collected_flows[i * BLOCK_SIZE + block.thread_rank()] = flows_2d[coll_id * 2 + i];
+			if constexpr (AUX)
+			{
+				collected_depths[block.thread_rank()] = depths[coll_id];
+				for (int i = 0; i < 2; i++)
+					collected_flows[i * BLOCK_SIZE + block.thread_rank()] = flows_2d[coll_id * 2 + i];
+			}
 		}
 		block.sync();
 
@@ -1172,30 +1171,24 @@ renderCUDA(
 				atomicAdd(&(dL_dcolors[global_id * C + ch]), dchannel_dcolor * dL_dchannel);
 			}
 
-			for (int ch = 0; ch < 2; ch++)
+			if constexpr (AUX)
 			{
-				const float flow = collected_flows[ch * BLOCK_SIZE + j];
-				// Update last color (to be used in the next iteration)
-				accum_flow_rec[ch] = last_alpha * last_flow[ch] + (1.f - last_alpha) * accum_flow_rec[ch];
-				last_flow[ch] = flow;
+				for (int ch = 0; ch < 2; ch++)
+				{
+					const float flow = collected_flows[ch * BLOCK_SIZE + j];
+					accum_flow_rec[ch] = last_alpha * last_flow[ch] + (1.f - last_alpha) * accum_flow_rec[ch];
+					last_flow[ch] = flow;
+					dL_dalpha += (flow - accum_flow_rec[ch]) * dL_dflow[ch];
+					atomicAdd(&dL_dflows[global_id * 2 + ch], dchannel_dcolor * dL_dflow[ch]);
+				}
+				const float c_d = collected_depths[j];
+				accum_depth_rec = last_alpha * last_depth + (1.f - last_alpha) * accum_depth_rec;
+				last_depth = c_d;
+				dL_dalpha += ((c_d - accum_depth_rec) * dL_depth);
 
-				const float dL_dchannelflow = dL_dflow[ch];
-				dL_dalpha += (flow - accum_flow_rec[ch]) * dL_dchannelflow;
-				// Update the gradients w.r.t. color of the Gaussian.
-				// Atomic, since this pixel is just one of potentially
-				// many that were affected by this Gaussian.
-				atomicAdd(&(dL_dflows[global_id * 2 + ch]), dchannel_dcolor * dL_dchannelflow);
+				accum_mask_rec = last_alpha + (1.f - last_alpha) * accum_mask_rec;
+				dL_dalpha += ((1.0 - accum_mask_rec) * dL_mask);
 			}
-
-			// Propagate gradients to per-Gaussian depths
-			const float c_d = collected_depths[j];
-			accum_depth_rec = last_alpha * last_depth + (1.f - last_alpha) * accum_depth_rec;
-			last_depth = c_d;
-			dL_dalpha += ((c_d - accum_depth_rec) * dL_depth);
-
-			// Propagate gradients from masks
-			accum_mask_rec = last_alpha + (1.f - last_alpha) * accum_mask_rec;
-			dL_dalpha += ((1.0 - accum_mask_rec) * dL_mask);
 
 			dL_dalpha *= T;
 			// Update last alpha (to be used in the next iteration)
@@ -1203,9 +1196,6 @@ renderCUDA(
 
 			// Account for fact that alpha also influences how much of
 			// the background color is added if nothing left to blend
-			float bg_dot_dpixel = 0;
-			for (int i = 0; i < C; i++)
-				bg_dot_dpixel += bg_color[i] * dL_dpixel[i];
 			dL_dalpha += (-T_final / (1.f - alpha)) * bg_dot_dpixel;
 
 
@@ -1219,7 +1209,8 @@ renderCUDA(
 			// Update gradients w.r.t. 2D mean position of the Gaussian
 			atomicAdd(&dL_dmean2D[global_id].x, dL_dG * dG_ddelx * ddelx_dx);
 			atomicAdd(&dL_dmean2D[global_id].y, dL_dG * dG_ddely * ddely_dy);
-			atomicAdd(&dL_dmean2D[global_id].z, dL_depth * dchannel_dcolor);
+			if constexpr (AUX)
+				atomicAdd(&dL_dmean2D[global_id].z, dL_depth * dchannel_dcolor);
 
 			// Update gradients w.r.t. 2D covariance (2x2 matrix, symmetric)
 			atomicAdd(&dL_dconic2D[global_id].x, -0.5f * gdx * d.x * dL_dG);
@@ -1358,26 +1349,14 @@ void BACKWARD::render(
 	float* dL_dcolors,
 	float* dL_dflows)
 {
-	renderCUDA<NUM_CHANNELS> << <grid, block >> >(
-		ranges,
-		point_list,
-		W, H,
-		bg_color,
-		means2D,
-		conic_opacity,
-		colors,
-		depths,
-		flows_2d,
-		final_Ts,
-		n_contrib,
-		dL_dpixels,
-		dL_depths,
-		dL_masks,
-		dL_dpix_flow,
-		dL_dmean2D,
-		dL_dconic2D,
-		dL_dopacity,
-		dL_dcolors,
-		dL_dflows
-		);
+	if (dL_depths)
+		renderCUDA<NUM_CHANNELS, true><<<grid, block>>>(
+			ranges, point_list, W, H, bg_color, means2D, conic_opacity, colors, depths, flows_2d,
+			final_Ts, n_contrib, dL_dpixels, dL_depths, dL_masks, dL_dpix_flow,
+			dL_dmean2D, dL_dconic2D, dL_dopacity, dL_dcolors, dL_dflows);
+	else
+		renderCUDA<NUM_CHANNELS, false><<<grid, block>>>(
+			ranges, point_list, W, H, bg_color, means2D, conic_opacity, colors, nullptr, nullptr,
+			final_Ts, n_contrib, dL_dpixels, nullptr, nullptr, nullptr,
+			dL_dmean2D, dL_dconic2D, dL_dopacity, dL_dcolors, nullptr);
 }

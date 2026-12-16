@@ -17,7 +17,7 @@ import torch
 from arguments import ModelHiddenParams, ModelParams, OptimizationParams, PipelineParams
 from utils.data_utils import DeviceImageCache, ImageTransfers, SharedCameraDataset, storage_bytes
 from utils.dual_training import DualTraining, POINT_PARAMETERS
-from utils.loss_utils import CompiledSSIM, PerceptualLoss, ssim
+from utils.loss_utils import CompiledSSIM, PerceptualLoss, generated_rgb_losses, l1_loss, ssim
 from utils.video_training import (DENSIFICATION_BUFFERS, adjust_training_memory, retire_training_state,
                                   training_memory_plan, training_phase)
 
@@ -528,6 +528,28 @@ class TrainingTests(unittest.TestCase):
             self.assertEqual(cache.target_used, 0)
             cache.resize(0)
             self.assertEqual(cache.used, 0)
+
+    def test_generated_losses_skip_only_known_opaque_masks_and_keep_pixel_denominators(self):
+        view = SimpleNamespace(image_path="generated", meta_only=True, is_true_image=False, resolution=(19, 17))
+        cache = DeviceImageCache("cpu", [view])
+        data = SharedCameraDataset([view], False, None, None, rgb_cache_mib=1)
+        data.rgb_cache["generated", view.resolution] = torch.randint(0, 255, (3, 17, 19), dtype=torch.uint8)
+        target, _, opaque = cache.sample(data, 0)
+        image = torch.rand_like(target, requires_grad=True)
+
+        def spatial(pred, gt, *, mask, **kwargs):
+            distance = (pred - gt).square().mean(dim=1)
+            return distance if mask is None else distance * mask
+
+        for mask in (opaque, torch.rand_like(opaque), torch.tensor(0.75).expand_as(opaque)):
+            perceptual = Mock(side_effect=spatial)
+            expected = (l1_loss(image, target, mask=mask),
+                        .2 * spatial(image[None], target[None], mask=mask).sum() / mask.sum())
+            actual = generated_rgb_losses(image, target, mask, perceptual, .2, cache, view)
+            self.assertIs(perceptual.call_args.kwargs["mask"], None if mask is opaque else mask)
+            torch.testing.assert_close(actual, expected, rtol=0, atol=0)
+            torch.testing.assert_close(torch.autograd.grad(sum(actual), image),
+                                       torch.autograd.grad(sum(expected), image), rtol=0, atol=0)
 
     def test_lpips_skips_only_frozen_target_trunk_and_preserves_mask_and_gradients(self):
         # Real 0.1.4 spatial LPIPS with an offline, randomly initialized AlexNet trunk.
