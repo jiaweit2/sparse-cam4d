@@ -14,7 +14,7 @@ from preprocess.runtime import (CAPTURE_SIZE, ROOT, RUNTIME, TRAIN_ITERATIONS, c
                                 ensure_python, prepare_runtime)
 from utils.checkpoints import (EXTRACTED, PREPARED, PROJECTED, checkpoint_path, finish_stage,
                                latest_checkpoint, sha256, stage_digest)
-from utils.video_options import WAN_REFINEMENT, geometry_options, training_options
+from utils.video_options import VIDEO_POLICY, WAN_REFINEMENT, geometry_options, training_options
 
 
 VIDEO_TYPES = {".mp4", ".mov", ".mkv", ".avi", ".m4v", ".webm"}
@@ -203,19 +203,26 @@ def run(args):
             expected = dict(video_format=1, output=str(output), videos=[str(p) for p in videos],
                             sha256=[sha256(p) for p in videos], frame_limit=args.frames,
                             capture_size=list(CAPTURE_SIZE),
-                            views_per_gap=args.views_per_gap, model=WAN_REPO, revision=WAN_REVISION,
+                            model=WAN_REPO, revision=WAN_REVISION,
                             lora=LORA_REPO, lora_revision=LORA_REVISION, vggt_revision=VGGT_REVISION)
+            if args.views_per_gap is not None:
+                expected["views_per_gap"] = args.views_per_gap
             if args.resume and output.exists():
                 lock_scene(stack, output)
                 stage, checkpoint = resume_scene(output, expected)
                 if stage != "done":
                     staged.append((output, None, stage, checkpoint))
                 continue
+            if geometry["trajectory"] == "arc150" and len(videos) != 4:
+                raise ValueError("arc150 requires exactly four ordered input videos; select the four explicitly")
             scene = Path(tmp) / str(i)
             (scene / "images").mkdir(parents=True)
             manifest = decode(videos, args.frames, scene / "images")
             manifest.update(expected)
             manifest.update(geometry)
+            manifest["video_policy"] = VIDEO_POLICY
+            manifest.setdefault("views_per_gap", 0 if geometry["virtual_supervision"] == "real"
+                                else 8 if len(videos) == 4 else 1)
             if geometry["virtual_supervision"] == "wan":
                 manifest["wan_refinement"] = WAN_REFINEMENT
             (scene / "capture.json").write_text(json.dumps(manifest, indent=2))
@@ -233,6 +240,8 @@ def run(args):
             print(f"{output}: virtual supervision = {policy['virtual_supervision']}", flush=True)
             if policy["virtual_supervision"] != "wan":
                 continue
+            if capture.get("wan_refinement") == WAN_REFINEMENT:
+                need_lpips = True
             if stage != "train":
                 need_wan = True
             elif "wan_refinement" not in capture:
@@ -277,13 +286,14 @@ def main():
     parser.add_argument("--check-input", action="store_true", help="CPU-only decode and timing check; no scene or models")
     parser.add_argument("--resume", action="store_true", help="Reuse matching completed stages and resume the latest valid checkpoint")
     parser.add_argument("--frames", type=int, help="Use this many frames from the start (default: all)")
-    parser.add_argument("--views-per-gap", type=int, default=1, help="Virtual cameras between adjacent cameras")
+    parser.add_argument("--views-per-gap", type=int, help="Virtual cameras per gap (four inputs: 8, otherwise: 1; "
+                        "omit to reuse the recorded count on resume)")
     args = parser.parse_args()
     if args.check_input and args.resume:
         parser.error("--check-input and --resume are mutually exclusive")
     if args.frames is not None and args.frames < 2:
         parser.error("--frames must be at least 2")
-    if args.views_per_gap < 1:
+    if args.views_per_gap is not None and args.views_per_gap < 1:
         parser.error("--views-per-gap must be positive")
     try:
         run(args)

@@ -8,13 +8,13 @@
 > **CVPR 2026**
 
 This fork of [SparseCam4D](https://github.com/inspatio/sparse-cam4d) trains on
-the full real images. New runs use virtual pixels only where at least two
-real cameras agree on the visible surface and its color. The experimental
+the full real images. The default adds virtual pixels only where at least two
+real cameras agree on a visible surface and its color. The experimental
 [Wan2.2 TI2V-5B](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B-Diffusers)
 completion path with the [Perflow-Shuai NonAR DMD four-step LoRA](https://huggingface.co/Perflow-Shuai/Wan2.2-5B-NonAR-DMD-4Step-LoRA-r64-iter1600/tree/3e23ff0e949cec32c3dce7213fc55e182c9f142c)
-is [opt-in](#experimental-novel-views). Both modes train **one native 4D
-Gaussian scene per recording folder** with SparseCam4D's
-distortion fields, not separate splats per frame.
+is [opt-in](#experimental-novel-views) and can add screened texture to
+Gaussian colors. A real-only control skips virtual views entirely. All modes
+train **one native 4D Gaussian scene per recording folder**, not separate splats per frame.
 
 ## Download models only (optional)
 
@@ -62,6 +62,34 @@ This uses the five included videos and writes
 trained. The checked-out launcher runs **that checkout**, including on a feature
 branch. It does not switch to `main`.
 
+**Four-camera PP02 comparison (02–05).** Use this instead of the five-input
+command above to cover the wider of the two consecutive four-camera subsets.
+Stage just those four recordings in a **new** directory, leaving the originals
+and camera 01 untouched. Keep the directory and links in place for resume.
+
+```bash
+mkdir "$HOME/pp02-02-05" &&
+  ln -s "$PWD"/4DGS/pp_02_back_to_mat/pp_02_back_to_mat_0[2-5]_*.mp4 "$HOME/pp02-02-05/"
+```
+
+Choose a command below from the **same checkout** on the GPU host. These are
+separate full training runs, not steps of one job. Start with real vs consensus
+to measure the effect of geometry, then compare consensus vs Wan for texture.
+
+```bash
+SPARSECAM4D_VIRTUAL_SUPERVISION=real bash launch.sh ~/pp02-02-05 ~/pp02-real
+SPARSECAM4D_CAMERA_PATH=arc150 SPARSECAM4D_VIRTUAL_SUPERVISION=consensus bash launch.sh ~/pp02-02-05 ~/pp02-consensus
+SPARSECAM4D_CAMERA_PATH=arc150 SPARSECAM4D_VIRTUAL_SUPERVISION=wan bash launch.sh ~/pp02-02-05 ~/pp02-wan
+```
+
+The last two commands interpolate eight poses inside each of three gaps:
+**4 real + 24 virtual**, or 2,736 virtual images for 114 frames. This is
+an open arc, not a 360° orbit. The wrapper reports the horizontal span
+estimated from the current calibration. It interpolates azimuth, elevation,
+framing and apparent scale relative to the estimated focus, never adds coverage past
+the endpoints and rejects an unsupported rig or a span above 150°. The input
+folder determines the camera selection; the launcher never silently drops a view.
+
 **Your own videos:** upload them to `~/4DGS` and run from the checkout:
 
 ```bash
@@ -106,21 +134,25 @@ SPARSECAM4D_VGGT_EDGE=672 SPARSECAM4D_CONCURRENT_VIEWS=1 \
 
 | Variable | Default | Behavior |
 |---|---|---|
-| `SPARSECAM4D_VIRTUAL_SUPERVISION` | `consensus` | Set `wan` to also generate completions for inspection. Both modes train only on corroborated virtual pixels. |
+| `SPARSECAM4D_VIRTUAL_SUPERVISION` | `consensus` | `real` skips virtual generation, targets and distortion fields. `wan` adds generation and a separately gated color-only loss. |
+| `SPARSECAM4D_CAMERA_PATH` | `linear` | `arc150` uses a calibrated, subject-centered open arc for four ordered inputs. `linear` interpolates centers and rotations between adjacent cameras. |
 | `SPARSECAM4D_PROJECTION` | `auto` | Back-project and depth-test on CUDA in bounded batches when at least 1 GiB is free after VGGT, otherwise use the CPU reference. Set `cpu` or `cuda` to force either path. VGGT and Wan still require CUDA. |
 | `SPARSECAM4D_VGGT_EDGE` | `518` | For 16:9 footage, `672` changes VGGT's grid from 518×294 to 672×378. It costs more memory and may improve depth detail; Wan and training still use 1280×720. |
 | `SPARSECAM4D_PREFETCH` | `1` | Decode misses in CPU threads and, when memory permits, upload the next batch from pinned RAM on a separate CUDA stream. Set `0` to load on demand. |
 | `SPARSECAM4D_CONCURRENT_VIEWS` | `0` | Set `1` to overlap the second view's uncached, frozen SSIM or (legacy Wan resumes only) AlexNet targets with the first view on a separate CUDA stream when memory permits. Native rendering, gradients and optimizer updates stay serial. |
 | `SPARSECAM4D_COMPILE` | `0` | Legacy Wan resumes only: set `1` to compile the spatial AlexNet LPIPS loss head. The first use checks outputs and gradients against eager execution and logs a fallback if compilation or parity fails. |
 
-`capture.json` records `virtual_supervision`, `vggt_edge` and `projection`.
+`capture.json` records `virtual_supervision`, `trajectory`, `views_per_gap`,
+`vggt_edge`, `projection` and the new `video_policy: matched-v1`.
 Leave these overrides unset on `--resume` to reuse each scene's settings.
 Conflicting overrides stop the launcher. You can change the three training
 switches on resume. Compilation adds startup cost; compare the logged steps/s
 and peak memory on your own hardware.
 
-**Older Wan scenes:** new Wan runs record `"wan_refinement": "consensus-v1"`
-in `capture.json`. Already prepared 720p scenes without this field in Wan
+**Recovery:** new Wan runs record `"wan_refinement": "appearance-v1"`.
+Existing scenes without `video_policy` keep their original trajectory, sampling,
+normalization and initialization. `consensus-v1` keeps its binary mask only,
+without the texture loss. Already prepared 720p scenes without `wan_refinement` in Wan
 mode (including those without `virtual_supervision`) keep their original RGB
 targets, LPIPS and checkpoint hashes on resume. Missing geometry fields mean
 518 and CPU projection. Incomplete legacy Wan preprocessing cannot establish
@@ -181,8 +213,10 @@ models and results on disk, not a RAM-backed filesystem. Budget **at least
 **plus space for all scenes' images, projections and checkpoints**.
 For example, 210 frames from five cameras with four virtual views at 720p
 represent about 5.59 GiB of uncompressed RGB and RGBA training targets.
-PNG sizes vary with content. Wan mode keeps both projected and completed
-RGBA images plus copies of the real frames.
+PNG sizes vary with content. Wan keeps projected and completed RGBA, guidance
+images, sparse correspondence arrays, appearance masks and real-frame copies.
+The four-camera preset generates six times as many virtual images as the
+five-camera default. Budget extra disk and inference time accordingly.
 
 The [launcher](launch.sh) uses apt as root or via sudo **only for missing** `git`, `python3`,
 `python3-venv`, `build-essential` and `ca-certificates`. It starts with
@@ -209,10 +243,24 @@ frames to match the shortest clip, or switch generators on failure.
 
 ### Experimental novel views
 
+**Matched training.** All three modes use the same first synchronized VGGT
+batch for calibration and initialization (up to 120,000 points), real-camera
+normalization, seeds, frame schedule, resolution, batch size two, 30,000 steps
+and 600,000 Gaussian budget. Constructing virtual distortion fields does not
+advance the Gaussian time RNG. First-frame real views supply the validation
+camera list; these are **not held out**. `real` needs no subsequent VGGT
+predictions, projections, Wan, AlexNet or distortion fields.
+
 **Consensus (default; also used by Wan).** VGGT estimates the fixed rig once and
 predicts depth from all real cameras **at each timestamp**. The wrapper aligns
-depth scale to the original baselines, unprojects the simultaneous RGB images,
-then projects into each interpolated camera with its own pose and intrinsics.
+depth scale to the original baselines before comparing three frames. In static
+neighborhoods (RGB spread at most 12/255, reliable neighboring depth within 2%),
+an isolated depth jump beyond 8% loses its vote. Motion, depth boundaries and
+unbracketed endpoints bypass this veto. No prior RGB or depth is copied forward.
+Only reliable, depth-continuous interiors get bilinear depth upsampling. A
+per-camera z-buffer locates the surface; back-projecting the target pixel
+center into each source gives subpixel RGB. Reject footprints crossing
+untrusted samples or depth edges rather than averaging through them.
 Each camera contributes at most one frontmost sample per pixel. Even an
 untrusted foreground blocks farther surfaces. At least two trusted samples
 must lie within 2% of the nearest depth. If their spread exceeds 24 levels
@@ -222,8 +270,12 @@ their mean RGB. Agreement cannot rule out shared depth or calibration errors.
 Alpha in `preprocess/time_*/projected/*.png` is a training mask. Real views
 keep full-frame L1 and SSIM. Virtual views use only 2% of the real L1
 coefficient, averaged over the **entire** image after masking. Sparse masks
-contribute proportionally less; empty masks give zero image loss. There is
-no virtual SSIM or LPIPS across holes. Progress shows `PSNR=-` for a virtual
+contribute proportionally less. The expected virtual fraction of all draws
+is **half the mean observed area** across virtual images, including zeros.
+Draws favor higher coverage, are spread along time and exclude empty masks.
+Each virtual draw is paired with a simultaneous real frame; spare batches are
+real-only. Epoch and offset replay the same pairs on resume. No generated area
+counts toward this quota. Progress shows `PSNR=-` for a virtual
 sample. The default mode does not fill holes or download or run Wan, LoRA or AlexNet.
 
 **Optional Wan completion.** To generate virtual views on a fresh scene:
@@ -241,20 +293,50 @@ The windows share five frames of context. The earlier window supplies the
 first three shared frames and the later window supplies the last two.
 No generated motion is carried into the next window as evidence.
 
-Only holes and low-confidence regions use the generated RGB. The wrapper
-seeds holes from nearby observed pixels in the same frame and encodes the
+Only holes and low-confidence regions use generated RGB. A clean, single-camera
+projection can supply a same-frame hint (`guidance/`); other holes use neutral
+gray, not a nearest pixel from across an edge. Wan encodes the
 **entire projected clip for one camera**. It uses the adapter's four
 full-sequence Flow-UniPC steps (shift 5, scale 1, no classifier-free guidance).
 Fully observed patches stay fixed. Mixed regions get the projected latent
-back at every step in proportion to their observed coverage. The wrapper
+back at every step in proportion to observed coverage plus one quarter of
+hint coverage. Hints never freeze patches or count as observations. The wrapper
 then restores every corroborated pixel exactly. Real anchors are never regenerated.
 
 Virtual `diffusion/*.png` files contain the completed RGB plus the original
 binary projection mask in alpha. To inspect generated detail, view the RGB
 channels without compositing alpha (e.g. Pillow's `image.convert("RGB")`).
-**Wan adds no training evidence beyond consensus.** Generated pixels have
-zero weight, and no virtual SSIM or LPIPS is computed. If you only need the
-4DGS model, the default mode avoids the cost of generating these fills.
+
+**Wan texture is not ground truth.** A second binary mask (`appearance/`)
+marks only generated pixels on stationary, supported surfaces. The final
+RGB must stay within 24/255 of real hints over three timestamps. The same
+source camera pixel must win the depth test at all three times, with a
+supported 3×3 neighborhood. Both hints and completions must remain within
+12/255 of their center frame. An adjacent virtual pose must see the same
+source point at that timestamp; its hint must agree within 24/255 and its
+completion within 12/255. A conflicting match on either side vetoes the pixel.
+Conflicts, unsupported holes, detected motion, occlusions, first/last frames
+and padding get no generated loss. Logs report observed coverage per camera,
+admitted vs candidate pixels and the sampler quota. Zero passing pixels means
+no generated contribution, not permission to relax the checks.
+
+After the 3,000-step warm-up, accepted pixels add weak full-frame L1 and
+spatial AlexNet LPIPS (0.002 each). Both inputs are neutralized outside
+the mask **before** feature extraction and distances are masked too. This
+extra backward pass uses the distortion-field render but can update only
+base Gaussian color (DC), not position, pose, opacity, time, motion, higher
+SH coefficients, distortion weights or density statistics. Color changes can
+still affect subsequent real-view optimization. Raw completed RGB outside
+the mask is for inspection only.
+
+**Relation to the [paper](https://arxiv.org/html/2603.26481v1)** (§§3.3–3.4,
+4.1.2, 9): 24 views are within its 20–25 range. This path uses the existing
+pose/time distortion field, real anchors, pose optimization through step 7,000
+and weak generated RGB/perceptual supervision. Unlike the paper's ViewCrafter
+and COLMAP setup, this uses VGGT calibration, independent masked Wan windows,
+area-based sampling and stricter generation gates. It is not a reproduction
+of the paper's reported metrics. Compare identical playback poses and times,
+especially subject boundaries, motion and flicker, before judging quality.
 
 **The adapter was published for text-to-video, not masked refinement or
 camera control.** The four-step schedule starts near pure noise, so unseen
@@ -271,10 +353,12 @@ sets the **exact** new scene path. Add `--batch` to accept either layout
 and treat `--output` as the **parent** of the scene directories instead.
 `--check-input` performs only the CPU decode/timing check, with no model downloads.
 For recovery, repeat your training command with `--resume`, including the original
-`--frames`, `--views-per-gap` and output options if used.
+`--frames` and output options if used.
 Quote video and results paths with spaces.
 
-By default the wrapper processes **all frames**, with `--views-per-gap 1`.
+By default the wrapper processes **all frames**. Fresh virtual runs use
+`--views-per-gap 8` with four inputs and `1` otherwise. Explicit positive
+overrides take priority; omitting this flag on resume reuses the saved count.
 `--frames` selects an exact prefix, not a sampling interval.
 More frames also increase training memory and disk use.
 
@@ -309,10 +393,11 @@ More frames also increase training memory and disk use.
    To limit VRAM use at 720p, the decoder keeps attention full-frame and
    runs its final local layers in overlapping strips. It discards the extra
    context at each seam, without downscaling or blending the output.
-4. Write `capture.json`, `images/`, `preprocess/time_*/projected/` (also
-   `diffusion/` for calibration copies and optional Wan targets),
+4. Write `capture.json`, `images/`, and, for virtual runs, `preprocess/time_*/projected/`
+   (`diffusion/` for calibration copies and optional Wan targets; Wan also
+   writes `guidance/` and `appearance/`),
    `sfm_transforms_extend.json` and `train.yaml` under the scene directory.
-   Run `train.py` with pose optimization and real/virtual supervision.
+   Run `train.py` with pose optimization and the selected supervision mode.
    The trainer prioritizes the full Gaussian cloud. It adjusts GPU cache
    space as training phases and point counts change, using free VRAM,
    allocator usage, recent peaks and room for new Adam buffers and cloud

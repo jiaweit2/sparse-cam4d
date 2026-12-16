@@ -1,14 +1,25 @@
 """Video-only controls, also validated by the launcher before GPU setup."""
 import os
+from pathlib import Path
 
 
-WAN_REFINEMENT = "consensus-v1"
+WAN_REFINEMENT = "appearance-v1"
+VIDEO_POLICY = "matched-v1"
+SUPERVISION_MODES = ("consensus", "wan", "real")
+
+
+def appearance_path(image):
+    image = Path(image)
+    return image.parent.parent / "appearance" / image.name
 
 
 def geometry_options(capture=None, *, preparing=False):
+    trajectory = os.getenv("SPARSECAM4D_CAMERA_PATH")
+    if trajectory is not None and trajectory not in ("linear", "arc150"):
+        raise ValueError("SPARSECAM4D_CAMERA_PATH must be linear or arc150")
     supervision = os.getenv("SPARSECAM4D_VIRTUAL_SUPERVISION")
-    if supervision is not None and supervision not in ("consensus", "wan"):
-        raise ValueError("SPARSECAM4D_VIRTUAL_SUPERVISION must be consensus or wan")
+    if supervision is not None and supervision not in SUPERVISION_MODES:
+        raise ValueError("SPARSECAM4D_VIRTUAL_SUPERVISION must be consensus, wan or real")
     edge = os.getenv("SPARSECAM4D_VGGT_EDGE")
     projection = os.getenv("SPARSECAM4D_PROJECTION")
     if edge is not None and edge not in ("518", "672"):
@@ -16,19 +27,26 @@ def geometry_options(capture=None, *, preparing=False):
     if projection is not None and projection not in ("auto", "cpu", "cuda"):
         raise ValueError("SPARSECAM4D_PROJECTION must be auto, cpu or cuda")
     if capture is None:
-        return {"virtual_supervision": supervision or "consensus",
+        return {"virtual_supervision": supervision or "consensus", "trajectory": trajectory or "linear",
                 "vggt_edge": int(edge or 518), "projection": projection or "auto"}
 
     # Never rewrite an older scene's hashed manifest or change its training targets.
     saved_supervision = capture.get("virtual_supervision", "wan")
-    if saved_supervision not in ("consensus", "wan"):
+    saved_path = capture.get("trajectory", "linear")
+    if (saved_path not in ("linear", "arc150") or (trajectory and trajectory != saved_path)
+            or (saved_path == "arc150" and ("video_policy" not in capture or len(capture["videos"]) != 4))):
+        raise ValueError("SPARSECAM4D_CAMERA_PATH conflicts with the saved trajectory or camera count")
+    if saved_supervision not in SUPERVISION_MODES:
         raise ValueError(f"Invalid virtual_supervision in capture.json: {saved_supervision!r}")
+    if ("video_policy" in capture or saved_supervision == "real") and capture.get("video_policy") != VIDEO_POLICY:
+        raise ValueError(f"Invalid video_policy in capture.json: {capture.get('video_policy')!r}")
     if supervision is not None and supervision != saved_supervision:
         raise ValueError(f"SPARSECAM4D_VIRTUAL_SUPERVISION conflicts with saved mode {saved_supervision}; "
                          "unset it to resume or use a fresh --output path")
-    if "wan_refinement" in capture:
-        if saved_supervision != "wan" or capture["wan_refinement"] != WAN_REFINEMENT:
-            raise ValueError(f"Invalid wan_refinement in capture.json: {capture['wan_refinement']!r}")
+    if "wan_refinement" in capture or ("video_policy" in capture and saved_supervision == "wan"):
+        expected = WAN_REFINEMENT if "video_policy" in capture else "consensus-v1"
+        if saved_supervision != "wan" or capture.get("wan_refinement") != expected:
+            raise ValueError(f"Invalid wan_refinement in capture.json: {capture.get('wan_refinement')!r}")
     elif preparing and saved_supervision == "wan":
         raise ValueError("Legacy Wan preprocessing cannot certify multi-camera masks; keep the old scene "
                          "and start in a fresh results directory without --resume")
@@ -41,7 +59,8 @@ def geometry_options(capture=None, *, preparing=False):
             or (projection is not None and projection != saved_projection)):
         raise ValueError("Incompatible VGGT edge or projection mode; unset the geometry overrides "
                          "to resume the recorded settings or use a fresh --output path")
-    return {"virtual_supervision": saved_supervision, "vggt_edge": saved_edge, "projection": saved_projection}
+    return {"virtual_supervision": saved_supervision, "vggt_edge": saved_edge, "projection": saved_projection,
+            "trajectory": saved_path}
 
 
 def training_options():

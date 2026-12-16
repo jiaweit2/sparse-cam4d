@@ -180,12 +180,14 @@ class WanRefiner:
         self.mean, self.std = stats.view(2, 1, 48, 1, 1, 1)
 
     @torch.inference_mode()
-    def __call__(self, video, observed):
+    def __call__(self, video, observed, *, hints=None):
         frames, height, width = observed.shape
         if (video.shape != (frames, height, width, 3) or video.dtype != np.uint8 or observed.dtype != bool
                 or not 5 <= frames <= CLIP_FRAMES or frames % 4 != 1 or height % 32 or width % 32):
             raise ValueError(f"Wan2.2 requires aligned RGB/masks, 4k+1 frames (5-{CLIP_FRAMES}) "
                              "and multiples of 32 pixels")
+        if hints is not None and (hints.shape != observed.shape or hints.dtype != bool or (hints & observed).any()):
+            raise ValueError("Wan guidance must be a disjoint, aligned boolean mask")
         pixels = torch.from_numpy(video).to(self.device, torch.float32).permute(3, 0, 1, 2).unsqueeze(0)
         encoded = self.vae.encode(pixels.div_(127.5).sub_(1)).latent_dist.mode()
         del pixels
@@ -196,6 +198,9 @@ class WanRefiner:
         # One timestep per transformer patch. The causal VAE encodes frame zero
         # alone, then groups of four. Fully observed patches stay clean at t=0.
         known = torch.from_numpy(observed).to(self.device, torch.float32)
+        if hints is not None:
+            # A single visible camera can steer a noisy patch but cannot freeze it.
+            known.add_(torch.from_numpy(hints).to(self.device), alpha=0.25)
         known = torch.cat((known[:1].expand(3, -1, -1), known))
         missing = F.avg_pool3d(1 - known[None, None], (4, 16, 16))
         del known

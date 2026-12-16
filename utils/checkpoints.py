@@ -7,6 +7,8 @@ from pathlib import Path
 import sys
 from tempfile import NamedTemporaryFile
 
+from utils.video_options import WAN_REFINEMENT, appearance_path
+
 
 MILESTONES = (7_000, 15_000, 30_000)
 EXTRACTED = "extracted.sha256"
@@ -43,6 +45,7 @@ def sha256(path):
 def stage_digest(scene, stage):
     """Hash just the files needed by the next stage, including the input manifest."""
     capture = scene / "capture.json"
+    manifest = json.loads(capture.read_text())
     paths = [capture]
     if stage == PREPARED:
         transforms = scene / "sfm_transforms_extend.json"
@@ -54,8 +57,9 @@ def stage_digest(scene, stage):
             if not isinstance(record, dict) or not isinstance(record.get("file_path"), str):
                 raise ValueError(f"Invalid prepared view in {transforms}")
             paths.append(scene / record["file_path"])
+            if manifest.get("wan_refinement") == WAN_REFINEMENT and not record["is_true_image"]:
+                paths.append(appearance_path(scene / record["file_path"]))
     else:
-        manifest = json.loads(capture.read_text())
         frames = range(manifest["frames"])
         paths.extend(scene / f"images/cam{i:02d}_{t:04d}.png"
                      for i in range(len(manifest["videos"])) for t in frames)
@@ -63,8 +67,16 @@ def stage_digest(scene, stage):
             anchor = scene / "preprocess/time_0000/sfm_transforms.json"
             paths.extend([scene / "vggt.ply", anchor])
             try:
-                paths.extend(scene / f"preprocess/time_{t:04d}/projected" / Path(cam["file_path"]).name
-                             for cam in json.loads(anchor.read_text()) if not cam["is_true_image"] for t in frames)
+                for cam in json.loads(anchor.read_text()):
+                    if cam["is_true_image"]:
+                        continue
+                    name = Path(cam["file_path"]).name
+                    for t in frames:
+                        folder = scene / f"preprocess/time_{t:04d}"
+                        paths.append(folder / "projected" / name)
+                        if manifest.get("wan_refinement") == WAN_REFINEMENT:
+                            guidance = folder / "guidance" / name
+                            paths.extend([guidance, guidance.with_suffix(".npy")])
             except (KeyError, TypeError) as error:
                 raise ValueError(f"Invalid camera path in {anchor}") from error
     digest = hashlib.sha256()

@@ -1,5 +1,6 @@
 """Fixed-rig projection and temporal completion for native SparseCam4D."""
 import argparse
+from dataclasses import dataclass
 import json
 from pathlib import Path
 import shutil
@@ -8,13 +9,13 @@ import numpy as np
 import torch
 from omegaconf import OmegaConf
 from PIL import Image
-from scipy.ndimage import distance_transform_edt
+from scipy.ndimage import distance_transform_edt, maximum_filter, minimum_filter
 from scipy.spatial.transform import Rotation, Slerp
 from tqdm import tqdm
 
 from download_models import LORA_REPO, LORA_REVISION, VGGT_DIR, WAN_REPO, WAN_REVISION
 from utils.checkpoints import PROJECTED, PREPARED, finish_stage
-from utils.video_options import geometry_options
+from utils.video_options import appearance_path, geometry_options
 from .runtime import CLIP_FRAMES, TRAIN_ITERATIONS, check_capture_size
 from .utils.sfm_utils import store_ply_with_time
 from .utils.transforms_utils import extend_anchor_to_all_timestamps
@@ -28,6 +29,8 @@ MIN_COVERAGE = 0.2
 EMPTY = 0xffffffff
 DEPTH_TOLERANCE = 0.02
 COLOR_TOLERANCE = 24
+STATIC_COLOR_TOLERANCE = 12
+TEMPORAL_JUMP = 0.08
 # Share a VAE endpoint and one four-frame group, keeping the stride aligned.
 CLIP_OVERLAP = 5
 
@@ -48,20 +51,28 @@ def camera_poses(extrinsics, intrinsics):
     return c2w
 
 
-def camera_path(c2w, intrinsics, prediction_size, size, views_per_gap):
+def camera_path(c2w, intrinsics, prediction_size, size, views_per_gap, *, subject_arc=False):
     """Interleave fixed OpenCV camera-to-world poses, interpolating centers and rotations."""
     count = len(c2w)
     stride = views_per_gap + 1
     centers = c2w[:, :3, 3]
     width, height = size
     k = np.diag([width / prediction_size[0], height / prediction_size[1], 1]) @ intrinsics
-    slerp = Slerp(np.arange(count), Rotation.from_matrix(c2w[:, :3, :3]))
+    if subject_arc:
+        from .arc import arc_path
+
+        poses, matrices, span = arc_path(c2w, k, views_per_gap, max_degrees=150.)
+        print(f"Calibrated open arc: {span:.2f} degrees (150 maximum)", flush=True)
+    else:
+        slerp = Slerp(np.arange(count), Rotation.from_matrix(c2w[:, :3, :3]))
     total = (count - 1) * stride + 1
     cameras = []
     for idx in range(total):
         left, remainder = divmod(idx, stride)
         pose, matrix = c2w[left], k[left]
-        if remainder:
+        if subject_arc:
+            pose, matrix = poses[idx], matrices[idx]
+        elif remainder:
             alpha = remainder / stride
             pose = np.eye(4)
             pose[:3, :3] = slerp(left + alpha).as_matrix()
@@ -128,17 +139,59 @@ def rotate(points, matrix):
     return torch.addcmul(torch.addcmul(x * matrix[0], y, matrix[1]), z, matrix[2])
 
 
-def unproject(camera, rgb, depth, confidence, device=None):
-    """Back-project RGB pixels using the fixed source K and pose, preserving depth edges."""
-    size = (camera["width"], camera["height"])
+def depth_trust(camera, depth, confidence):
     valid = np.isfinite(depth) & (depth > 0)
     reliable = valid & np.isfinite(confidence) & (confidence > 0)
     if not reliable.any():
         raise ValueError(f"No valid VGGT depth for camera {camera['id']}")
     threshold = np.percentile(confidence[reliable], 25)
-    trusted = reliable & (confidence >= threshold)
-    z = np.asarray(Image.fromarray(depth.astype(np.float32)).resize(size, Image.Resampling.NEAREST))
+    return reliable & (confidence >= threshold)
+
+
+@dataclass
+class RigFrame:
+    paths: tuple
+    images: list
+    inputs: np.ndarray
+    depth: np.ndarray
+    trusted: np.ndarray
+
+
+def temporal_trust(previous, current, following, index):
+    """Veto isolated spikes; certify stationary support more strictly than the veto."""
+    trusted = current.trusted[index]
+    if previous is None or following is None:
+        return trusted, np.zeros_like(trusted)
+    before, z, after = (frame.depth[index] for frame in (previous, current, following))
+    low, high = np.minimum(before, after), np.maximum(before, after)
+    stable = previous.trusted[index] & following.trusted[index] & (high <= low * (1 + DEPTH_TOLERANCE))
+    # Protect motion and disocclusion boundaries, including a one-grid-cell halo.
+    a, b, c = (frame.inputs[index] for frame in (previous, current, following))
+    spread = np.maximum(np.maximum(a, b), c) - np.minimum(np.minimum(a, b), c)
+    stable &= (spread <= STATIC_COLOR_TOLERANCE).all(axis=-1)
+    stable = minimum_filter(stable, size=3)
+    stable &= maximum_filter(high, size=3) <= minimum_filter(low, size=3) * (1 + DEPTH_TOLERANCE)
+    jump = (z > high * (1 + TEMPORAL_JUMP)) | (z < low * (1 - TEMPORAL_JUMP))
+    stationary = trusted & stable & (np.maximum(high, z) <= np.minimum(low, z) * (1 + DEPTH_TOLERANCE))
+    return trusted & ~(stable & jump), minimum_filter(stationary, size=3)
+
+
+def unproject(camera, rgb, depth, confidence, device=None):
+    """Back-project RGB pixels using the fixed source K and pose, preserving depth edges."""
+    return _unproject(camera, rgb, depth, depth_trust(camera, depth, confidence), device)
+
+
+def _unproject(camera, rgb, depth, trusted, device, *, smooth=False):
+    size = (camera["width"], camera["height"])
+    image = Image.fromarray(depth.astype(np.float32))
+    z = np.asarray(image.resize(size, Image.Resampling.NEAREST))
     mask = np.asarray(Image.fromarray(trusted).resize(size, Image.Resampling.NEAREST))
+    if smooth and image.size != size and image.width <= size[0] and image.height <= size[1]:
+        # A bilinear footprint must lie entirely on one reliable surface.
+        interior = minimum_filter(trusted, size=3)
+        interior &= maximum_filter(depth, size=3) <= minimum_filter(depth, size=3) * (1 + DEPTH_TOLERANCE)
+        interior = np.asarray(Image.fromarray(interior).resize(size, Image.Resampling.NEAREST))
+        z = np.where(interior, np.asarray(image.resize(size, Image.Resampling.BILINEAR)), z)
     if device is not None:
         # Keep the same percentile and Pillow nearest-neighbor grid as the CPU reference.
         z = torch.tensor(z, device=device)
@@ -221,36 +274,96 @@ def project_tensor(camera, points, colors, trusted, chunk=262144):
     return rgba.view(height, width, 4).cpu().numpy()
 
 
+def _surface_color(source, pose, cloud, origin, rays, depth):
+    """Back-warp a target pixel center onto its source's visible surface."""
+    points, colors, trusted = cloud
+    width, height = source["width"], source["height"]
+    xyz = rotate(origin + rays * depth[:, None] - pose[:3, 3], pose[:3, :3])
+    x, y, z = xyz.unbind(1)
+    u = source["fx"] * x / z + source["cx"]
+    v = source["fy"] * y / z + source["cy"]
+    valid = (z > 1e-6) & (u >= -1e-4) & (u <= width - 1 + 1e-4) & (v >= -1e-4) & (v <= height - 1 + 1e-4)
+    u = u.nan_to_num().clamp_(0, width - 1)
+    v = v.nan_to_num().clamp_(0, height - 1)
+    u = torch.where((u - u.round()).abs() < 1e-4, u.round(), u)
+    v = torch.where((v - v.round()).abs() < 1e-4, v.round(), v)
+    left, top = u.long(), v.long()
+    dx, dy = u - left, v - top
+    rgb = torch.zeros_like(xyz)
+    for row, wy in ((top, 1 - dy), ((top + 1).clamp_max_(height - 1), dy)):
+        for col, wx in ((left, 1 - dx), ((left + 1).clamp_max_(width - 1), dx)):
+            tap = row * width + col
+            weight = wx * wy
+            sample_z = ((points[tap] - pose[:3, 3]) * pose[:3, 2]).sum(1)
+            same_surface = (sample_z - z).abs() <= DEPTH_TOLERANCE * z
+            valid &= (weight == 0) | (trusted[tap] & same_surface)
+            rgb.addcmul_(colors[tap].float(), weight[:, None])
+    return rgb, valid
+
+
 @torch.no_grad()
-def project_consensus(camera, clouds, chunk=262144):
+def project_consensus(camera, clouds, chunk=262144, *, sources=None, return_hints=False):
     """Give each source camera at most one vote at the visible surface."""
     width, height = camera["width"], camera["height"]
-    fronts = [(_front(camera, points, trusted, chunk), colors)
-              for points, colors, trusted in clouds if len(points)]
+    fronts = [_front(camera, points, trusted, chunk) for points, _, trusted in clouds]
     rgba = clouds[0][1].new_zeros((height * width, 4))
-    if len(fronts) < 2:
-        return rgba.view(height, width, 4).cpu().numpy()
+    if sources is not None:
+        pose = clouds[0][0].new_tensor(camera["transform_matrix"])
+        source_poses = [pose.new_tensor(source["transform_matrix"]) for source in sources]
+    if return_hints:
+        hints = torch.zeros_like(rgba)
+        support = torch.full((len(rgba),), -1, dtype=torch.int32, device=rgba.device)
+        offsets = torch.arange(len(clouds), device=rgba.device)[:, None] * (width * height)
 
     # Keep one packed z-buffer per camera, but gather and blend only a tile at a time.
     for start in range(0, len(rgba), chunk):
         tile = rgba[start:start + chunk]
-        keys = torch.stack([front[start:start + chunk] for front, _ in fronts])
+        keys = torch.stack([front[start:start + chunk] for front in fronts])
         nearest = keys.amin(0)
         depth = (keys >> 32).int().view(torch.float32)
         z = (nearest >> 32).int().view(torch.float32)
         index = EMPTY - 1 - (keys & EMPTY)
         votes = (index >= 0) & (depth <= z * (1 + DEPTH_TOLERANCE))
+        if sources is None:
+            rgb = torch.stack([colors[idx.clamp_min(0)] if len(colors) else colors.new_zeros((len(tile), 3))
+                               for idx, (_, colors, _) in zip(index, clouds, strict=True)])
+        else:
+            pixels = torch.arange(start, start + len(tile), device=keys.device)
+            u = (pixels % width - camera["cx"]) / camera["fx"]
+            v = (pixels // width - camera["cy"]) / camera["fy"]
+            rays = rotate(torch.stack((u, v, torch.ones_like(u)), 1), pose[:3, :3].T)
+            samples = []
+            for i, (src, src_pose, cloud) in enumerate(zip(sources, source_poses, clouds, strict=True)):
+                color, valid = _surface_color(src, src_pose, cloud, pose[:3, 3], rays, depth[i])
+                votes[i] &= valid
+                samples.append(color)
+            rgb = torch.stack(samples)
         count = votes.sum(0)
-        rgb = torch.stack([colors[idx.clamp_min_(0)] for idx, (_, colors) in zip(index, fronts, strict=True)])
         low = rgb.masked_fill(~votes[..., None], 255).amin(0)
         rgb.masked_fill_(~votes[..., None], 0)
         consistent = (rgb.amax(0) - low <= COLOR_TOLERANCE).all(1)
         # Even inside the tolerance band, never see through an uncertain foreground.
         keep = ((nearest & EMPTY) != EMPTY) & (count >= 2) & consistent
-        mean = rgb.sum(0, dtype=torch.float32) / count.clamp_min_(1)[:, None]
-        tile[:, :3] = mean.round().masked_fill_(~keep[:, None], 0)
+        mean = (rgb.sum(0, dtype=torch.float32) / count.clamp_min(1)[:, None]).round()
+        tile[:, :3] = mean.masked_fill(~keep[:, None], 0)
         tile[:, 3] = keep.byte() * 255
-    return rgba.view(height, width, 4).cpu().numpy()
+        if return_hints:
+            # A lone clean footprint may condition Wan, never override a competing
+            # depth, rejected footprint, color conflict or uncertain foreground.
+            visible = keys != torch.iinfo(torch.int64).max
+            single = ((nearest & EMPTY) != EMPTY) & (count == 1) & ((index >= 0).sum(0) == 1)
+            single &= (~visible | (depth <= z * (1 + DEPTH_TOLERANCE))).all(0)
+            hint = hints[start:start + chunk]
+            hint[:, :3] = mean.masked_fill(~single[:, None], 0)
+            hint[:, 3] = single.byte() * 255
+            # Same source camera and RGB pixel = same measured 3D point. A
+            # z-buffer winner can occur only once in this target image.
+            source_pixel = ((index + offsets) * votes).sum(0)
+            support[start:start + chunk] = torch.where(single, source_pixel, -1)
+    rgba = rgba.view(height, width, 4).cpu().numpy()
+    if return_hints:
+        return rgba, hints.view(height, width, 4).cpu().numpy(), support.cpu().numpy()
+    return rgba
 
 
 def projection_device(mode):
@@ -281,15 +394,8 @@ def projection_path(scene, t, camera):
     return scene / "preprocess" / f"time_{t:04d}" / "projected" / Path(camera["file_path"]).name
 
 
-def project_scene(scene, files, views_per_gap, *, vggt_edge=518, projection="auto", virtual_supervision="consensus"):
-    wan = virtual_supervision == "wan"
-    model = load_vggt()
-    with Image.open(next(iter(files.values()))[0]) as first:
-        size = first.size
-    prediction_size = tuple(max(1, round((vggt_edge // 14) * dim / max(size))) * 14 for dim in size)
-    frames = zip(*files.values(), strict=True)
-    count = len(next(iter(files.values())))
-    for t, paths in enumerate(tqdm(frames, total=count, desc="VGGT projections")):
+def _aligned_frames(model, files, size, prediction_size, views_per_gap, subject_arc):
+    for t, paths in enumerate(zip(*files.values(), strict=True)):
         images, inputs = [], []
         for path in paths:
             with Image.open(path) as image:
@@ -297,32 +403,84 @@ def project_scene(scene, files, views_per_gap, *, vggt_edge=518, projection="aut
                     raise ValueError(f"Inconsistent capture size: {path}")
                 images.append(np.asarray(image))
                 inputs.append(np.asarray(image.resize(prediction_size, Image.Resampling.BICUBIC)))
-        poses, intrinsics, depth, confidence = predict_geometry(model, np.stack(inputs))
+        inputs = np.stack(inputs)
+        poses, intrinsics, depth, confidence = predict_geometry(model, inputs)
         if t == 0:
-            device = projection_device(projection) or "cpu"
-            print(f"VGGT grid {prediction_size}, projection: {device} ({projection})", flush=True)
-            cameras = camera_path(poses, intrinsics, prediction_size, size, views_per_gap)
+            cameras = camera_path(poses, intrinsics, prediction_size, size, views_per_gap, subject_arc=subject_arc)
             anchors = [c for c in cameras if c["is_true_image"]]
-            targets = [c for c in cameras if not c["is_true_image"]]
-            if not wan:
-                for target in targets:
-                    target["file_path"] = f"projected/frame_{target['id']:05d}.png"
-        scale = depth_scale(anchors, poses)
-        clouds = [unproject(cam, rgb, z * scale, conf, device)
-                  for cam, rgb, z, conf in zip(anchors, images, depth, confidence, strict=True)]
+        depth = depth * depth_scale(anchors, poses)
+        trusted = np.stack([depth_trust(cam, z, conf)
+                            for cam, z, conf in zip(anchors, depth, confidence, strict=True)])
+        yield cameras, RigFrame(paths, images, inputs, depth, trusted)
+
+
+def project_scene(scene, files, views_per_gap, *, vggt_edge=518, projection="auto", virtual_supervision="consensus",
+                  matched_video=True, trajectory="linear"):
+    wan = virtual_supervision == "wan"
+    real_only = virtual_supervision == "real"
+    model = load_vggt()
+    with Image.open(next(iter(files.values()))[0]) as first:
+        size = first.size
+    prediction_size = tuple(max(1, round((vggt_edge // 14) * dim / max(size))) * 14 for dim in size)
+    frames = _aligned_frames(model, files, size, prediction_size, 0 if real_only else views_per_gap,
+                             trajectory == "arc150" and not real_only)
+    cameras, current = next(frames)
+    device = projection_device(projection) or "cpu"
+    print(f"VGGT grid {prediction_size}, projection: {device} ({projection})", flush=True)
+    anchors = [c for c in cameras if c["is_true_image"]]
+    targets = [c for c in cameras if not c["is_true_image"]]
+    if real_only:
+        for cam, path in zip(anchors, current.paths, strict=True):
+            cam["file_path"] = f"images/{path.name}"
+    elif not wan:
+        for target in targets:
+            target["file_path"] = f"projected/frame_{target['id']:05d}.png"
+
+    previous = None
+    count = 1 if real_only else len(next(iter(files.values())))
+    print(f"{len(anchors)} real + {len(targets)} virtual cameras, {len(targets) * count} virtual images", flush=True)
+    guidance = wan and matched_video
+    coverage_sum = np.zeros(len(targets))
+    for t in tqdm(range(count), desc="VGGT calibration" if real_only else "VGGT projections"):
+        following = next(frames)[1] if t + 1 < count else None
+        clouds, stationary = [], []
+        for i, cam in enumerate(anchors):
+            trusted = current.trusted[i]
+            if matched_video:
+                trusted, stable = temporal_trust(previous, current, following, i)
+                if guidance:
+                    stationary.append(np.asarray(Image.fromarray(stable).resize(size, Image.Resampling.NEAREST)))
+            clouds.append(_unproject(cam, current.images[i], current.depth[i], trusted, device, smooth=matched_video))
         if t == 0:
             cloud, rgb = (torch.cat([source[i][source[2]] for source in clouds]) for i in (0, 1))
             save_calibration(scene, cameras, cloud.cpu().numpy(), rgb.cpu().numpy())
             del cloud, rgb
+            if real_only:
+                return
         workspace = scene / "preprocess" / f"time_{t:04d}"
         (workspace / "projected").mkdir(parents=True, exist_ok=True)
+        if guidance:
+            stationary = np.stack(stationary).ravel()
+            (workspace / "guidance").mkdir(exist_ok=True)
         if t == 0 or wan:
             (workspace / "diffusion").mkdir(exist_ok=True)
-            for path, cam in zip(paths, anchors, strict=True):
+            for path, cam in zip(current.paths, anchors, strict=True):
                 shutil.copyfile(path, workspace / cam["file_path"])
-        for target in targets:
-            rgba = project_consensus(target, clouds)
+        for j, target in enumerate(targets):
+            result = project_consensus(target, clouds, sources=anchors if matched_video else None,
+                                       return_hints=guidance)
+            if guidance:
+                rgba, hints, support = result
+                path = workspace / "guidance" / Path(target["file_path"]).name
+                Image.fromarray(hints).save(path)
+                pixels = np.flatnonzero(support >= 0).astype(np.int32)
+                keys = support[pixels]
+                # Keep endpoint correspondences for their neighbors, not as candidates.
+                np.save(path.with_suffix(".npy"), np.stack((pixels, keys, stationary[keys])))
+            else:
+                rgba = result
             coverage = (rgba[..., 3] > 0).mean()
+            coverage_sum[j] += coverage
             if t == 0:
                 print(f"Virtual camera {target['id']}: {coverage:.1%} corroborated at time 0", flush=True)
             if wan and coverage < MIN_COVERAGE:
@@ -330,10 +488,11 @@ def project_scene(scene, files, views_per_gap, *, vggt_edge=518, projection="aut
                                  f"camera {target['id']}; check calibration and overlap")
             Image.fromarray(rgba).save(projection_path(scene, t, target))
         del clouds
+        previous, current = current, following
+    print(f"Mean corroborated area by virtual camera (%): {(100 * coverage_sum / count).round(2)}", flush=True)
 
 
-def read_projection(scene, t, camera):
-    path = projection_path(scene, t, camera)
+def _read_rgba(path, camera):
     with Image.open(path) as image:
         if image.mode != "RGBA" or image.size != (camera["width"], camera["height"]):
             raise ValueError(f"Invalid projected image or mask: {path}")
@@ -341,14 +500,27 @@ def read_projection(scene, t, camera):
     observed = rgba[..., 3] == 255
     if np.any((rgba[..., 3] != 0) & ~observed):
         raise ValueError(f"Expected a binary projection mask: {path}")
+    return rgba[..., :3], observed
+
+
+def read_projection(scene, t, camera, *, guidance=False):
+    path = projection_path(scene, t, camera)
+    rgb, observed = _read_rgba(path, camera)
     if observed.mean() < MIN_COVERAGE:
         raise ValueError(f"Insufficient observed pixels: {path}")
+    if guidance:
+        colors, hints = _read_rgba(path.parent.parent / "guidance" / path.name, camera)
+        if (observed & hints).any():
+            raise ValueError(f"Guidance overlaps real observations: {path}")
+        # Neutral VAE input elsewhere: don't spread texture across a depth edge.
+        seed = np.where(observed[..., None], rgb, np.where(hints[..., None], colors, 127))
+        return seed, observed, hints
     # Seed disocclusions from the same timestamp, not from a different time or view.
     nearest = distance_transform_edt(~observed, return_distances=False, return_indices=True)
-    return rgba[nearest[0], nearest[1], :3], observed
+    return rgb[nearest[0], nearest[1]], observed
 
 
-def refine_views(refine, scene, cameras, frames):
+def refine_views(refine, scene, cameras, frames, *, guidance=False):
     if frames < 2:
         raise ValueError("Wan refinement requires at least two synchronized frames")
     targets = [cam for cam in cameras if not cam["is_true_image"]]
@@ -359,14 +531,14 @@ def refine_views(refine, scene, cameras, frames):
         write_until = stop if stop == frames else stop - CLIP_OVERLAP // 2
         for cam in tqdm(targets, desc=f"Wan2.2 frames {start}-{stop - 1}"):
             # Re-read real projections in the overlap. Never feed completions back.
-            clip = [read_projection(scene, t, cam) for t in range(start, stop)]
-            rgb, observed = (np.stack(parts) for parts in zip(*clip))
+            clip = [read_projection(scene, t, cam, guidance=guidance) for t in range(start, stop)]
+            rgb, observed, *hints = (np.stack(parts) for parts in zip(*clip))
             del clip
             length, height, width = observed.shape
             pad = ((0, (1 - length) % 4), (0, -height % 32), (0, -width % 32))
             video = np.pad(rgb, (*pad, (0, 0)), mode="edge")
             mask = np.pad(observed, pad, mode="constant", constant_values=False)
-            result = refine(video, mask)
+            result = refine(video, mask, hints=np.pad(hints[0], pad)) if guidance else refine(video, mask)
             if not isinstance(result, np.ndarray) or result.shape != video.shape or result.dtype != np.uint8:
                 raise RuntimeError(f"Invalid Wan2.2 output at time {start}, camera {cam['id']}")
             for t in range(write_from, write_until):
@@ -378,9 +550,97 @@ def refine_views(refine, scene, cameras, frames):
         if stop == frames:
             break
         start, write_from = stop - CLIP_OVERLAP, write_until
+    if guidance:
+        verify_appearance(scene, targets, frames)
 
 
-def finish_scene(scene, files, frames, num_views, *, wan=False):
+@dataclass
+class TextureCandidates:
+    pixels: np.ndarray
+    keys: np.ndarray
+    colors: np.ndarray
+    anchors: np.ndarray
+    valid: np.ndarray
+    matched: np.ndarray
+    conflict: np.ndarray
+
+
+def _texture_candidates(scene, t, cam):
+    """Check final (post-seam) RGB against the real trajectory at this pose."""
+    folder = scene / "preprocess" / f"time_{t:04d}"
+    name = Path(cam["file_path"]).name
+    matches = Path("guidance", name).with_suffix(".npy")
+    pixels, keys, stationary = np.load(folder / matches, allow_pickle=False)
+    pixels, keys = pixels[stationary == 1], keys[stationary == 1]
+    if len(np.unique(keys)) != len(keys):
+        raise ValueError(f"Ambiguous source correspondences: {folder / matches}")
+    valid = np.ones(len(keys), dtype=bool)
+    colors = np.empty((len(keys), 3), dtype=np.int16)
+    reference = np.empty_like(colors)
+    if len(keys):
+        nearby = np.empty(cam["width"] * cam["height"], dtype=np.int32)
+        for dt in (0, -1, 1):
+            workspace = folder.parent / f"time_{t + dt:04d}"
+            generated, observed = _read_rgba(workspace / cam["file_path"], cam)
+            hint, supported = _read_rgba(workspace / "guidance" / name, cam)
+            valid &= minimum_filter(supported & ~observed, size=3, mode="constant").ravel()[pixels]
+            rgb = generated.reshape(-1, 3)[pixels].astype(np.int16)
+            anchor = hint.reshape(-1, 3)[pixels].astype(np.int16)
+            valid &= (np.abs(rgb - anchor) <= COLOR_TOLERANCE).all(1)
+            if dt == 0:
+                colors = rgb
+                reference = anchor
+            else:
+                # Similar RGB is not enough when an occlusion changes the source.
+                locations, sources, _ = np.load(workspace / matches, allow_pickle=False)
+                nearby.fill(-1)
+                nearby[locations] = sources
+                valid &= nearby[pixels] == keys
+                valid &= (np.abs(rgb - colors) <= STATIC_COLOR_TOLERANCE).all(1)
+                valid &= (np.abs(anchor - reference) <= STATIC_COLOR_TOLERANCE).all(1)
+    return TextureCandidates(pixels, keys, colors, reference, valid, np.zeros_like(valid), np.zeros_like(valid))
+
+
+def verify_appearance(scene, targets, frames):
+    """Stream neighboring poses; compare only z-tested matches of the same real point."""
+    candidates = accepted = 0
+    for t in tqdm(range(frames), desc="Checking Wan texture"):
+        folder = scene / "preprocess" / f"time_{t:04d}"
+        previous = None
+        for i, cam in enumerate(targets):
+            current = _texture_candidates(scene, t, cam)
+            candidates += len(current.pixels)
+            if previous is not None:
+                _, left, right = np.intersect1d(previous.keys, current.keys, assume_unique=True, return_indices=True)
+                agree = (np.abs(previous.colors[left] - current.colors[right]) <= STATIC_COLOR_TOLERANCE).all(1)
+                agree &= (np.abs(previous.anchors[left] - current.anchors[right]) <= COLOR_TOLERANCE).all(1)
+                agree &= previous.valid[left] & current.valid[right]
+                previous.matched[left] |= agree
+                current.matched[right] |= agree
+                previous.conflict[left] |= ~agree
+                current.conflict[right] |= ~agree
+                accepted += _save_appearance(previous, folder, targets[i - 1])
+            previous = current
+        accepted += _save_appearance(previous, folder, targets[-1])
+    total = sum(cam["height"] * cam["width"] for cam in targets) * frames
+    print(f"Wan appearance: {accepted:,} of {candidates:,} stable candidates admitted "
+          f"({accepted / total:.4%} of virtual pixels); remainder has no generated loss", flush=True)
+    if not accepted:
+        print("No Wan texture passed verification. Training will use only real and corroborated pixels.", flush=True)
+
+
+def _save_appearance(candidates, folder, cam):
+    path = appearance_path(folder / cam["file_path"])
+    mask = np.zeros((cam["height"], cam["width"]), dtype=np.uint8)
+    keep = candidates.valid & candidates.matched & ~candidates.conflict
+    mask.ravel()[candidates.pixels[keep]] = 255
+    path.parent.mkdir(exist_ok=True)
+    Image.fromarray(mask).save(path)
+    return np.count_nonzero(keep)
+
+
+def finish_scene(scene, files, frames, num_views, *, wan=False, real_only=False, matched_video=True):
+    warmup = 3000 if matched_video else 1000
     extend_anchor_to_all_timestamps(
         scene / ANCHOR_FILE, scene / TRANSFORMS_FILE, files, depth_folder=None,
         diffusion_dir="diffusion" if wan else "projected",
@@ -392,19 +652,22 @@ def finish_scene(scene, files, frames, num_views, *, wan=False):
         "ModelParams": {
             "source_path": str(scene), "model_path": str(scene / "model"),
             "transforms_file": TRANSFORMS_FILE, "ply_file": CLOUD_FILE,
-            "experiment_name": "wan22_5b" if wan else "consensus", "Ntime": frames, "frame_ratio": 0.1,
+            "experiment_name": "real" if real_only else "wan22_5b" if wan else "consensus",
+            "Ntime": frames, "frame_ratio": 0.1,
             "resolution": 1, "camera_downsample": 1, "eval": True, "dataloader": True,
             "loader_workers": 0, "rgb_cache_mib": 2304, "video_recovery": True,
             "consensus_views": True,
+            "matched_video": matched_video,
+            "wan_appearance": wan and matched_video,
         },
         "PipelineParams": {"eval_shfs_4d": True},
         "OptimizationParams": {
             "iterations": TRAIN_ITERATIONS, "densify_until_num_points": 600_000,
-            "lambda_lpips": 0.0, "lambda_depth": 0.0,
-            "lambda_pose": 1.0, "cam_optim_from_iter": 1000,
+            "lambda_lpips": 0.002 if wan and matched_video else 0.0, "lambda_depth": 0.0,
+            "lambda_pose": 1.0, "cam_optim_from_iter": warmup,
         },
         "ModelHiddenParams": {
-            "train_distortion": True, "distortion_optim_from_iter": 1000,
+            "train_distortion": not real_only, "distortion_optim_from_iter": warmup,
             "kplanes_config": {
                 "grid_dimensions": 2, "input_coordinate_dim": 5, "output_coordinate_dim": 16,
                 "resolution": [128, 128, 128, frames + 1, num_views],
@@ -426,6 +689,9 @@ def main():
     check_capture_size(capture, scene)
     geometry = geometry_options(capture, preparing=True)
     wan = geometry["virtual_supervision"] == "wan"
+    real_only = geometry["virtual_supervision"] == "real"
+    matched_video = "video_policy" in capture
+    views_per_gap = 0 if real_only else capture["views_per_gap"]
     if (capture.get("model") != WAN_REPO or capture.get("revision") != WAN_REVISION
             or capture.get("lora") != LORA_REPO or capture.get("lora_revision") != LORA_REVISION):
         raise ValueError(f"Expected a fresh Wan2.2 TI2V-5B + NonAR DMD LoRA capture: {scene / 'capture.json'}")
@@ -433,18 +699,18 @@ def main():
     files = {f"cam{i:02d}": [scene / f"images/cam{i:02d}_{t:04d}.png" for t in range(frames)]
              for i in range(len(capture["videos"]))}
     if args.stage == "project":
-        project_scene(scene, files, capture["views_per_gap"], **geometry)
+        project_scene(scene, files, views_per_gap, matched_video=matched_video, **geometry)
         finish_stage(scene, PROJECTED)
     else:
         cameras = json.loads((scene / ANCHOR_FILE).read_text())
         if (sum(c["is_true_image"] for c in cameras) != len(files)
-                or len(cameras) != (len(files) - 1) * (capture["views_per_gap"] + 1) + 1):
+                or len(cameras) != (len(files) - 1) * (views_per_gap + 1) + 1):
             raise ValueError("Camera path does not match the input views")
         if wan:
             from .wan import WanRefiner
 
-            refine_views(WanRefiner(), scene, cameras, frames)
-        finish_scene(scene, files, frames, len(cameras), wan=wan)
+            refine_views(WanRefiner(), scene, cameras, frames, guidance=matched_video)
+        finish_scene(scene, files, frames, len(cameras), wan=wan, real_only=real_only, matched_video=matched_video)
         finish_stage(scene, PREPARED)
 
 

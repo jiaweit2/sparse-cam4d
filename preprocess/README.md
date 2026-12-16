@@ -2,14 +2,27 @@
 
 **For your own videos, use the [one-command quick start](../README.md#train-from-videos-ubuntu-one-rtx-4090)**
 for a single scene or a folder of scenes.
-New scenes use per-timestamp VGGT projections in `views.py`. The alpha mask
-in `projected/` selects virtual pixels supported by at least two real cameras.
+The [matched PP02 recipe](../README.md#train-from-videos-ubuntu-one-rtx-4090)
+selects cameras 02–05 explicitly. Four-camera virtual jobs default to eight
+interpolations per gap. `SPARSECAM4D_CAMERA_PATH=arc150` requests a calibrated
+open arc bounded by 150°. `SPARSECAM4D_VIRTUAL_SUPERVISION=real` calibrates
+and initializes from the first real batch, without virtual views.
+
+Default scenes use per-timestamp VGGT projections in `views.py`. Static
+depth spikes lose confidence after scale alignment. Subpixel color footprints
+must pass visibility and depth checks. Alpha in `projected/` selects pixels
+supported by at least two real cameras. Training pairs each sampled virtual
+view with a simultaneous real one and scales sampling by observed area.
 The launcher downloads only VGGT weights for this mode. Set
 `SPARSECAM4D_VIRTUAL_SUPERVISION=wan` for experimental completion with Wan2.2
 5B and the four-step LoRA. All virtual cameras use the same 17-frame windows
 with five frames of overlap, reusing only real projections as context.
-Completed `diffusion/` targets keep the projection mask in alpha. Generated
-RGB is for inspection only and contributes no image or perceptual loss.
+`guidance/` contains single-camera RGB hints and sparse source-pixel matches
+with stationarity flags. Completed `diffusion/` targets keep the projection mask in alpha.
+Only generated texture passing temporal, geometric and cross-pose checks in
+`appearance/` contributes weak masked RGB and LPIPS gradients to base color.
+All other generated pixels remain inspection-only. The projection digest
+covers guidance and matches; the prepared digest covers targets and appearance masks.
 Already prepared legacy Wan scenes keep their original training objective;
 use a fresh output directory for the [masked workflow](../README.md#experimental-novel-views).
 The [standalone downloader](../README.md#download-models-only-optional)

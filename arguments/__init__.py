@@ -63,6 +63,8 @@ class ModelParams(ParamGroup):
         self.rgb_cache_mib = 0
         self.video_recovery = False
         self.consensus_views = False
+        self.matched_video = False
+        self.wan_appearance = False
 
         self.lpips_spatial = True
         self.lpips_net = "alex"

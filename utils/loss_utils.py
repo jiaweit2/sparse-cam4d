@@ -47,6 +47,14 @@ def generated_rgb_losses(image, target, mask, perceptual, weight, cache, view):
         rgb = l1_loss(image, target, mask=mask)
     return rgb, weight * distance.sum() / pixels
 
+
+def wan_texture_loss(image, target, mask, perceptual, weight):
+    """Mask before feature extraction, so unseen neighbors cannot affect admitted pixels."""
+    prediction = torch.where(mask.bool(), image, .5)
+    reference = torch.where(mask.bool(), target, .5)
+    distance = perceptual(prediction[None], reference[None], normalize=True, mask=mask)
+    return .002 * (prediction - reference).abs().mean() + weight * distance.mean()
+
 def gaussian(window_size, sigma):
     gauss = torch.Tensor([exp(-(x - window_size // 2) ** 2 / float(2 * sigma ** 2)) for x in range(window_size)])
     return gauss / gauss.sum()

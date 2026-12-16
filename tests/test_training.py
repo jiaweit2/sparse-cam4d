@@ -19,12 +19,79 @@ import torch
 from arguments import ModelHiddenParams, ModelParams, OptimizationParams, PipelineParams
 from utils import data_utils
 from utils.data_utils import DeviceImageCache, SharedCameraDataset, storage_bytes, training_batches
-from utils.loss_utils import PerceptualLoss, generated_rgb_losses, l1_loss, queue_second_target, ssim
+from utils.loss_utils import PerceptualLoss, generated_rgb_losses, l1_loss, queue_second_target, ssim, wan_texture_loss
 from utils.video_training import (TrainingPhase, adjust_training_memory, pending_adam_bytes, restore_video_optimizer,
                                   retire_video_state, training_memory_plan, training_phase)
 
 
 class TrainingTests(unittest.TestCase):
+    def test_coverage_sampler_allocates_by_area_preserves_time_and_replays_offsets(self):
+        with TemporaryDirectory() as tmp:
+            cameras = []
+            for t in range(12):
+                for i, columns in enumerate((8, 8, 8, 8, 2, 0)):
+                    path = Path(tmp) / f"{t}_{i}.png"
+                    cameras.append(SimpleNamespace(image_path=path, meta_only=True, is_true_image=i < 3,
+                                                   resolution=(8, 4), camera_id=i, timestamp=t))
+                    if i >= 3:
+                        rgba = np.full((4, 8, 4), 255, dtype=np.uint8)
+                        rgba[:, columns:, 3] = 0
+                        Image.fromarray(rgba).save(path)
+            dataset = SharedCameraDataset(cameras, False, None, None, cache_activate=False, consensus=True)
+            coverage = [data_utils.reliable_area(dataset, view) for view in cameras]
+            self.assertEqual(coverage[:6], [1, 1, 1, 1, .25, 0])
+            Image.new("RGBA", (8, 4), (55, 0, 0, 127)).save(path)
+            with self.assertRaisesRegex(ValueError, "binary supervision"):
+                data_utils.reliable_area(dataset, cameras[-1])
+
+        def sampler(area):
+            return data_utils.EpochAwareStratifiedSampler(
+                dataset, [not c.is_true_image for c in cameras], [c.timestamp for c in cameras],
+                [c.camera_id for c in cameras], coverage=area)
+
+        weighted = sampler(coverage)
+        counts = np.zeros(6, dtype=int)
+        for epoch in range(60):
+            weighted.set_epoch(epoch)
+            order = list(weighted)
+            self.assertEqual(len(order), 72)
+            self.assertEqual(sum(i % 6 >= 3 for i in order), 15)
+            self.assertEqual({cameras[i].timestamp for i in order if cameras[i].is_true_image}, set(range(12)))
+            for a, b in zip(order[::2], order[1::2]):
+                self.assertTrue(cameras[a].is_true_image)
+                if not cameras[b].is_true_image:
+                    self.assertEqual(cameras[a].timestamp, cameras[b].timestamp)
+            counts += np.bincount(np.array(order) % 6, minlength=6)
+            resumed = sampler(coverage)
+            resumed.set_epoch(epoch, 26)
+            self.assertEqual(list(resumed), order[26:])
+        self.assertEqual(counts[5], 0)
+        self.assertGreater(counts[3], 3 * counts[4])
+        self.assertGreater(counts[4], 0)
+        for area, expected in ((None, 36), ([1.] * 72, 36), ([1., 1., 1., 0., 0., 0.] * 12, 0)):
+            draws = list(sampler(area))
+            self.assertEqual(len(draws), 72)
+            self.assertEqual(sum(i % 6 >= 3 for i in draws), expected)
+
+    def test_dense_arc_keeps_one_simultaneous_real_anchor_and_replays_sparse_epochs(self):
+        times = np.repeat(np.arange(114), 28)
+        views = np.tile(np.arange(28), 114)
+        pseudo = views >= 4
+        for fraction in (1., .45, .0001, 0.):
+            sampler = data_utils.EpochAwareStratifiedSampler(
+                times, pseudo, times, views, coverage=np.where(pseudo, fraction, 1.))
+            sampler.set_epoch(7)
+            order = np.array(list(sampler))
+            self.assertEqual(len(order), 3192)
+            self.assertLess(abs(pseudo[order].sum() - 1596 * fraction), 1)
+            self.assertFalse(pseudo[order[::2]].any())
+            self.assertEqual(len(set(times[order[~pseudo[order]]])), 114)
+            virtual = order[1::2][pseudo[order[1::2]]]
+            anchors = order[::2][pseudo[order[1::2]]]
+            np.testing.assert_array_equal(times[virtual], times[anchors])
+            sampler.set_epoch(7, 148)
+            np.testing.assert_array_equal(list(sampler), order[148:])
+
     def test_full_and_recomputed_distortion_match_original_encodings_and_gradients(self):
         with patch.dict(sys.modules, {"simple_knn._C": Mock()}):
             from scene.deformation import deform_network, poc_fre
@@ -409,6 +476,28 @@ class TrainingTests(unittest.TestCase):
             torch.testing.assert_close(torch.autograd.grad(sum(actual), image),
                                        torch.autograd.grad(sum(expected), image), rtol=0, atol=0)
 
+    def test_wan_texture_excludes_rejected_neighbors_before_alexnet(self):
+        model = lpips.LPIPS(net="alex", spatial=True, pnet_rand=True, verbose=False)
+        with patch.object(lpips, "LPIPS", return_value=model):
+            perceptual = PerceptualLoss(device="cpu", spatial=True).requires_grad_(False)
+        mask = torch.zeros(1, 64, 80)
+        mask[:, 16:48, 20:60] = 1
+        image = torch.rand(3, 64, 80, requires_grad=True)
+        target = torch.rand_like(image)
+        results = []
+        for fill in (0., 1.):
+            prediction = image.detach().clone()
+            reference = target.clone()
+            prediction[:, mask[0] == 0] = fill
+            reference[:, mask[0] == 0] = 1 - fill
+            prediction.requires_grad_()
+            loss = wan_texture_loss(prediction, reference, mask, perceptual, .002)
+            grad, = torch.autograd.grad(loss, prediction)
+            self.assertFalse(grad[:, mask[0] == 0].any())
+            self.assertTrue(grad[:, mask[0] == 1].any())
+            results.append((loss, grad))
+        torch.testing.assert_close(*results, atol=0, rtol=0)
+
     def test_lpips_skips_only_frozen_target_trunk_and_preserves_mask_and_gradients(self):
         # Real 0.1.4 spatial LPIPS with an offline, randomly initialized AlexNet trunk.
         model = lpips.LPIPS(net="alex", spatial=True, pnet_rand=True, verbose=False)
@@ -531,7 +620,7 @@ class TrainingTests(unittest.TestCase):
     def test_training_phases_preserve_full_cloud_and_release_growth_reserve(self):
         opt = SimpleNamespace(lambda_pose=1, cam_optim_from_iter=1000, cam_optim_until_iter=7000,
                               densify_until_iter=15000, densify_until_num_points=600000)
-        hyper = SimpleNamespace(distortion_optim_from_iter=1000)
+        hyper = SimpleNamespace(distortion_optim_from_iter=1000, train_distortion=True)
         points, available, demand = 540_000, 19 * 1024**3, 64 * 1024**3
 
         def plan(step, count=points, **kwargs):

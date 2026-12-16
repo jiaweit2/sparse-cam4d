@@ -151,6 +151,17 @@ class WanTests(unittest.TestCase):
             torch.testing.assert_close(values[:, :, 0], reference[:, :, 0])
             torch.testing.assert_close(values[:, :, 1, :, :2], reference[:, :, 1, :, :2])
             self.assertFalse(torch.equal(values[:, :, 1, :, 2:], reference[:, :, 1, :, 2:]))
+        # Hold the noise and input fixed. A hint pulls toward, but never locks, the clean latent.
+        refine.generator.manual_seed(42)
+        with patch.object(refine.transformer, "forward", wraps=refine.transformer.forward) as guided:
+            refine(video, observed, hints=~observed)
+        baseline = forward.call_args_list[0].kwargs["hidden_states"].float()
+        guided_input = guided.call_args_list[0].kwargs["hidden_states"].float()
+        ratio = (guided_input - reference).norm() / (baseline - reference).norm()
+        self.assertAlmostEqual(ratio.item(), .75, delta=.02)
+        self.assertEqual(guided.call_args_list[0].kwargs["timestep"][0, 3].item(), 999)
+        with self.assertRaisesRegex(ValueError, "disjoint"):
+            refine(video, observed, hints=observed)
         with self.assertRaisesRegex(ValueError, "4k"):
             refine(video[:-1], observed[:-1])
         with self.assertRaisesRegex(ValueError, "multiples of 32"):

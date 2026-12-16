@@ -3,10 +3,12 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from itertools import islice
+import random
 
 import torch
 from torch.utils.data import Dataset, DataLoader
 from utils.general_utils import PILtoTorch
+from utils.video_options import appearance_path
 from PIL import Image
 import numpy as np
 from loguru import logger
@@ -68,13 +70,15 @@ def _read_ahead(dataset, view, cached, stream, budget):
 class DeviceImageCache:
     """One device's immutable RGB and loss targets, populated by normal training."""
 
-    def __init__(self, device, views, *, ssim=False, lpips=False, consensus=False, concurrent=False, prefetch=False):
+    def __init__(self, device, views, *, ssim=False, lpips=False, consensus=False, wan_appearance=False,
+                 concurrent=False, prefetch=False):
         unique = {(v.image_path, v.resolution): v.is_true_image for v in views if v.meta_only}
         self.rgb_demand = 0
         self.target_sizes = {}
         for (path, resolution), real in unique.items():
             w, h = resolution
-            self.rgb_demand += (4 if consensus and not real else 3) * w * h
+            channels = 3 if real or not consensus else 4 + int(wan_appearance)
+            self.rgb_demand += channels * w * h
             if real and ssim:
                 self.target_sizes["SSIM", path, resolution] = 2 * 3 * w * h * 4
             elif not real and lpips and not consensus:
@@ -217,7 +221,7 @@ class DeviceImageCache:
                 self.used += size
         if mask is None:
             image = image / self.divisor
-            if image.shape[0] == 4:
+            if image.shape[0] > 3:
                 return image[:3], view, image[3:]
             return image, view, self.opaque.expand(1, *image.shape[1:])
         return image, view, mask
@@ -225,8 +229,11 @@ class DeviceImageCache:
 
 class SharedCameraDataset(Dataset):
     def __init__(self, viewpoint_stack, white_background, shared_cache, cache_lock, target_time=[-1], cache_activate=True,
-                 rgb_cache_mib=0, consensus=False):
+                 rgb_cache_mib=0, consensus=False, wan_appearance=False):
         self.consensus = consensus
+        self.wan_appearance = wan_appearance
+        if wan_appearance and not consensus:
+            raise ValueError("Wan appearance requires separate observed and generated masks")
         self.cache_activate = cache_activate and not rgb_cache_mib
         self.rgb_cache = {} if rgb_cache_mib else None
         self.rgb_cache_free = rgb_cache_mib * 1024**2
@@ -312,7 +319,7 @@ class SharedCameraDataset(Dataset):
                 self.rgb_cache_free -= rgb.nbytes
         if compact:
             return rgb, None
-        if rgb.shape[0] == 4:
+        if rgb.shape[0] > 3:
             rgba = rgb / 255.0
             return rgba[:3], rgba[3:]
         return rgb / 255.0, torch.ones((1, *rgb.shape[1:]))
@@ -323,7 +330,17 @@ class SharedCameraDataset(Dataset):
                 # Alpha is a supervision mask, not transparency. Never composite or resample it.
                 if image_load.mode != "RGBA" or image_load.size != viewpoint_cam.resolution:
                     raise ValueError(f"Expected a full-resolution RGBA projection: {viewpoint_cam.image_path}")
-                return torch.from_numpy(np.array(image_load)).permute(2, 0, 1), None
+                rgba = np.array(image_load)
+                if self.wan_appearance:
+                    path = appearance_path(viewpoint_cam.image_path)
+                    with Image.open(path) as image:
+                        if image.mode != "L" or image.size != image_load.size:
+                            raise ValueError(f"Invalid appearance mask: {path}")
+                        texture = np.asarray(image)
+                    if np.any((texture != 0) & ((texture != 255) | (rgba[..., 3] != 0))):
+                        raise ValueError(f"Expected disjoint binary appearance mask: {path}")
+                    rgba = np.dstack((rgba, texture))
+                return torch.from_numpy(rgba).permute(2, 0, 1), None
             if (compact or self.rgb_cache is not None) and image_load.mode == "RGB" and "transparency" not in image_load.info:
                 if image_load.size != viewpoint_cam.resolution:
                     image_load = image_load.resize(viewpoint_cam.resolution)
@@ -409,6 +426,17 @@ def training_batches(loader, sampler, epoch, offset, steps, prefetch):
             loader.dataset.device_cache.copy_stream.synchronize()
 
 
+def reliable_area(dataset, view):
+    if view.is_true_image:
+        return 1.0
+    rgba, _ = dataset.decode_image(view, compact=True)
+    alpha = rgba[3].numpy()
+    count = np.count_nonzero(alpha == 255)
+    if count != np.count_nonzero(alpha):
+        raise ValueError(f"Expected a binary supervision mask: {view.image_path}")
+    return count / alpha.size
+
+
 def generate_dataloader(dataset, scene, gaussians, batch_size, train_target_time, test_target_time):
     training_dataset = scene.getTrainCameras(target_time=train_target_time)
     testing_dataset = scene.getTestCameras(target_time=test_target_time)
@@ -417,9 +445,10 @@ def generate_dataloader(dataset, scene, gaussians, batch_size, train_target_time
     logger.info(f"==> Testing target time = {testing_dataset.target_time}")
 
     if dataset.weighted_sample:
-        #* Real:Gen = 1:1 Random Sample Data Loading
-        logger.info("Real:Gen = 1:1 Random Sample Data Loading")
         viewpoint_stack = training_dataset.viewpoint_stack
+        coverage = None
+        if dataset.video_recovery and dataset.matched_video:
+            coverage = [reliable_area(training_dataset, view) for view in viewpoint_stack]
         sampler = EpochAwareStratifiedSampler(
             data_source = training_dataset,
             pseudo_mask = torch.tensor([not cam.is_true_image for cam in viewpoint_stack], dtype=torch.bool),
@@ -427,8 +456,10 @@ def generate_dataloader(dataset, scene, gaussians, batch_size, train_target_time
             view_ids = torch.tensor([cam.camera_id for cam in viewpoint_stack], dtype=torch.int),
             time_bin_size = 15*gaussians.min_timestep,
             repeat_real = True,
+            coverage=coverage,
         )
-        logger.info(f"Epoch Aware Stratified Sampler inited")
+        logger.info(f"Virtual sampling: {sampler.virtual_fraction:.1%} of {len(sampler)} draws per epoch "
+                    f"({'reliable area' if coverage is not None else 'legacy quota'})")
 
     else:
         sampler = None
@@ -443,10 +474,9 @@ def generate_dataloader(dataset, scene, gaussians, batch_size, train_target_time
 
     return training_dataset, testing_dataset, training_dataloader, sampler
 
-import random
 class EpochAwareStratifiedSampler(torch.utils.data.Sampler):
     def __init__(self, data_source, pseudo_mask, timestamps, view_ids,
-                 time_bin_size=15, repeat_real=True, seed=0):
+                 time_bin_size=15, repeat_real=True, seed=0, coverage=None):
         self.data_source = data_source
         self.pseudo_mask = torch.as_tensor(pseudo_mask, dtype=torch.bool)
         self.real_mask = ~self.pseudo_mask
@@ -459,6 +489,25 @@ class EpochAwareStratifiedSampler(torch.utils.data.Sampler):
 
         self.real_idxs = torch.where(self.real_mask)[0].tolist()
         self.pseudo_idxs = torch.where(self.pseudo_mask)[0].tolist()
+        self.coverage = None
+        self.virtual_fraction = 0.5 if self.pseudo_idxs else 0.0
+        if not self.real_idxs:
+            raise ValueError("Stratified training requires real camera samples")
+        if coverage is not None:
+            self.coverage = np.asarray(coverage, dtype=np.float64)
+            if (not repeat_real or self.coverage.shape != (len(data_source),)
+                    or not np.all((self.coverage >= 0) & (self.coverage <= 1))
+                    or not np.all(self.coverage[self.real_idxs] == 1)):
+                raise ValueError("Expected full real coverage and one virtual mask fraction per sample")
+            if self.pseudo_idxs:
+                self.virtual_fraction = 0.5 * self.coverage[self.pseudo_idxs].mean()
+                self.pseudo_idxs = [i for i in self.pseudo_idxs if self.coverage[i] > 0]
+            self.times = self.timestamps.tolist()
+            self.real_by_time = defaultdict(list)
+            for i in self.real_idxs:
+                self.real_by_time[self.times[i]].append(i)
+            if any(self.times[i] not in self.real_by_time for i in self.pseudo_idxs):
+                raise ValueError("Virtual training timestamp has no simultaneous real camera")
 
         self.pseudo_bins = defaultdict(list)
         for idx in self.pseudo_idxs:
@@ -481,6 +530,8 @@ class EpochAwareStratifiedSampler(torch.utils.data.Sampler):
         return self.pseudo_per_epoch * 2 if self.repeat_real else self.pseudo_per_epoch + len(self.real_idxs)
 
     def _stratified_sample(self, bins, total, rng):
+        if not total:
+            return []
         bin_keys = sorted(bins.keys())
         per_bin = max(1, total // len(bin_keys))
         sampled = []
@@ -495,15 +546,48 @@ class EpochAwareStratifiedSampler(torch.utils.data.Sampler):
             sampled.extend(rng.choices(sampled, k=total - len(sampled)))
         return sampled[:total]
 
+    def _sample_by_area(self, indices, total, rng):
+        if not total:
+            return []
+        # Systematic sampling spreads draws along time. Shuffle equal-time
+        # cameras first so that a fixed stride never favors one camera.
+        order = indices.copy()
+        rng.shuffle(order)
+        order.sort(key=self.times.__getitem__)
+        cumulative = np.cumsum(self.coverage[order])
+        positions = (np.arange(total) + rng.random()) * (cumulative[-1] / total)
+        return [order[i] for i in np.searchsorted(cumulative, positions, side="right")]
+
+    def _matched_pairs(self, rng):
+        # Stochastic rounding gives even very sparse support a chance across epochs.
+        virtual = int(len(self) * self.virtual_fraction + rng.random())
+        draws = self._sample_by_area(self.pseudo_idxs, virtual, rng)
+        if not draws:
+            real = self._sample_by_area(self.real_idxs, len(self), rng)
+            rng.shuffle(real)
+            return real
+        pairs = [(rng.choice(self.real_by_time[self.times[i]]), i) for i in draws]
+        remaining = len(self) - 2 * virtual
+        covered = {self.times[i] for i in draws}
+        missing = [t for t in self.real_by_time if t not in covered]
+        rng.shuffle(missing)
+        real = [rng.choice(self.real_by_time[t]) for t in missing[:remaining]]
+        real.extend(self._sample_by_area(self.real_idxs, remaining - len(real), rng))
+        rng.shuffle(real)
+        pairs.extend(zip(real[::2], real[1::2], strict=True))
+        rng.shuffle(pairs)
+        return [i for pair in pairs for i in pair]
+
     def __iter__(self):
         rng = random.Random(self.seed + self.epoch)
 
-        pseudo_sampled = self._stratified_sample(self.pseudo_bins, self.pseudo_per_epoch, rng)
+        if self.coverage is not None:
+            return iter(self._matched_pairs(rng)[self.offset:])
 
-        if self.repeat_real:
-            real_sampled = self._stratified_sample(self.real_bins, self.pseudo_per_epoch, rng)
-        else:
-            real_sampled = self.real_idxs
+        virtual = self.pseudo_per_epoch if self.pseudo_idxs else 0
+        pseudo_sampled = self._stratified_sample(self.pseudo_bins, virtual, rng)
+        real_sampled = (self._stratified_sample(self.real_bins, len(self) - virtual, rng)
+                        if self.repeat_real else self.real_idxs)
 
         full_batch = pseudo_sampled + real_sampled
         rng.shuffle(full_batch)

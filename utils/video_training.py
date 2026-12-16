@@ -28,7 +28,8 @@ def training_phase(step, points, opt, hyper):
     # The first distorted render precedes the first distortion weight update by one step.
     return TrainingPhase(
         opt.lambda_pose > 0 and opt.cam_optim_from_iter < step <= opt.cam_optim_until_iter,
-        step >= hyper.distortion_optim_from_iter and (opt.densify_until_iter < 0 or step < opt.densify_until_iter),
+        hyper.train_distortion and step >= hyper.distortion_optim_from_iter
+        and (opt.densify_until_iter < 0 or step < opt.densify_until_iter),
         densifying(step, points, opt, video=True),
     )
 
@@ -206,7 +207,8 @@ def set_trainable(step, gaussians, cameras, opt, hyper):
     pose = opt.lambda_pose > 0 and opt.cam_optim_from_iter < step <= opt.cam_optim_until_iter
     for camera in cameras.cameras.values():
         camera.requires_grad_(pose)
-    active = step > hyper.distortion_optim_from_iter and (opt.densify_until_iter < 0 or step < opt.densify_until_iter)
+    active = bool(gaussians._distortion_list) and step > hyper.distortion_optim_from_iter and (
+        opt.densify_until_iter < 0 or step < opt.densify_until_iter)
     for distortion in gaussians._distortion_list:
         distortion.requires_grad_(active)
         # The fixed normalization bounds are calibration, not a trainable grid.

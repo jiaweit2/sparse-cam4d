@@ -21,6 +21,7 @@ from preprocess import views
 from preprocess.utils.sfm_utils import store_ply_with_time
 from utils import checkpoints as saves
 from utils.data_utils import DeviceImageCache, EpochAwareStratifiedSampler
+from utils.video_options import appearance_path
 
 
 def cpu_torch():
@@ -388,7 +389,7 @@ class RecoveryTests(unittest.TestCase):
             image.putalpha(Image.fromarray(masks[t].numpy() * 255))
             image.save(path)
         views.refine_views(lambda video, mask: np.full_like(video, 255), self.root, cameras, 3)
-        views.finish_scene(self.root, files, 3, len(cameras), wan=True)
+        views.finish_scene(self.root, files, 3, len(cameras), wan=True, matched_video=False)
         saves.finish_stage(self.root, saves.PREPARED)
         cfg = OmegaConf.load(args.config)
         args.consensus_views = cfg.ModelParams.consensus_views
@@ -446,6 +447,106 @@ class RecoveryTests(unittest.TestCase):
         torch.testing.assert_close(saved[:11], original[:11], rtol=0, atol=0)
         torch.testing.assert_close(saved[11]["state"], original[11]["state"], rtol=0, atol=0)
         torch.testing.assert_close(saved[12:], original[12:], rtol=0, atol=0)
+
+    def test_matched_real_only_and_masked_share_initialization_and_replay(self):
+        train, _, args = self.cpu_trainer()
+        self.consensus_targets(args)
+        args.matched_video = True
+        args.densify_until_num_points = 3
+        transforms = self.root / args.transforms_file
+        initialize = train.initialize_gaussians
+        initial = []
+
+        def capture(model, scene, *rest):
+            initialize(model, scene, *rest)
+            check = scene.getTestCameras()
+            self.assertEqual(len(check), 2)
+            self.assertTrue(all(check[i][1].is_true_image and check[i][1].timestamp == 0 for i in range(2)))
+            initial.append((scene.cameras_extent, model._xyz.detach().clone(), model._t.detach().clone(),
+                            torch.get_rng_state()))
+
+        with (patch.object(train, "initialize_gaussians", capture), patch.object(saves, "MILESTONES", (2, 6)),
+              torch.random.fork_rng(devices=[])):
+            for real in (False, True):
+                if real:
+                    args.train_distortion = False
+                    transforms.write_text(json.dumps([r for r in json.loads(transforms.read_text()) if r["is_true_image"]]))
+                    saves.finish_stage(self.root, saves.PREPARED)
+                torch.random.default_generator.manual_seed(12)
+                for checkpoint in (None, self.model / "chkpnt2.pth"):
+                    train.training(args, args, args, [], [], checkpoint, True, -1, 4, [0, 1], 3, 1,
+                                   True, False, 2, [], [0, 2], [0], args)
+                    saved, _ = torch.load(self.model / "chkpnt6.pth", weights_only=True)
+                    if checkpoint is None:
+                        original = saved
+                    self.assertEqual(len(saved[-2]), 0 if real else 1)
+                    torch.testing.assert_close(saved[:11], original[:11], rtol=0, atol=0)
+                    torch.testing.assert_close(saved[11]["state"], original[11]["state"], rtol=0, atol=0)
+                    torch.testing.assert_close(saved[12:], original[12:], rtol=0, atol=0)
+        torch.testing.assert_close(initial[0], initial[1], rtol=0, atol=0)
+        train.PerceptualLoss.assert_not_called()
+
+    def test_accepted_wan_texture_only_changes_dc_gradients_and_replays(self):
+        train, _, args = self.cpu_trainer()
+        args.consensus_views = args.matched_video = args.wan_appearance = True
+        args.iterations, args.densify_until_num_points = 6, 3
+        args.lambda_lpips = .002
+        gradients = []
+        model = train.MixGaussianModel
+        setup = model.training_setup
+        lpips = train.PerceptualLoss.return_value
+
+        def perceptual(prediction, reference, *, normalize, mask):
+            self.assertTrue(normalize)
+            self.assertEqual(mask.count_nonzero(), 1)
+            for value in (prediction, reference):
+                self.assertTrue((value[..., ~mask[0].bool()] == .5).all())
+            # A spatial feature that would otherwise mix in rejected neighbors.
+            delta = torch.nn.functional.avg_pool2d(prediction - reference, 3, 1, 1)
+            return mask * delta.square().mean(1)
+
+        lpips.side_effect = perceptual
+
+        def record(self, *params, **kwargs):
+            setup(self, *params, **kwargs)
+            def before_step(optimizer, *unused):
+                gradients.append({group["name"]: [None if p.grad is None else p.grad.clone() for p in group["params"]]
+                                  for group in optimizer.param_groups})
+            self.optimizer.register_step_pre_hook(before_step)
+
+        def run(rejected, checkpoint=None, *, admit=True):
+            for t in range(3):
+                path = self.root / f"preprocess/time_{t:04d}/diffusion/frame_00002.png"
+                rgba = np.full((17, 19, 4), (50, 50, 50, 255), np.uint8)
+                rgba[6, 5:7] = [(58, 58, 58, 0), (rejected, rejected, rejected, 0)]
+                Image.fromarray(rgba).save(path)
+                accepted = Image.new("L", (19, 17))
+                if t == 1 and admit:
+                    accepted.putpixel((5, 6), 255)
+                appearance_path(path).parent.mkdir(exist_ok=True)
+                accepted.save(appearance_path(path))
+            saves.finish_stage(self.root, saves.PREPARED)
+            gradients.clear()
+            torch.random.default_generator.manual_seed(123)
+            train.training(args, args, args, [], [], checkpoint, True, -1, 4, [0, 1], 3, 1,
+                           True, False, 2, [], [0, 2], [0], args)
+            return list(gradients), torch.load(self.model / "chkpnt6.pth", weights_only=True)[0]
+
+        with (patch.object(model, "training_setup", record), patch.object(saves, "MILESTONES", (2, 6)),
+              torch.random.fork_rng(devices=[])):
+            original, final = run(0)
+            self.assertGreater(lpips.call_count, 0)
+            replay, restored = run(0, self.model / "chkpnt2.pth")
+            torch.testing.assert_close(replay, original[2:], atol=0, rtol=0)
+            torch.testing.assert_close(restored[:11], final[:11], atol=0, rtol=0)
+            rejected, _ = run(255)
+            torch.testing.assert_close(rejected, original, atol=0, rtol=0)
+            changed, _ = run(0, admit=False)
+        step = next(i for i, (a, b) in enumerate(zip(original, changed))
+                    if not torch.equal(a["f_dc"][0], b["f_dc"][0]))
+        self.assertGreaterEqual(step, args.distortion_optim_from_iter)
+        for group in original[step].keys() - {"f_dc"}:
+            torch.testing.assert_close(changed[step][group], original[step][group], atol=0, rtol=0)
 
     def test_native_resume_replays_updates_without_extra_renders_or_video(self):
         train, gaussian_renderer, args = self.cpu_trainer()

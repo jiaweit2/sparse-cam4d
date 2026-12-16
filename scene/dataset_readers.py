@@ -568,7 +568,8 @@ def readCamerasFromTransforms2(path, transformsfile, white_background, extension
     return cam_infos
 
 def readNerfSyntheticInfo2(path, white_background, eval, extension=".png", num_pts=100_000, time_duration=None, num_extra_pts=0, frame_ratio=1, dataloader=False, target_cam=[],
-                           transforms_file='cameras.json', ply_file="mast3r_dense_pts_merged.ply", scene_scale_ratio=1.0, camera_downsample=8):
+                           transforms_file='cameras.json', ply_file="mast3r_dense_pts_merged.ply", scene_scale_ratio=1.0, camera_downsample=8,
+                           real_reference=False):
     if isinstance(target_cam, Dict):
         target_cam_train = target_cam["train"]
         target_cam_test = target_cam["test"]
@@ -582,18 +583,27 @@ def readNerfSyntheticInfo2(path, white_background, eval, extension=".png", num_p
                                                 time_duration=time_duration, frame_ratio=frame_ratio, dataloader=dataloader, scene_scale_ratio=scene_scale_ratio,
                                                 target_cam=target_cam_train, camera_downsample=camera_downsample)
     assert len(train_cam_infos)
-    logger.info("Reading Test Transforms")
-    test_cam_infos = readCamerasFromTransforms2(path, transforms_file, white_background, extension,
-                                                time_duration=time_duration, frame_ratio=frame_ratio, dataloader=dataloader, scene_scale_ratio=scene_scale_ratio,
-                                                target_cam=target_cam_test, mode='test', camera_downsample=camera_downsample)
+    if real_reference:
+        # Keep spatial learning rates and density thresholds independent of the virtual rig.
+        real = [cam for cam in train_cam_infos if cam.is_true_image]
+        if not real:
+            raise ValueError("Matched video training requires real camera frames")
+        first_time = min(cam.timestamp for cam in real)
+        test_cam_infos = [cam for cam in real if cam.timestamp == first_time]
+    else:
+        logger.info("Reading Test Transforms")
+        test_cam_infos = readCamerasFromTransforms2(path, transforms_file, white_background, extension,
+                                                    time_duration=time_duration, frame_ratio=frame_ratio, dataloader=dataloader, scene_scale_ratio=scene_scale_ratio,
+                                                    target_cam=target_cam_test, mode='test', camera_downsample=camera_downsample)
 
     if not eval:
-        train_cam_infos.extend(test_cam_infos)
+        if not real_reference:
+            train_cam_infos.extend(test_cam_infos)
         test_cam_infos = []
 
     logger.info(f"{len(train_cam_infos)} Training views with {len(set([cam.timestamp for cam in train_cam_infos]))} timestamps, {len(test_cam_infos)} Test views loaded")
     logger.info(f"{len([c for c in train_cam_infos if c.depth is not None])} Training cameras with depth prior")
-    nerf_normalization = getNerfppNorm(train_cam_infos)
+    nerf_normalization = getNerfppNorm(real if real_reference else train_cam_infos)
 
     ply_path = os.path.join(path, ply_file)
     assert os.path.exists(ply_path)

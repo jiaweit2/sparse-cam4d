@@ -47,7 +47,8 @@ class Scene:
                                                         num_pts=num_pts, time_duration=time_duration, extension=args.extension,
                                                         num_extra_pts=args.num_extra_pts, frame_ratio=args.frame_ratio, dataloader=args.dataloader,
                                                         target_cam=target_cam, transforms_file=args.transforms_file, ply_file=args.ply_file,
-                                                        scene_scale_ratio=args.scene_scale_ratio, camera_downsample=args.camera_downsample)
+                                                        scene_scale_ratio=args.scene_scale_ratio, camera_downsample=args.camera_downsample,
+                                                        real_reference=args.video_recovery and args.matched_video)
         elif os.path.exists(os.path.join(args.source_path, "transforms_train.json")):
             logger.info("Found transforms_train.json file, assuming Blender data set!")
             scene_info = sceneLoadTypeCallbacks["Blender"](args.source_path, args.white_background, args.eval,
@@ -108,6 +109,7 @@ class Scene:
             shared_cache=self.shared_cache, cache_lock=self.cache_lock,
             target_time=self.target_time_train, cache_activate=self.cached_dataset,
             rgb_cache_mib=rgb_cache_mib, consensus=args.video_recovery and args.consensus_views,
+            wan_appearance=args.video_recovery and args.wan_appearance,
         )
         self.test_camera_dataset = SharedCameraDataset(
             self.test_cameras[1.0].copy(), self.white_background,
@@ -134,7 +136,8 @@ class Scene:
         return SharedCameraDataset(
             self.train_cameras[scale].copy(), self.white_background,
             shared_cache=self.shared_cache, cache_lock=self.cache_lock,
-            target_time=target_time, cache_activate=self.cached_dataset
+            target_time=target_time, cache_activate=self.cached_dataset,
+            consensus=self.train_camera_dataset.consensus, wan_appearance=self.train_camera_dataset.wan_appearance,
         )
 
     def getTestCameras(self, scale=1.0, target_time=None):

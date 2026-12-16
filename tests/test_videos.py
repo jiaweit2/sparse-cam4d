@@ -21,6 +21,7 @@ import download_models as models
 import run
 from preprocess import views, wan
 from utils.data_utils import DeviceImageCache, SharedCameraDataset
+from utils.video_options import appearance_path
 
 
 def record(path, camera, length=3, rate=6, size=(72, 128)):
@@ -255,6 +256,107 @@ class VideoTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "RGBA projection"):
             data.decode_image(view, True)
 
+    def test_real_launch_matches_consensus_calibration_and_resumes_without_virtual_files(self):
+        def prepare(mode, output):
+            args = ["run.py", str(self.videos), "--batch", "--output", str(output)]
+            scene = output / self.videos.name
+            with (patch.object(sys, "argv", args), patch.object(run, "ensure_python"),
+                  patch.object(run, "prepare_runtime") as runtime, patch.object(run, "train_scene") as train,
+                  patch.object(views, "load_vggt"), patch.object(views, "predict_geometry", side_effect=geometry) as predict,
+                  patch.object(wan, "WanRefiner") as wan_model, patch.dict(os.environ, SPARSECAM4D_PROJECTION="cpu")):
+                with patch.dict(os.environ, SPARSECAM4D_VIRTUAL_SUPERVISION=mode):
+                    run.main()
+                runtime.assert_called_once_with(training_only=False, wan=False, lpips=False)
+                for stage in ("project", "refine"):
+                    self.assertEqual(run.resume_scene(scene, {}), (stage, None))
+                    with patch.object(sys, "argv", ["views", stage, str(scene)]):
+                        views.main()
+                self.assertEqual(predict.call_count, 1 if mode == "real" else 3)
+                wan_model.assert_not_called()
+                args.append("--resume")
+                run.main()
+                train.assert_called_with(scene, "train", None)
+                runtime.assert_called_with(training_only=True, wan=False, lpips=False)
+                with (patch.dict(os.environ, SPARSECAM4D_VIRTUAL_SUPERVISION="wan"),
+                      self.assertRaisesRegex(SystemExit, f"conflicts with saved mode {mode}")):
+                    run.main()
+            self.assertEqual(json.loads((scene / "capture.json").read_text())["video_policy"], run.VIDEO_POLICY)
+            return (OmegaConf.load(scene / "train.yaml"), json.loads((scene / views.TRANSFORMS_FILE).read_text()),
+                    (scene / views.CLOUD_FILE).read_bytes())
+
+        with patch.object(views, "project_consensus", side_effect=AssertionError("projected virtual views")):
+            real, records, cloud = prepare("real", self.scene)
+        self.assertFalse(list(self.scene.rglob("frame_*.png")))
+        self.assertEqual(len(records), 9)
+        self.assertTrue(all(r["is_true_image"] for r in records))
+        self.assertFalse(real.ModelHiddenParams.train_distortion)
+        masked, mixed, reference = prepare("consensus", self.scene.parent / "masked")
+        self.assertEqual(records, [r for r in mixed if r["is_true_image"]])
+        self.assertEqual(cloud, reference)
+        self.assertTrue(real.ModelParams.matched_video and masked.ModelParams.matched_video)
+        self.assertEqual(real.OptimizationParams, masked.OptimizationParams)
+        for key in ("batch_size", "num_pts", "target_ts_train", "time_duration"):
+            self.assertEqual(real[key], masked[key])
+        for key in ("resolution", "Ntime", "frame_ratio", "camera_downsample"):
+            self.assertEqual(real.ModelParams[key], masked.ModelParams[key])
+
+    def test_four_camera_default_explicit_overrides_and_pre_policy_resume(self):
+        args = ["run.py", str(self.videos), "--output", str(self.scene)]
+        with (patch.object(sys, "argv", args), patch.object(run, "ensure_python"),
+              patch.object(run, "prepare_runtime") as runtime, patch.object(run, "train_scene") as train):
+            record(self.videos / "view 3.mp4", 3)
+            with patch.dict(os.environ, SPARSECAM4D_VIRTUAL_SUPERVISION="wan", SPARSECAM4D_CAMERA_PATH="arc150"):
+                run.main()
+            manifest = self.scene / "capture.json"
+            capture = json.loads(manifest.read_text())
+            self.assertEqual((capture["trajectory"], capture["views_per_gap"]), ("arc150", 8))
+            args.append("--resume")
+            run.main()
+            train.assert_called_with(self.scene, "project", None)
+            with (patch.dict(os.environ, SPARSECAM4D_CAMERA_PATH="linear"),
+                  self.assertRaisesRegex(SystemExit, "CAMERA_PATH conflicts")):
+                run.main()
+            del capture["trajectory"], capture["video_policy"]
+            capture.update(views_per_gap=1, wan_refinement="consensus-v1")
+            manifest.write_text(json.dumps(capture))
+            run.finish_stage(self.scene, run.EXTRACTED)
+            run.main()
+            runtime.assert_called_with(training_only=False, wan=True, lpips=False)
+            self.assertEqual(json.loads(manifest.read_text()), capture)
+            args.extend(["--views-per-gap", "2"])
+            with self.assertRaisesRegex(SystemExit, "settings changed"):
+                run.main()
+            args.remove("--resume")
+            args[3] = str(self.scene.parent / "override")
+            run.main()
+            self.assertEqual(json.loads((Path(args[3]) / "capture.json").read_text())["views_per_gap"], 2)
+            args[3] = str(self.scene.parent / "five")
+            record(self.videos / "view 4.mp4", 4)
+            with (patch.dict(os.environ, SPARSECAM4D_CAMERA_PATH="arc150"),
+                  self.assertRaisesRegex(SystemExit, "exactly four")):
+                run.main()
+
+    def test_calibrated_arc_profile_preserves_anchors_and_never_wraps(self):
+        yaw = np.array([0., 39., 64., 140.])
+        poses = np.tile(np.eye(4), (4, 1, 1))
+        poses[:, :3, :3] = Rotation.from_euler("y", yaw, degrees=True).as_matrix()
+        poses[:, :3, 3] = -3 * poses[:, :3, 2]
+        k = np.tile([[50., 0, 32], [0, 50., 16], [0, 0, 1]], (4, 1, 1))
+        cameras = views.camera_path(poses, k, (64, 32), (128, 64), 8, subject_arc=True)
+        self.assertEqual([c["id"] for c in cameras if c["is_true_image"]], [0, 9, 18, 27])
+        self.assertEqual(sum(not c["is_true_image"] for c in cameras) * 114, 2736)
+        generated = np.array([c["transform_matrix"] for c in cameras])
+        np.testing.assert_array_equal(generated[::9], poses)
+        np.testing.assert_allclose(np.linalg.norm(generated[:, :3, 3], axis=1), 3.)
+        azimuth = np.degrees(np.unwrap(np.arctan2(-generated[:, 0, 3], -generated[:, 2, 3])))
+        self.assertTrue((np.diff(azimuth) > 0).all())
+        np.testing.assert_allclose(azimuth[[0, -1]], [0, 140], atol=1e-6)
+        self.assertTrue(all(c["fx"] == 100 and c["cy"] == 32 for c in cameras))
+        poses[-1, :3, :3] = Rotation.from_euler("y", 160, degrees=True).as_matrix()
+        poses[-1, :3, 3] = -3 * poses[-1, :3, 2]
+        with self.assertRaises(ValueError):
+            views.camera_path(poses, k, (64, 32), (128, 64), 8, subject_arc=True)
+
     def test_720p_wrapper_to_native_trainer(self):
         self.check_720p_scene(518)
 
@@ -273,7 +375,7 @@ class VideoTests(unittest.TestCase):
         with av.open(str(self.videos / "view 0.mp4")) as source:
             first = np.asarray(next(source.decode(video=0)).to_image())
 
-        def complete(video, observed):
+        def complete(video, observed, *, hints):
             self.assertEqual(video.shape, (5, 736, 1280, 3))
             self.assertEqual(observed.shape, video.shape[:3])
             self.assertFalse(observed[:, 0].any())
@@ -281,6 +383,8 @@ class VideoTests(unittest.TestCase):
             self.assertTrue((video[:, 720:] == video[:, 719:720]).all())
             self.assertFalse(observed[:, 720:].any())
             self.assertFalse(observed[2:].any())
+            self.assertTrue(hints[:2].any())
+            self.assertFalse(hints[:, 720:].any() or hints[2:].any() or (hints & observed).any())
             return np.full_like(video, 255)  # Must never replace trusted RGB.
 
         stages = []
@@ -295,6 +399,14 @@ class VideoTests(unittest.TestCase):
             self.assertEqual(cmd[1:3], ["-m", "preprocess.views"])
             stages.append(cmd[3])
             self.assertEqual(run.resume_scene(self.scene, {}), (cmd[3], None))
+            if cmd[3] == "refine":
+                guidance = self.scene / "preprocess/time_0001/guidance/frame_00001.png"
+                for hint in (guidance, guidance.with_suffix(".npy")):
+                    original = hint.read_bytes()
+                    hint.write_bytes(b"changed")
+                    with self.assertRaisesRegex(ValueError, "corrupt scene"):
+                        run.resume_scene(self.scene, {})
+                    hint.write_bytes(original)
             with patch.object(sys, "argv", [str(arg) for arg in cmd[2:]]):
                 views.main()
 
@@ -312,12 +424,12 @@ class VideoTests(unittest.TestCase):
         self.assertEqual(capture["vggt_edge"], edge)
         self.assertEqual(capture["projection"], "cuda" if edge == 672 else "auto")
         self.assertEqual(stages, ["project", "refine", "train"])
-        prepare.assert_called_once_with(training_only=False, wan=True, lpips=False)
+        prepare.assert_called_once_with(training_only=False, wan=True, lpips=True)
         with (patch.object(sys, "argv", [*args, "--resume"]), patch.object(run, "ensure_python"),
               patch.object(run, "prepare_runtime") as prepare, patch.object(run, "train_scene") as train):
             run.main()
             train.assert_called_once_with(self.scene, "train", None)
-            prepare.assert_called_once_with(training_only=True, wan=False, lpips=False)
+            prepare.assert_called_once_with(training_only=True, wan=False, lpips=True)
         load.assert_called_once_with()
         self.assertEqual(predict.call_count, 2)
         for t, call in enumerate(predict.call_args_list):
@@ -335,7 +447,8 @@ class VideoTests(unittest.TestCase):
         self.assertEqual((cfg.batch_size, cfg.ModelParams.resolution), (2, 1))
         self.assertTrue(cfg.ModelParams.video_recovery)
         self.assertTrue(cfg.ModelParams.consensus_views)
-        self.assertEqual(cfg.OptimizationParams.lambda_lpips, 0)
+        self.assertTrue(cfg.ModelParams.wan_appearance)
+        self.assertGreater(cfg.OptimizationParams.lambda_lpips, 0)
         self.assertTrue(cfg.ModelHiddenParams.train_distortion)
         self.assertEqual(cfg.ModelParams.Ntime, 2)
         self.assertEqual(cfg.target_ts_train, [0, 1])
@@ -378,6 +491,8 @@ class VideoTests(unittest.TestCase):
                         np.testing.assert_array_equal(rgba[719, 32:96, :3], mean)
                     self.assertTrue((rgba[0, :, 3] == 0).all())
                     observed = rgba[..., 3] == 255
+                    with Image.open(diffusion.parent / "appearance" / Path(c["file_path"]).name) as mask:
+                        self.assertFalse(np.asarray(mask).any())  # no bracketed timestamp
                     np.testing.assert_array_equal(completed[..., 3], rgba[..., 3])
                     np.testing.assert_array_equal(completed[observed], rgba[observed])
                     self.assertTrue((completed[~observed, :3] == 255).all())
@@ -391,20 +506,29 @@ class VideoTests(unittest.TestCase):
         cfg.ModelParams.data_device = "cpu"
         cameras = cameraList_from_camInfos(infos, 1, cfg.ModelParams)
         data = SharedCameraDataset(cameras, False, None, None, cache_activate=False, rgb_cache_mib=1,
-                                   consensus=cfg.ModelParams.consensus_views)
+                                   consensus=cfg.ModelParams.consensus_views, wan_appearance=cfg.ModelParams.wan_appearance)
         self.assertEqual(len(data), 10)
         for idx in (0, -1):
             rgb, cam, mask = data[idx]
             self.assertEqual(cam.is_true_image, idx == 0)
             self.assertEqual(rgb.shape, (3, 720, 1280))
-            self.assertEqual(mask.shape, (1, 720, 1280))
+            self.assertEqual(mask.shape, (1 if cam.is_true_image else 2, 720, 1280))
             if cam.is_true_image:
                 self.assertTrue(mask.all())
             else:
                 with Image.open(cam.image_path) as image:
                     target = np.array(image)
                 np.testing.assert_array_equal(mask[0].numpy(), target[..., 3] == 255)
+                self.assertFalse(mask[1].any())
                 self.assertTrue((rgb[:, target[..., 3] == 0] == 1).all())
+                appearance = appearance_path(cam.image_path)
+                original = appearance.read_bytes()
+                Image.fromarray(target[..., 3]).save(appearance)
+                with self.assertRaisesRegex(ValueError, "corrupt scene"):
+                    run.resume_scene(self.scene, capture)
+                with self.assertRaisesRegex(ValueError, "disjoint"):
+                    data.decode_image(cam, True)
+                appearance.write_bytes(original)
                 target[0, 0, 3] = 255
                 Image.fromarray(target).save(cam.image_path)
         with self.assertRaisesRegex(ValueError, "corrupt scene"):
@@ -451,7 +575,8 @@ class VideoTests(unittest.TestCase):
             run.main()
             train.assert_called_with(self.scene, "project", None)
             self.assertEqual(views.geometry_options(json.loads(original)),
-                             {"virtual_supervision": "consensus", "projection": "cpu", "vggt_edge": 672})
+                             {"virtual_supervision": "consensus", "projection": "cpu", "vggt_edge": 672,
+                              "trajectory": "linear"})
             prepare.reset_mock()
             with (patch.dict(os.environ, SPARSECAM4D_VIRTUAL_SUPERVISION="wan"),
                   self.assertRaisesRegex(SystemExit, "VIRTUAL_SUPERVISION conflicts")):
@@ -471,12 +596,13 @@ class VideoTests(unittest.TestCase):
             # A pre-options 720p scene must keep its exact original checkpoint digest.
             manifest = self.scene / "capture.json"
             capture = json.loads(manifest.read_text())
-            del capture["projection"], capture["vggt_edge"], capture["virtual_supervision"]
+            for key in ("projection", "vggt_edge", "virtual_supervision", "video_policy", "trajectory"):
+                del capture[key]
             manifest.write_text(json.dumps(capture))
             original = manifest.read_bytes()
             run.finish_stage(self.scene, run.EXTRACTED)
             self.assertEqual(views.geometry_options(capture),
-                             {"virtual_supervision": "wan", "projection": "cpu", "vggt_edge": 518})
+                             {"virtual_supervision": "wan", "projection": "cpu", "vggt_edge": 518, "trajectory": "linear"})
             args.append("--resume")
             with (patch.dict(os.environ, SPARSECAM4D_VIRTUAL_SUPERVISION="consensus"),
                   self.assertRaisesRegex(SystemExit, "VIRTUAL_SUPERVISION conflicts")):
@@ -587,6 +713,79 @@ class ProjectionTests(unittest.TestCase):
     def test_consensus_blends_distinct_sources_and_respects_occlusion_and_disagreement(self):
         self.check_consensus("cpu")
 
+    def test_subpixel_reprojection_on_two_textured_planes(self):
+        y, x = np.indices((24, 96))
+        camera = dict(width=96, height=24, fx=64, fy=64, cx=48, cy=12, transform_matrix=np.eye(4).tolist())
+
+        def image(shift):
+            # Ray-trace the near half-plane at Z=2 and exposed background at Z=4.
+            near = x + shift < 47.75
+            u = x + np.where(near, shift, shift / 2)
+            rgb = np.stack((100 + 70 * np.sin(.4 * u + .1 * y), 128 + 84 * np.cos(.25 * u - .3 * y),
+                            np.where(near, 20, 245)), axis=-1)
+            return rgb.round().astype(np.uint8), np.where(near, 2., 4.)
+
+        sources, clouds = [], []
+        for i, shift in enumerate((-2.65, 3.28)):
+            pose = np.eye(4)
+            pose[0, 3] = shift * 2 / camera["fx"]
+            source = dict(camera, id=i, transform_matrix=pose.tolist())
+            rgb, depth = image(shift)
+            sources.append(source)
+            clouds.append(views.unproject(source, rgb, depth, np.ones_like(depth), "cpu"))
+        truth, _ = image(0)
+        rounded = views.project_consensus(camera, clouds)
+        refined, hints, support = views.project_consensus(camera, clouds, chunk=101, sources=sources, return_hints=True)
+        np.testing.assert_array_equal(support >= 0, hints[..., 3].ravel() > 0)
+        common = (rounded[..., 3] > 0) & (refined[..., 3] > 0)
+        self.assertGreater(common.mean(), .9)
+        old_error, new_error = (np.abs(im[common, :3].astype(float) - truth[common]).mean()
+                                for im in (rounded, refined))
+        self.assertLess(new_error, old_error / 4)
+        self.assertLess(new_error, .5)
+        self.assertFalse((refined[..., 3] & hints[..., 3]).any())
+        self.assertTrue(hints[..., 3].any())
+        for im in (refined, hints):
+            visible = im[..., 3] > 0
+            np.testing.assert_array_equal(im[visible, 2], truth[visible, 2])
+        reverse = views.project_consensus(camera, clouds[::-1], sources=sources[::-1])
+        np.testing.assert_array_equal(reverse, refined)
+
+    def test_rejected_footprints_conflicts_and_foregrounds_are_not_wan_hints(self):
+        camera = dict(width=8, height=1, id=0, fx=1, fy=1, cx=0, cy=0, transform_matrix=np.eye(4).tolist())
+        rgb = np.full((1, 8, 3), 80, dtype=np.uint8)
+        z = np.ones((1, 8))
+        other = rgb.copy()
+        other[:, 1] = 200
+        depth = z.copy()
+        depth[:, 2:5] = [2., .5, np.nan]
+        confidence = np.ones_like(z)
+        confidence[:, 3] = 0
+        clouds = [views.unproject(camera, rgb, z, np.ones_like(z), "cpu"),
+                  views.unproject(camera, other, depth, confidence, "cpu")]
+        rgba, hints, _ = views.project_consensus(camera, clouds, sources=[camera, camera], return_hints=True)
+        np.testing.assert_array_equal(rgba[0, :, 3], [255, 0, 0, 0, 0, 255, 255, 255])
+        np.testing.assert_array_equal(hints[0, :, 3], [0, 0, 0, 0, 255, 0, 0, 0])
+        # A fractional footprint straddling the depth edge must not mix colors.
+        pose = np.eye(4)
+        pose[0, 3] = .25
+        target = dict(camera, transform_matrix=pose.tolist())
+        rgba, hints, _ = views.project_consensus(target, clouds[1:], sources=[camera], return_hints=True)
+        self.assertFalse(rgba.any())
+        self.assertFalse(hints[0, 1:5].any())
+        self.assertEqual(hints[0, 5, 3], 255)
+
+    def test_depth_upsampling_interpolates_only_in_reliable_surface_interiors(self):
+        camera = dict(width=16, height=2, fx=1, fy=1, cx=0, cy=0, transform_matrix=np.eye(4).tolist())
+        depth = np.array([[1, 1.005, 1.01, 1.015, 2, 2.01, 2.02, 2.03]], np.float32)
+        trusted = np.ones_like(depth, dtype=bool)
+        trusted[0, 6] = False
+        points, _, valid = views._unproject(camera, np.zeros((2, 16, 3), np.uint8), depth, trusted, "cpu", smooth=True)
+        z = points[:16, 2].numpy()
+        self.assertAlmostEqual(z[2], 1.00375, places=6)
+        np.testing.assert_array_equal(z[6:14], np.repeat(depth[0, 3:7], 2))
+        self.assertFalse(valid[12:14].any())
+
     def test_mapped_vggt_load_keeps_generated_buffers_and_only_required_heads(self):
         class TinyVGGT(torch.nn.Module):
             def __init__(self):
@@ -685,6 +884,41 @@ class ProjectionTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "baseline ratios"):
             views.depth_scale(anchors, poses)
 
+    def test_temporal_veto_uses_aligned_depth_and_only_current_rgb(self):
+        def predict(model, rgb):
+            poses, k, depth, confidence = geometry(model, rgb)
+            t = int(rgb[0, 0, 0, 1])
+            scale = (1, 3, 2)[t]
+            poses[:, 0, 3] *= scale
+            if t == 1:
+                depth[:, :, 8:48] *= 1.5
+                confidence[:, :, 38:46] = 0
+            if t == 2:
+                depth[:, :, 28:36] *= 1.5
+            return poses, k, depth * scale, confidence
+
+        with (tempfile.TemporaryDirectory() as tmp, patch.object(views, "load_vggt"),
+              patch.object(views, "predict_geometry", side_effect=predict)):
+            scene = Path(tmp)
+            files = {i: [scene / f"{i}_{t}.png" for t in range(3)] for i in range(3)}
+            for paths in files.values():
+                for t, path in enumerate(paths):
+                    rgb = np.full((28, 56, 3), (10, t, 30), dtype=np.uint8)
+                    if t == 1:
+                        rgb[:, 18:26, 0] = 200
+                    Image.fromarray(rgb).save(path)
+            views.project_scene(scene, files, 1, projection="cpu", vggt_edge=56)
+            for t in range(3):
+                with Image.open(scene / f"preprocess/time_{t:04d}/projected/frame_00001.png") as image:
+                    if t == 1:
+                        self.assertEqual(image.getpixel((12, 20)), (0, 0, 0, 0))  # isolated depth spike
+                        self.assertEqual(image.getpixel((21, 20)), (200, t, 30, 255))  # motion
+                        self.assertEqual(image.getpixel((31, 20)), (10, t, 30, 255))  # changed surface
+                        self.assertEqual(image.getpixel((41, 20)), (0, 0, 0, 0))  # low confidence
+                    else:
+                        self.assertEqual(image.getpixel((12, 20)), (10, t, 30, 255))
+                        self.assertEqual(image.getpixel((21, 20)), (10, t, 30, 255))
+
     def test_motion_uses_fresh_depth_but_not_a_new_rig(self):
         def predict(model, rgb):
             poses, k, depth, confidence = geometry(model, rgb)
@@ -725,6 +959,118 @@ class ProjectionTests(unittest.TestCase):
                 Image.new("RGB", (32, 16), (i * 80, 0, 0)).save(paths[0])
             with self.assertRaisesRegex(ValueError, "Insufficient corroborated coverage .*time 0, camera 1"):
                 views.project_scene(scene, files, 1, projection="cpu", virtual_supervision="wan")
+
+    def test_wan_open_arc_propagates_all_poses_and_original_times(self):
+        # Inward-looking cameras on a sphere, viewing the opposite interior wall.
+        width, height = 112, 56
+        poses = np.tile(np.eye(4), (4, 1, 1))
+        poses[:, :3, :3] = Rotation.from_euler("y", [0, 39, 64, 140], degrees=True).as_matrix()
+        poses[:, :3, 3] = -3 * poses[:, :3, 2]
+        k = np.tile([[90., 0, 56], [0, 90., 28], [0, 0, 1]], (4, 1, 1))
+        y, x = np.indices((height, width))
+        depth = np.tile(6 / (1 + ((x - 56) ** 2 + (y - 28) ** 2) / 90**2), (4, 1, 1))
+        with (tempfile.TemporaryDirectory() as tmp, patch.object(views, "load_vggt"),
+              patch.object(views, "predict_geometry", return_value=(poses, k, depth, np.ones_like(depth)))):
+            scene = Path(tmp).resolve()
+            files = {i: [scene / f"{i}_{t}.png" for t in range(3)] for i in range(4)}
+            for paths in files.values():
+                for t, path in enumerate(paths):
+                    Image.new("RGB", (width, height), (100 + t, 110, 120)).save(path)
+            views.project_scene(scene, files, 8, vggt_edge=112, projection="cpu",
+                                virtual_supervision="wan", trajectory="arc150")
+            cameras = json.loads((scene / views.ANCHOR_FILE).read_text())
+
+            def complete(video, observed, *, hints):
+                for t in range(3):
+                    self.assertTrue((video[t, ..., 0][observed[t] | hints[t]] == 100 + t).all())
+                self.assertFalse(observed[3:].any() or hints[3:].any())
+                return video + 8
+
+            views.refine_views(complete, scene, cameras, 3, guidance=True)
+            views.finish_scene(scene, files, 3, len(cameras), wan=True)
+            records = json.loads((scene / views.TRANSFORMS_FILE).read_text())
+            self.assertEqual(len(records), 28 * 3)
+            for t in range(3):
+                group = [r for r in records if r["time"] == t / 3]
+                np.testing.assert_array_equal([r["transform_matrix"] for r in group[:4]], poses)
+                self.assertEqual(len({r["time_pseudo"] for r in group[4:]}), 24)
+                admitted = 0
+                for record in group[4:]:
+                    path = scene / record["file_path"]
+                    with Image.open(path) as image, Image.open(appearance_path(path)) as mask:
+                        accepted = np.asarray(mask) > 0
+                        admitted += accepted.sum()
+                        self.assertTrue((np.asarray(image)[accepted] == [108 + t, 118, 128, 0]).all())
+                self.assertEqual(admitted > 0, t == 1)
+
+    def test_final_wan_appearance_needs_stable_real_geometry_time_and_neighbor_pose(self):
+        def predict(model, rgb):
+            poses, k, depth, confidence = geometry(model, rgb)
+            poses[:, 0, 3] = np.arange(3) * .35
+            return poses, k, depth, confidence
+
+        with (tempfile.TemporaryDirectory() as tmp, patch.object(views, "load_vggt"),
+              patch.object(views, "predict_geometry", side_effect=predict)):
+            scene = Path(tmp).resolve()
+            files = {i: [scene / f"{i}_{t}.png" for t in range(5)] for i in range(3)}
+            for paths in files.values():
+                for path in paths:
+                    Image.new("RGB", (112, 56), (100, 110, 120)).save(path)
+            views.project_scene(scene, files, 3, vggt_edge=112, projection="cpu", virtual_supervision="wan")
+            cameras = json.loads((scene / views.ANCHOR_FILE).read_text())
+            targets = [c for c in cameras if not c["is_true_image"]]
+            def complete(video, observed, *, hints):
+                self.assertTrue((video[:5, :56, :112][~(observed | hints)[:5, :56, :112]] == 127).all())
+                return video + 8
+            views.refine_views(complete, scene, cameras, 5, guidance=True)
+            folder = scene / "preprocess/time_0002"
+            frame = folder / targets[0]["file_path"]
+            mask = appearance_path(frame)
+            with Image.open(frame) as generated, Image.open(mask) as accepted:
+                self.assertEqual(generated.getpixel((10, 40)), (108, 118, 128, 0))
+                self.assertEqual(accepted.getpixel((10, 40)), 255)
+                self.assertFalse((np.asarray(generated)[..., 3] & np.asarray(accepted)).any())
+                self.assertFalse(np.asarray(accepted)[:7].any())
+            for t in (0, 4):
+                with Image.open(appearance_path(scene / f"preprocess/time_{t:04d}" / targets[0]["file_path"])) as edge:
+                    self.assertFalse(np.asarray(edge).any())
+            # The same 3D point lands at different coordinates in the two poses.
+            a, b = [np.load((folder / "guidance" / Path(c["file_path"]).name).with_suffix(".npy"))
+                    for c in targets[:2]]
+            key = a[1, a[0] == 40 * 112 + 10].item()
+            other = b[0, b[1] == key].item()
+            self.assertNotEqual(other, 40 * 112 + 10)
+            for kind in ("flicker", "view", "real motion", "hallucination", "conflicting hints"):
+                changes = []
+                for t in ((1,) if kind in ("flicker", "real motion") else (1, 2, 3)):
+                    neighbor = kind in ("view", "conflicting hints")
+                    path = scene / f"preprocess/time_{t:04d}" / targets[int(neighbor)]["file_path"]
+                    if kind in ("real motion", "conflicting hints"):
+                        path = path.parent.parent / "guidance" / path.name
+                    changes.append((path, path.read_bytes()))
+                    with Image.open(path) as image:
+                        xy = (other % 112, other // 112) if neighbor else (10, 40)
+                        color = {"hallucination": 240, "conflicting hints": 130}.get(kind, 85)
+                        image.putpixel(xy, (color, 118, 128, image.getpixel(xy)[3]))
+                        image.save(path)
+                views.verify_appearance(scene, targets, 5)
+                with Image.open(mask) as accepted:
+                    self.assertEqual(accepted.getpixel((10, 40)), 0, kind)
+                for path, original in changes:
+                    path.write_bytes(original)
+            # A same-color occluder can pass both RGB checks, but changes the source point.
+            path = scene / "preprocess/time_0001/guidance" / Path(frame.name).with_suffix(".npy")
+            matches = np.load(path)
+            index = np.flatnonzero(matches[1] == key).item()
+            matches[1, [index, index + 1]] = matches[1, [index + 1, index]]
+            np.save(path, matches)
+            views.verify_appearance(scene, targets, 5)
+            with Image.open(mask) as accepted:
+                self.assertEqual(accepted.getpixel((10, 40)), 0)
+            matches[1, index] = key
+            np.save(path, matches)
+            with self.assertRaisesRegex(ValueError, "Ambiguous source"):
+                views.verify_appearance(scene, targets, 5)
 
     def test_wan_windows_share_real_time_and_never_promote_fills_or_padding(self):
         targets = [dict(width=37, height=16, is_true_image=0, file_path=f"diffusion/frame_{i:05d}.png", id=i)
