@@ -15,7 +15,7 @@ from torch.utils.cpp_extension import CUDA_HOME
 from tests import test_recovery
 from utils import checkpoints
 from utils.data_utils import EpochAwareStratifiedSampler
-from utils.dual_training import DualTraining, require_dual_t4
+from utils.dual_training import DualTraining, check_smoke_texture, require_dual_t4
 from utils.video_options import ENHANCED, VIDEO_POLICY, WAN_REFINEMENTS, appearance_path
 
 
@@ -152,7 +152,7 @@ class PairedTrainingTests(unittest.TestCase):
         self.run_scene()
         torch.testing.assert_close(rendered, expected)
 
-    def test_smoke_forces_a_measured_pair_and_publishes_only_after_real_updates(self):
+    def prepare_smoke(self, *, moving=True, static=True):
         args = self.args
         self.fixture.consensus_targets(args)
         args.matched_video = args.wan_appearance = args.wan_enhanced = True
@@ -161,29 +161,51 @@ class PairedTrainingTests(unittest.TestCase):
         args.densify_until_iter = 15_000
         perceptual = self.train.PerceptualLoss.return_value
         perceptual.side_effect = lambda a, b, *, normalize, mask: (a - b).square().mean(1) * mask
-        for image in self.fixture.root.glob("preprocess/*/diffusion/frame_00002.png"):
+        for t in range(3):
+            image = self.fixture.root / f"preprocess/time_{t:04d}/diffusion/frame_00002.png"
             path = appearance_path(image)
             path.parent.mkdir(exist_ok=True)
             with Image.open(image) as rgba:
                 rgba.putpixel((0, 0), (25, 40, 30, 0))
                 rgba.save(image)
             mask = Image.new("LA", (19, 17))
-            mask.putpixel((0, 0), (0, 148))
+            if t == 0 and moving:
+                mask.putpixel((0, 0), (0, 148))
+            if t == 1:
+                # More moving support, but no simultaneous measured coverage.
+                mask.paste((0, 255), (0, 0, 19, 17))
+            if t == 2 and static:
+                mask.putpixel((0, 0), (185, 0))
             mask.save(path)
         self.capture(ENHANCED, smoke=True)
         checkpoints.finish_stage(self.fixture.root, checkpoints.PREPARED)
-        digest = (self.fixture.root / checkpoints.PREPARED).read_text().strip()
-        self.enterContext(patch.object(EpochAwareStratifiedSampler, "__iter__",
-                                       lambda s: iter(s.real_idxs[:2] * 4)))
+
+        def pairs(sampler):
+            # Step two is already mixed, but its high-coverage partner has no moving confidence.
+            v = max(sampler.pseudo_idxs, key=sampler.coverage.__getitem__)
+            return iter(sampler.real_idxs[:2] + [sampler.real_by_time[sampler.times[v]][0], v]
+                        + sampler.real_idxs[:2] * 2)
+
+        self.enterContext(patch.object(EpochAwareStratifiedSampler, "__iter__", pairs))
         self.enterContext(patch.object(checkpoints, "MILESTONES", (2, 4)))
-        receipt = self.fixture.model / "smoke.json"
+        return self.fixture.model / "smoke.json"
+
+    def test_smoke_prefers_moving_and_publishes_only_after_real_updates(self):
+        import run
+        receipt = self.prepare_smoke()
+        digest = (self.fixture.root / checkpoints.PREPARED).read_text().strip()
         with patch.object(self.train, "enhanced_texture_loss", wraps=self.train.enhanced_texture_loss) as texture:
             self.run_scene()
             texture.assert_called_once()
-            perceptual.assert_called_once()
+            self.train.PerceptualLoss.return_value.assert_called_once()
             self.assertTrue(texture.call_args.args[2][0].any())
-        self.assertEqual(json.loads(receipt.read_text()),
-                         {"steps": 4, "scene": digest, "peak_bytes": [10, 11], "finite": True})
+        result = json.loads(receipt.read_text())
+        wan = result.pop("wan")
+        self.assertGreater(wan.pop("generated_dc_nonzero"), 0)
+        self.assertEqual(wan, {"measured_pixels": 1, "static_pixels": 0, "moving_pixels": 1})
+        self.assertEqual(result, {"steps": 4, "scene": digest, "peak_bytes": [10, 11], "finite": True})
+        with patch.object(run.subprocess, "run"):
+            run.train_scene(self.fixture.root, "train", smoke=True)
         self.assertFalse(list(self.fixture.model.glob("*.pth")))
         with patch.object(torch.optim.Adam, "step", return_value=None), self.assertRaisesRegex(RuntimeError, "Adam"):
             self.run_scene()
@@ -192,6 +214,53 @@ class PairedTrainingTests(unittest.TestCase):
             with self.assertRaisesRegex(FloatingPointError, "non-finite"):
                 self.run_scene()
         self.assertFalse(receipt.exists())
+
+    def test_smoke_selects_admitted_static_when_no_measured_view_has_motion(self):
+        receipt = self.prepare_smoke(moving=False)
+        with patch.object(EpochAwareStratifiedSampler, "__iter__", lambda s: iter(s.real_idxs[:2] * 4)):
+            self.run_scene()
+        wan = json.loads(receipt.read_text())["wan"]
+        self.assertEqual((wan["measured_pixels"], wan["static_pixels"], wan["moving_pixels"]), (322, 1, 0))
+        self.assertGreater(wan["generated_dc_nonzero"], 0)
+
+    def test_smoke_rejects_measured_only_even_when_an_unmeasured_view_has_motion(self):
+        receipt = self.prepare_smoke(moving=False, static=False)
+        with self.assertRaisesRegex(ValueError, "no admitted Wan appearance"):
+            self.run_scene()
+        self.assertFalse(receipt.exists())
+
+    def test_smoke_rejects_measured_only_gradient_despite_admitted_mask(self):
+        receipt = self.prepare_smoke()
+        enhanced = self.train.enhanced_texture_loss
+
+        def measured_only(image, target, masks, *args):
+            observed = masks.clone()
+            observed[1:] = 0
+            return enhanced(image, target, observed, *args)
+
+        with (patch.object(self.train, "enhanced_texture_loss", measured_only),
+              self.assertRaisesRegex(RuntimeError, "admitted Wan pixels produced no DC gradient")):
+            self.run_scene()
+        self.assertFalse(receipt.exists())
+
+    def test_smoke_checks_generated_gradient_at_dc_not_just_at_pixels_or_in_history(self):
+        dc = torch.tensor(2., requires_grad=True)
+        dc.grad = torch.tensor(7.)
+        masks = torch.tensor([[[1., 0.]], [[0., 0.]], [[0., .4]]])
+        image = torch.stack((dc, dc * 0)).view(1, 1, 2)
+        texture = image.sum()
+        self.assertTrue(torch.autograd.grad(texture, dc, retain_graph=True)[0].item())
+        with self.assertRaisesRegex(RuntimeError, "no DC gradient"):
+            check_smoke_texture(texture, image, masks, dc)
+        image = torch.stack((dc, (dc - 2).sqrt())).view(1, 1, 2)
+        with self.assertRaisesRegex(FloatingPointError, "non-finite"):
+            check_smoke_texture(image.sum(), image, masks, dc)
+        image = torch.stack((dc, 3 * dc)).view(1, 1, 2)
+        texture = image.sum()
+        self.assertEqual(check_smoke_texture(texture, image, masks, dc)["generated_dc_nonzero"], 1)
+        self.assertEqual(dc.grad.item(), 7.)
+        texture.backward()
+        self.assertEqual(dc.grad.item(), 11.)
 
 
 class DeviceTests(unittest.TestCase):

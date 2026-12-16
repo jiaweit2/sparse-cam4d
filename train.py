@@ -19,7 +19,7 @@ from pathlib import Path
 from time import perf_counter
 import torch
 from torch import nn
-from utils.dual_training import (DualTraining, ViewResult, check_smoke_gradients, check_smoke_update,
+from utils.dual_training import (DualTraining, ViewResult, check_smoke_gradients, check_smoke_texture, check_smoke_update,
                                  real_view_stats, require_dual_t4, smoke_pair, write_smoke_receipt)
 from utils.video_options import ENHANCED, geometry_options, gpu_profile, training_options
 
@@ -169,6 +169,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 raise ValueError("Smoke training requires fresh 17-frame Wan Enhanced, four steps and one warmup step")
             (Path(dataset.model_path) / "smoke.json").unlink(missing_ok=True)
             smoke_updates = 0
+            smoke_wan = None
     options = training_options() if dataset.video_recovery else {}
     if dataset.video_recovery:
         if gaussian_dim != 4 or not dataset.weighted_sample or dataset.loader_workers or pipe.env_map_res:
@@ -313,7 +314,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     with worker as pool, training_batches(training_dataloader, sampler, epoch, offset, max(0, opt.iterations + 1 - first_iter),
                                           options.get("prefetch", False), peer_cache=peer_cache) as batches:
         for batch_data in batches:
-            if smoke and iteration == 2 and batch_data[1][1].is_true_image:
+            if smoke and iteration == 2:
                 batch_data[:] = smoke_pair(sampler, training_dataset, (cache, peer_cache))
             if iteration in switches:
                 set_trainable(iteration, gaussians, training_differentiable_cams, opt, hyper)
@@ -343,7 +344,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             shared_tv = None
 
             def backward_sample(batch_idx, sample, gaussians, cameras, background):
-                nonlocal shared_tv, frozen_tv
+                nonlocal shared_tv, frozen_tv, smoke_wan
                 device_cache = peer_cache if dual and batch_idx else cache
                 local_zero = peer_zero if dual and batch_idx else zero
                 #! Load Data
@@ -389,6 +390,9 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                         if dataset.wan_enhanced:
                             texture = enhanced_texture_loss(image, gt_image, alpha_mask, perceptual_loss,
                                                             opt.lambda_lpips, 1.0 - opt.lambda_dssim)
+                            if smoke and iteration == 2:
+                                smoke_wan = check_smoke_texture(texture / batch_size, image, alpha_mask,
+                                                                gaussians._features_dc)
                         else:
                             texture = wan_texture_loss(image, gt_image, alpha_mask[1:], perceptual_loss, opt.lambda_lpips)
                         # Use the STDF render, but never let generated RGB update
@@ -678,7 +682,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     if tb_writer:
         tb_writer.close()
     if smoke:
-        write_smoke_receipt(dataset.model_path, scene_id, dual, smoke_updates)
+        write_smoke_receipt(dataset.model_path, scene_id, dual, smoke_updates, smoke_wan)
 
 def prepare_output_and_logger(args):
     if not args.model_path:

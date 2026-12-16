@@ -9,8 +9,10 @@ from typing import NamedTuple
 
 import torch
 from loguru import logger
+from PIL import Image
 
 from utils import checkpoints
+from utils.video_options import appearance_path
 
 
 POINTS = ("_xyz", "_opacity", "_scaling", "_rotation", "_t", "_scaling_t", "_rotation_r")
@@ -231,10 +233,38 @@ def _check_finite(values, what):
 def smoke_pair(sampler, dataset, caches):
     if not sampler.pseudo_idxs:
         raise ValueError("Smoke training requires a virtual view with measured coverage")
-    partner = max(sampler.pseudo_idxs, key=sampler.coverage.__getitem__)
+
+    def support(i):
+        # The matched sampler already excluded unmeasured views and validated
+        # the disjoint LA masks. Scan only those masks, not all the RGB targets.
+        with Image.open(appearance_path(dataset.viewpoint_stack[i].image_path)) as mask:
+            static, moving = mask.split()
+            return sum(moving.histogram()[1:]), sum(static.histogram()[1:]), sampler.coverage[i], i
+
+    moving, static, _, partner = max(map(support, sampler.pseudo_idxs))
+    if not moving and not static:
+        raise ValueError("Smoke training: no admitted Wan appearance pixels on any measured virtual view")
     anchor = sampler.real_by_time[sampler.times[partner]][0]
     return [cache.sample(dataset, dataset.viewpoint_stack[i])
             for cache, i in zip(caches, (anchor, partner), strict=True)]
+
+
+def check_smoke_texture(texture, image, masks, dc):
+    measured, static, moving = (masks > 0).sum(dim=(1, 2)).tolist()
+    if not measured or not (static or moving):
+        raise RuntimeError("Smoke training requires both measured and admitted Wan pixels on the virtual view")
+    # Enhanced also boosts measured pixels. Pass only the generated part of the
+    # actual texture derivative through the renderer, without reading or writing .grad.
+    image_grad, = torch.autograd.grad(texture, image, retain_graph=True)
+    admitted = (masks[1:] > 0).any(dim=0)
+    generated = image_grad.masked_fill(~admitted, 0)
+    dc_grad, = torch.autograd.grad(image, dc, grad_outputs=generated, retain_graph=True)
+    _check_finite([texture, generated, dc_grad], "generated Wan texture loss or gradients")
+    nonzero = dc_grad.count_nonzero().item()
+    if not nonzero:
+        raise RuntimeError("Smoke training: admitted Wan pixels produced no DC gradient")
+    return {"measured_pixels": measured, "static_pixels": static, "moving_pixels": moving,
+            "generated_dc_nonzero": nonzero}
 
 
 @torch.no_grad()
@@ -254,12 +284,15 @@ def check_smoke_update(model, previous):
                   "Adam moments")
 
 
-def write_smoke_receipt(path, scene_id, dual, updates):
+def write_smoke_receipt(path, scene_id, dual, updates, wan):
     from preprocess.runtime import SMOKE_STEPS
 
     if (updates != SMOKE_STEPS - 1 or not dual.virtual[1]
             or any(a + b != SMOKE_STEPS for a, b in zip(dual.real, dual.virtual, strict=True))
             or not all(peak > 0 for peak in dual.peak_bytes)):
         raise RuntimeError("Smoke training did not finish four paired renders and three optimizer updates")
+    if wan is None:
+        raise RuntimeError("Smoke training did not verify a generated Wan DC contribution")
     with checkpoints.atomic_output(Path(path) / "smoke.json") as tmp:
-        tmp.write_text(json.dumps({"steps": SMOKE_STEPS, "scene": scene_id, "peak_bytes": dual.peak_bytes, "finite": True}))
+        tmp.write_text(json.dumps({"steps": SMOKE_STEPS, "scene": scene_id, "peak_bytes": dual.peak_bytes,
+                                   "finite": True, "wan": wan}))
