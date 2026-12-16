@@ -239,7 +239,7 @@ def queue_second_target(batch, cache, perceptual_loss):
         # Initialize the shared window on the main stream before recording the dependency.
         window = _ssim_window(11, 3, image.device, image.dtype)
         cache.queue_target("SSIM", view, image, lambda: _ssim_target(image, window, 11, 3))
-    elif perceptual_loss.fixed_alex(image[None], cache, view):
+    elif perceptual_loss is not None and perceptual_loss.fixed_alex(image[None], cache, view):
         cache.queue_target("LPIPS", view, image, lambda: perceptual_loss._features(image[None]))
 
 

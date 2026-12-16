@@ -7,18 +7,20 @@
 > **Zhejiang University**, **Inspatio Research**
 > **CVPR 2026**
 
-This fork of [SparseCam4D](https://github.com/inspatio/sparse-cam4d) projects
-synchronized footage into virtual cameras and uses
+This fork of [SparseCam4D](https://github.com/inspatio/sparse-cam4d) trains on
+the full real images. New runs use virtual pixels only where at least two
+real cameras agree on the visible surface and its color. The original
 [Wan2.2 TI2V-5B](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B-Diffusers)
-with the [Perflow-Shuai NonAR DMD four-step LoRA](https://huggingface.co/Perflow-Shuai/Wan2.2-5B-NonAR-DMD-4Step-LoRA-r64-iter1600/tree/3e23ff0e949cec32c3dce7213fc55e182c9f142c)
-to complete missing regions. The adapter is required, not an optional preset.
-It trains **one native 4D Gaussian scene per recording folder** with SparseCam4D's
+completion path with the [Perflow-Shuai NonAR DMD four-step LoRA](https://huggingface.co/Perflow-Shuai/Wan2.2-5B-NonAR-DMD-4Step-LoRA-r64-iter1600/tree/3e23ff0e949cec32c3dce7213fc55e182c9f142c)
+is [opt-in](#experimental-novel-views). Both modes train **one native 4D
+Gaussian scene per recording folder** with SparseCam4D's
 distortion fields, not separate splats per frame.
 
 ## Download models only (optional)
 
-Save [download_models.py](download_models.py) from this revision on Ubuntu
-and run this **in the folder containing that one file**:
+**Skip this step for the default consensus mode.** The launcher automatically
+fetches only VGGT (5.03 GB). To prefetch the **entire Wan preset**, save
+[download_models.py](download_models.py) on Ubuntu and run it in that folder:
 
 ```bash
 python3 download_models.py
@@ -38,12 +40,12 @@ before **both** commands. Rerun the same command after an interruption:
 it resumes `.part` files where supported and verifies SHA-256 before reuse.
 If verification fails, move the indicated file aside and rerun. A complete
 model cache needs no model downloads, though training still needs the code,
-dependencies and toolkit. This fork's `main` uses Wan2.2 TI2V-5B and the four-step LoRA.
+dependencies and toolkit.
 
 ## Train from videos (Ubuntu, one RTX 4090)
 
 New runs use **1280×720 for 16:9 footage and 30,000 training iterations**.
-Real frames, projected views, Wan completions and 4DGS training targets use
+Real frames, projected views, optional Wan completions and 4DGS training targets use
 the same resolution. Other aspect ratios fit inside 1280×720 without cropping
 or stretching. Use originals at 720p or higher for detail: enlarging a
 lower-resolution recording cannot recover what the camera did not capture.
@@ -94,26 +96,29 @@ a fresh results parent, append a second path, e.g. `bash launch.sh ~/4DGS ~/new-
 ### Geometry and training options
 
 The usual command enables **automatic CUDA projection and next-batch
-read-ahead**. To try the higher-detail geometry grid and both experimental
-training options on a **new** scene:
+read-ahead**. To try the higher-detail geometry grid and concurrent target
+computation on a **new** scene:
 
 ```bash
-SPARSECAM4D_VGGT_EDGE=672 SPARSECAM4D_CONCURRENT_VIEWS=1 SPARSECAM4D_COMPILE=1 \
+SPARSECAM4D_VGGT_EDGE=672 SPARSECAM4D_CONCURRENT_VIEWS=1 \
   bash launch.sh ~/4DGS ~/new-results
 ```
 
 | Variable | Default | Behavior |
 |---|---|---|
+| `SPARSECAM4D_VIRTUAL_SUPERVISION` | `consensus` | Use only corroborated pixels for virtual supervision. Set `wan` for the original completed RGB targets and perceptual loss. |
 | `SPARSECAM4D_PROJECTION` | `auto` | Back-project and depth-test on CUDA in bounded batches when at least 1 GiB is free after VGGT, otherwise use the CPU reference. Set `cpu` or `cuda` to force either path. VGGT and Wan still require CUDA. |
 | `SPARSECAM4D_VGGT_EDGE` | `518` | For 16:9 footage, `672` changes VGGT's grid from 518×294 to 672×378. It costs more memory and may improve depth detail; Wan and training still use 1280×720. |
 | `SPARSECAM4D_PREFETCH` | `1` | Decode misses in CPU threads and, when memory permits, upload the next batch from pinned RAM on a separate CUDA stream. Set `0` to load on demand. |
-| `SPARSECAM4D_CONCURRENT_VIEWS` | `0` | Set `1` to overlap the second view's uncached, frozen SSIM or AlexNet targets with the first view on a separate CUDA stream when memory permits. Native rendering, gradients and optimizer updates stay serial. |
-| `SPARSECAM4D_COMPILE` | `0` | Set `1` to compile the spatial AlexNet LPIPS loss head. The first use checks outputs and gradients against eager execution and logs a fallback if compilation or parity fails. |
+| `SPARSECAM4D_CONCURRENT_VIEWS` | `0` | Set `1` to overlap the second view's uncached, frozen SSIM or (Wan only) AlexNet targets with the first view on a separate CUDA stream when memory permits. Native rendering, gradients and optimizer updates stay serial. |
+| `SPARSECAM4D_COMPILE` | `0` | Wan mode only: set `1` to compile the spatial AlexNet LPIPS loss head. The first use checks outputs and gradients against eager execution and logs a fallback if compilation or parity fails. |
 
-`capture.json` records `vggt_edge` and `projection`. Leave both geometry
-overrides unset on `--resume` to reuse the recorded settings. Earlier 720p
-scenes without these fields keep 518 and CPU projection. Changing geometry
-requires a new results directory. You can change the three training switches
+`capture.json` records `virtual_supervision`, `vggt_edge` and `projection`.
+Leave these overrides unset on `--resume` to reuse each scene's settings.
+Earlier 720p scenes without `virtual_supervision` keep Wan; missing geometry
+fields mean 518 and CPU projection. Conflicting overrides stop the launcher.
+To switch an existing Wan scene to consensus, use a **fresh results directory**
+without `--resume`. You can change the three training switches
 on resume. Compilation adds startup cost; compare the logged steps/s and
 peak memory on your own hardware.
 
@@ -165,11 +170,13 @@ and a free 24 GB GPU with BF16 support. The launcher targets hosts with about
 image cache. **Peak RAM, VRAM and runtime have not been measured on a 4090.**
 Leave headroom for CUDA builds, model activations and Gaussian growth. Store
 models and results on disk, not a RAM-backed filesystem. Budget **at least
-80 GB free** for the environment, caches and about 41 GB of model files,
+45 GB free** for the environment, caches and about 5 GB of model files
+(80 GB with the full Wan preset),
 **plus space for all scenes' images, projections and checkpoints**.
 For example, 210 frames from five cameras with four virtual views at 720p
-represent about 4.87 GiB of uncompressed RGB training targets alone. PNG
-sizes vary with content, and disk also holds anchor copies and RGBA projections.
+represent about 5.59 GiB of uncompressed RGB and RGBA training targets
+(4.87 GiB for RGB-only Wan targets). PNG sizes vary with content. Wan mode
+keeps both projected RGBA and completed RGB images.
 
 The [launcher](launch.sh) uses apt as root or via sudo **only for missing** `git`, `python3`,
 `python3-venv`, `build-essential` and `ca-certificates`. It starts with
@@ -196,14 +203,33 @@ frames to match the shortest clip, or switch generators on failure.
 
 ### Experimental novel views
 
-**Wan is not camera-aware.** The projection, not a text prompt or a generated
-video trajectory, defines each view. VGGT estimates the fixed rig once and
+**Consensus (default for new runs).** VGGT estimates the fixed rig once and
 predicts depth from all real cameras **at each timestamp**. The wrapper aligns
 depth scale to the original baselines, unprojects the simultaneous RGB images,
 then projects into each interpolated camera with its own pose and intrinsics.
-A target-space z-buffer resolves occlusions. The alpha channel in
-`preprocess/time_*/projected/*.png` marks the nearest high-confidence samples
-that will be copied unchanged. A target with less than 20% coverage stops the run.
+Each camera contributes at most one frontmost sample per pixel. Even an
+untrusted foreground blocks farther surfaces. At least two trusted samples
+must lie within 2% of the nearest depth. If their spread exceeds 24 levels
+in any 8-bit color channel, the pixel is rejected. Otherwise the target is
+their mean RGB. Agreement cannot rule out shared depth or calibration errors.
+
+Alpha in `preprocess/time_*/projected/*.png` is a training mask. Real views
+keep full-frame L1 and SSIM. Virtual views use only 2% of the real L1
+coefficient, averaged over the **entire** image after masking. Sparse masks
+contribute proportionally less; empty masks give zero image loss. There is
+no virtual SSIM or LPIPS across holes. Progress shows `PSNR=-` for a virtual
+sample. This mode does not fill holes or download or run Wan, LoRA or AlexNet.
+
+**Original Wan mode.** To use the previous supervision on a fresh scene:
+
+```bash
+SPARSECAM4D_VIRTUAL_SUPERVISION=wan bash launch.sh ~/4DGS ~/4DGS-results-wan
+```
+
+Wan is not camera-aware: projection defines each view. In this mode the
+z-buffer keeps the nearest trusted colors. Coverage below 20% stops the run.
+Completed RGB views, including generated regions, receive the original
+virtual L1 and LPIPS losses.
 
 Only holes and low-confidence regions use the generated RGB. The wrapper
 seeds holes from nearby observed pixels in the same frame and encodes the
@@ -244,9 +270,9 @@ More frames also increase training memory and disk use.
    project's JIT rasterizer. Existing installs and downloads are reused.
    `.sparsecam4d/` holds the `wan22-5b-env` environment, toolkit and extension
    cache. Model files live separately in the [shared cache](#download-models-only-optional).
-2. Verify or fetch the pinned models with the same downloader. Record the
+2. Verify or fetch only the required pinned models. Record the
    [5B conversion](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B-Diffusers/tree/b8fff7315c768468a5333511427288870b2e9635)
-   and adapter revisions in `capture.json`. Memory-map VGGT, transfer only the
+   and adapter revisions in `capture.json` for the Wan option. Memory-map VGGT, transfer only the
    model parts needed for pose and depth, and build `vggt.ply` from the first
    synchronized images. Missing or incompatible assets stop the run.
 3. Scale VGGT intrinsics from its prediction grid to the fitted images,
@@ -265,9 +291,10 @@ More frames also increase training memory and disk use.
    To limit VRAM use at 720p, the decoder keeps attention full-frame and
    runs its final local layers in overlapping strips. It discards the extra
    context at each seam, without downscaling or blending the output.
-4. Write `capture.json`, `images/`, `preprocess/time_*/diffusion/`,
+4. Write `capture.json`, `images/`, `preprocess/time_*/projected/` (also
+   `diffusion/` for calibration copies and optional Wan targets),
    `sfm_transforms_extend.json` and `train.yaml` under the scene directory.
-   Run `train.py` with pose optimization and real/generated supervision.
+   Run `train.py` with pose optimization and real/virtual supervision.
    The trainer prioritizes the full Gaussian cloud. It adjusts GPU cache
    space as training phases and point counts change, using free VRAM,
    allocator usage, recent peaks and room for new Adam buffers and cloud
@@ -277,10 +304,10 @@ More frames also increase training memory and disk use.
    stay on the GPU. Both color parameter groups share one contiguous
    buffer, avoiding per-view assembly without changing their learning rates.
 
-   The trainer caches RGB
+   The trainer caches RGB and consensus mask
    bytes first to skip decoding and uploads. After warmup, spare VRAM
    can also hold fixed FP32 targets: SSIM means and variances for real
-   views and normalized AlexNet features for generated views. A hit skips
+   views and, in Wan mode only, normalized AlexNet features for generated views. A hit skips
    two SSIM convolutions or one LPIPS target pass. Predictions still use
    normal backpropagation. Caches fill on demand and restart empty on resume.
    Under pressure the trainer evicts loss targets before RGB, then can
@@ -307,7 +334,7 @@ More frames also increase training memory and disk use.
    The log reports steps/s, PyTorch peak allocated and reserved VRAM,
    cache usage, budget and demand, staged uploads and RGB, SSIM and LPIPS hits and misses
    over 50-step windows after warmup and periodically during training.
-   VGGT, Wan and training run in separate processes. This workflow skips
+   VGGT, optional Wan and training run in separate processes. This workflow skips
    RoMa and held-out benchmark evaluation.
    Training logs and optimized poses are under `model/log/` and `model/pose/`.
 

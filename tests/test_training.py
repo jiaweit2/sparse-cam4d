@@ -267,6 +267,8 @@ class TrainingTests(unittest.TestCase):
         batch = [(torch.rand(3, 15, 19), v, None) for v in views]
         with patch.object(torch.cuda, "Stream", side_effect=torch.cuda.OutOfMemoryError("pressure")) as stream:
             queue_second_target([batch[0], batch[0]], cache, None)
+            with patch.object(views[1], "is_true_image", False):
+                queue_second_target(batch, cache, None)  # Consensus has no perceptual model.
             stream.assert_not_called()
             queue_second_target(batch, cache, None)
             queue_second_target(batch, cache, None)

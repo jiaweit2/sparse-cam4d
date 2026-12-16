@@ -107,7 +107,7 @@ class Scene:
             self.train_cameras[1.0].copy(), self.white_background,
             shared_cache=self.shared_cache, cache_lock=self.cache_lock,
             target_time=self.target_time_train, cache_activate=self.cached_dataset,
-            rgb_cache_mib=rgb_cache_mib,
+            rgb_cache_mib=rgb_cache_mib, consensus=args.video_recovery and args.consensus_views,
         )
         self.test_camera_dataset = SharedCameraDataset(
             self.test_cameras[1.0].copy(), self.white_background,

@@ -347,6 +347,73 @@ class RecoveryTests(unittest.TestCase):
                 resumed.optimizer.step()
                 torch.testing.assert_close(resumed.get_features.cpu(), model.get_features)
 
+    def consensus_targets(self, args):
+        args.consensus_views, args.lambda_lpips = True, 0.
+        for t in range(3):
+            path = self.root / f"preprocess/time_{t:04d}/diffusion/frame_00002.png"
+            image = Image.new("RGBA", (19, 17), (255, 255, 255, 0))
+            if t == 0:
+                image.putpixel((5, 6), (0, 0, 0, 255))
+            elif t == 2:
+                image = Image.new("RGBA", image.size, (0, 0, 0, 255))
+            image.save(path)
+        saves.finish_stage(self.root, saves.PREPARED)
+
+    def test_consensus_gradients_are_weak_and_confined_to_supported_pixels(self):
+        train, _, args = self.cpu_trainer()
+        self.consensus_targets(args)
+        args.iterations, args.densify_until_iter = 2, 0
+        images = {}
+
+        def ordered(sampler):
+            a, b, c = sorted(sampler.pseudo_idxs, key=lambda i: sampler.timestamps[i])
+            return iter([sampler.real_idxs[0], a, b, c])
+
+        def render(view, *unused, **kwargs):
+            image = torch.full((3, 17, 19), .5, requires_grad=True)
+            images["real" if view.is_true_image else round(view.timestamp * .3)] = image
+            return dict(render=image, viewspace_points=None, visibility_filter=None, radii=None)
+
+        reference = torch.full((3, 17, 19), .5, requires_grad=True)
+        target = torch.tensor([30., 0., 50.])[:, None, None].expand_as(reference) / 255
+        real_loss = .8 * train.l1_loss(reference, target) + .2 * (1 - train.ssim(reference, target))
+        (real_loss / 2).backward()
+        weak = torch.full_like(reference, .02 * .8 / (2 * reference.numel()))
+        sparse = torch.zeros_like(reference)
+        sparse[:, 6, 5] = weak[:, 6, 5]
+        with (patch.object(EpochAwareStratifiedSampler, "__iter__", ordered),
+              patch.object(train, "differentiable_render_with_hexplane", render),
+              patch.object(train, "ssim", wraps=train.ssim) as structural):
+            train.training(args, args, args, [], [], None, True, -1, 4, [0, 1], 3, 1,
+                           True, False, 2, [], [0, 2], [0], args)
+        structural.assert_called_once()
+        train.PerceptualLoss.assert_not_called()
+        for key, expected in (("real", reference.grad), (0, sparse), (1, torch.zeros_like(weak)), (2, weak)):
+            torch.testing.assert_close(images[key].grad, expected, atol=1e-10, rtol=1e-5)
+
+    def test_consensus_cold_resume_with_density_control_at_capacity(self):
+        train, _, args = self.cpu_trainer()
+        self.consensus_targets(args)
+        args.densify_until_num_points = 3
+        args.densify_from_iter, args.densification_interval = 1, 2
+        model = train.MixGaussianModel
+        with (patch.object(saves, "MILESTONES", (2, 4, 6)),
+              patch.object(model, "densify_and_prune", autospec=True, side_effect=model.densify_and_prune) as update):
+            for checkpoint in (None, self.model / "chkpnt2.pth"):
+                train.training(args, args, args, [], [], checkpoint, True, -1, 4, [0, 1], 3, 1,
+                               True, False, 2, [], [0, 2], [0], args)
+                saved, step = torch.load(self.model / "chkpnt6.pth", weights_only=True)
+                self.assertEqual(step, 6)
+                self.assertLessEqual(len(saved[1]), 3)
+                if checkpoint is None:
+                    original = saved
+                    (self.model / "chkpnt6.pth").unlink()
+        self.assertEqual(update.call_count, 3)
+        train.PerceptualLoss.assert_not_called()
+        torch.testing.assert_close(saved[:11], original[:11], rtol=0, atol=0)
+        torch.testing.assert_close(saved[11]["state"], original[11]["state"], rtol=0, atol=0)
+        torch.testing.assert_close(saved[12:], original[12:], rtol=0, atol=0)
+
     def test_native_resume_replays_updates_without_extra_renders_or_video(self):
         train, gaussian_renderer, args = self.cpu_trainer()
         args.densify_until_num_points = 3

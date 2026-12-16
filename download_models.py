@@ -115,8 +115,19 @@ def fetch(asset, partial, offset):
         raise RuntimeError(f"Incomplete download: {partial}. Rerun to resume.")
 
 
-def download_weights(*, training_only=False):
-    assets = [asset for asset in ASSETS if not training_only or TORCH_HOME in asset.path.parents]
+def required_assets(*, training_only=False, wan=True, lpips=True):
+    for asset in ASSETS:
+        if TORCH_HOME in asset.path.parents:
+            if lpips:
+                yield asset
+        elif not training_only and (wan or VGGT_DIR in asset.path.parents):
+            yield asset
+
+
+def download_weights(*, training_only=False, wan=True, lpips=True):
+    assets = list(required_assets(training_only=training_only, wan=wan, lpips=lpips))
+    if not assets:
+        return
     print(f"SparseCam4D model cache: {WEIGHTS}", flush=True)
     WEIGHTS.mkdir(parents=True, exist_ok=True)
     with (WEIGHTS / ".download.lock").open("a") as lock:

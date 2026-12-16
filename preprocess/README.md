@@ -1,12 +1,14 @@
 # SparseCam4D — Preprocessing
 
-**For your own videos, use the [one-command Wan2.2 5B quick start](../README.md#train-from-videos-ubuntu-one-rtx-4090)**
+**For your own videos, use the [one-command quick start](../README.md#train-from-videos-ubuntu-one-rtx-4090)**
 for a single scene or a folder of scenes.
-That workflow uses `views.py` for per-timestamp VGGT projections and `wan.py`
-for experimental temporal completion with the four-step NonAR DMD LoRA.
+New scenes use per-timestamp VGGT projections in `views.py`. The alpha mask
+in `projected/` selects virtual pixels supported by at least two real cameras.
+The launcher downloads only VGGT weights for this mode. Set
+`SPARSECAM4D_VIRTUAL_SUPERVISION=wan` for experimental completion with Wan2.2
+5B and the four-step LoRA. Older 720p scenes resume in Wan mode.
 The [standalone downloader](../README.md#download-models-only-optional)
-prefetches just that workflow's models. Do not install the legacy dependencies
-or run the stages below first.
+prefetches the full Wan preset. Do not run the legacy stages below first.
 
 ## Legacy benchmark preprocessing (ViewCrafter)
 
@@ -161,4 +163,4 @@ Frames are named `{cam}_{time:04d}.png`. The `train_cams` list in the config mus
 ## 5. Notes
 
 This benchmark path still uses ViewCrafter. It is not a fallback for the
-Wan2.2 5B video workflow.
+video workflow.

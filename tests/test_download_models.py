@@ -87,6 +87,23 @@ class DownloadTests(unittest.TestCase):
             self.assertEqual(loss.path.read_bytes(), b"abcdef")
             self.assertFalse(self.asset.path.exists())
 
+    def test_consensus_skips_wan_and_fetches_alexnet_only_for_mixed_legacy_training(self):
+        geometry = self.asset._replace(path=self.root / "vggt" / "model.pt")
+        loss = self.asset._replace(path=self.root / "torch" / "loss.pth")
+        with (patch.object(models, "TORCH_HOME", self.root / "torch"),
+              patch.object(models, "VGGT_DIR", self.root / "vggt"),
+              patch.object(models, "ASSETS", [self.asset, geometry, loss]),
+              patch.object(models, "urlopen", side_effect=lambda request, timeout: response(b"abcdef")) as get):
+            models.download_weights(training_only=True, wan=False, lpips=False)
+            get.assert_not_called()
+            models.download_weights(wan=False, lpips=False)
+            get.assert_called_once()
+            self.assertEqual(geometry.path.read_bytes(), b"abcdef")
+            self.assertFalse(loss.path.exists())
+            models.download_weights(wan=False, lpips=True)
+            self.assertEqual(loss.path.read_bytes(), b"abcdef")
+            self.assertFalse(self.asset.path.exists())
+
     def test_bad_range_or_checksum_never_commits_a_partial_file(self):
         self.partial.write_bytes(b"abc")
         with patch.object(models, "urlopen", side_effect=[response(b"ef", "bytes 4-5/6"), response(b"broken")]):

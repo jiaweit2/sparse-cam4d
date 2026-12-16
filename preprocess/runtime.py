@@ -107,7 +107,7 @@ def cuda_toolkit():
     command(target / "bin/nvcc", "--version")
 
 
-def prepare_runtime(training_only=False):
+def prepare_runtime(training_only=False, *, wan=True, lpips=True):
     if not training_only:
         command("git", "submodule", "update", "--init", "--checkout", "--", "preprocess/submodules/VGGT")
     lock = ROOT / "preprocess/video.lock"
@@ -120,7 +120,7 @@ if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
 gpu = torch.cuda.get_device_properties(0)
 print(gpu)
 if gpu.total_memory < 23 * 1024**3:
-    raise SystemExit("The staged Wan2.2 5B and native training workflow requires a 24 GB GPU.")
+    raise SystemExit("This single-GPU training workflow requires a 24 GB GPU.")
 """)
     cuda_toolkit()
     native = ROOT / "simple-knn"
@@ -140,5 +140,8 @@ if gpu.total_memory < 23 * 1024**3:
     stamp.write_text(digest.hexdigest())
     if not training_only:
         os.environ["PYTHONPATH"] = str(SUBMODULES / "VGGT")
-        command(sys.executable, "-c", "from preprocess.wan import WanRefiner; from vggt.models.vggt import VGGT")
-    download_weights(training_only=training_only)
+        imports = "from vggt.models.vggt import VGGT"
+        if wan:
+            imports += "; from preprocess.wan import WanRefiner"
+        command(sys.executable, "-c", imports)
+    download_weights(training_only=training_only, wan=wan, lpips=lpips)

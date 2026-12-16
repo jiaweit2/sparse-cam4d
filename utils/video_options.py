@@ -3,6 +3,9 @@ import os
 
 
 def geometry_options(capture=None):
+    supervision = os.getenv("SPARSECAM4D_VIRTUAL_SUPERVISION")
+    if supervision is not None and supervision not in ("consensus", "wan"):
+        raise ValueError("SPARSECAM4D_VIRTUAL_SUPERVISION must be consensus or wan")
     edge = os.getenv("SPARSECAM4D_VGGT_EDGE")
     projection = os.getenv("SPARSECAM4D_PROJECTION")
     if edge is not None and edge not in ("518", "672"):
@@ -10,9 +13,16 @@ def geometry_options(capture=None):
     if projection is not None and projection not in ("auto", "cpu", "cuda"):
         raise ValueError("SPARSECAM4D_PROJECTION must be auto, cpu or cuda")
     if capture is None:
-        return {"vggt_edge": int(edge or 518), "projection": projection or "auto"}
+        return {"virtual_supervision": supervision or "consensus",
+                "vggt_edge": int(edge or 518), "projection": projection or "auto"}
 
-    # Earlier 720p captures always used 518 and NumPy. Never rewrite their hashed manifest.
+    # Never rewrite an older scene's hashed manifest or change its training targets.
+    saved_supervision = capture.get("virtual_supervision", "wan")
+    if saved_supervision not in ("consensus", "wan"):
+        raise ValueError(f"Invalid virtual_supervision in capture.json: {saved_supervision!r}")
+    if supervision is not None and supervision != saved_supervision:
+        raise ValueError(f"SPARSECAM4D_VIRTUAL_SUPERVISION conflicts with saved mode {saved_supervision}; "
+                         "unset it to resume or use a fresh --output path")
     saved_edge = capture.get("vggt_edge", 518)
     saved_projection = capture.get("projection", "cpu")
     if (("vggt_edge" in capture) != ("projection" in capture)
@@ -22,7 +32,7 @@ def geometry_options(capture=None):
             or (projection is not None and projection != saved_projection)):
         raise ValueError("Incompatible VGGT edge or projection mode; unset the geometry overrides "
                          "to resume the recorded settings or use a fresh --output path")
-    return {"vggt_edge": saved_edge, "projection": saved_projection}
+    return {"virtual_supervision": saved_supervision, "vggt_edge": saved_edge, "projection": saved_projection}
 
 
 def training_options():

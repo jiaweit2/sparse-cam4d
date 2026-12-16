@@ -223,12 +223,15 @@ def run(args):
 
         if not staged:
             return
-        print("Experimental: calibrated projections with Wan2.2 5B + four-step NonAR DMD LoRA. "
-              "Generated pixels are not measurements.", flush=True)
-        if all(stage == "train" for _, _, stage, _ in staged):
-            prepare_runtime(training_only=True)
-        else:
-            prepare_runtime()
+        # A batch can mix new scenes with older Wan training-only resumes.
+        wan_stages = []
+        for output, scene, stage, _ in staged:
+            policy = geometry_options(json.loads(((scene or output) / "capture.json").read_text()))
+            print(f"{output}: virtual supervision = {policy['virtual_supervision']}", flush=True)
+            if policy["virtual_supervision"] == "wan":
+                wan_stages.append(stage)
+        prepare_runtime(training_only=all(stage == "train" for _, _, stage, _ in staged),
+                        wan=any(stage != "train" for stage in wan_stages), lpips=bool(wan_stages))
         # Publish all validated extractions before the first long-running scene.
         for output, scene, _, _ in staged:
             if scene is not None:

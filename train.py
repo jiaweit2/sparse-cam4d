@@ -203,12 +203,15 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         train_target_time=[ts*min_timestep for ts in target_ts_train], test_target_time=[ts*min_timestep for ts in target_ts_test])
 
     #! Init Loss Function and Loss Weight
-    logger.info(f"Init Perceptual Loss with {dataset.lpips_net}")
-    perceptual_loss = PerceptualLoss(dataset.lpips_net, device=f'cuda:0', spatial=dataset.lpips_spatial,
-                                     compile_head=options.get("compile", False))
-    if dataset.video_recovery:
-        # Neither the AlexNet trunk nor the linear scoring heads are optimized.
-        perceptual_loss.requires_grad_(False)
+    consensus = dataset.video_recovery and dataset.consensus_views
+    perceptual_loss = None
+    if not consensus:
+        logger.info(f"Init Perceptual Loss with {dataset.lpips_net}")
+        perceptual_loss = PerceptualLoss(dataset.lpips_net, device=f'cuda:0', spatial=dataset.lpips_spatial,
+                                         compile_head=options.get("compile", False))
+        if dataset.video_recovery:
+            # Neither the AlexNet trunk nor the linear scoring heads are optimized.
+            perceptual_loss.requires_grad_(False)
     flow_l1_weight = get_expon_lr_func(opt.flow_l1_weight_init, opt.flow_l1_weight_final, max_steps=opt.iterations)     # initialized but not used
     depth_l1_weight = get_expon_lr_func(opt.depth_l1_weight_init, opt.depth_l1_weight_final, max_steps=opt.iterations)  # initialized but not used
     if dataset.lpips_decay: # disabled by default setting
@@ -235,6 +238,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         logger.info(f"Video training options: {options}")
         cache = training_dataset.device_cache = DeviceImageCache(
             gaussians.get_xyz.device, training_dataset.viewpoint_stack, ssim=bool(opt.lambda_dssim),
+            consensus=consensus,
             lpips=opt.lambda_lpips > 0 and dataset.lpips_net == "alex" and dataset.lpips_spatial,
             concurrent=options["concurrent_views"], prefetch=options["prefetch"])
         retire_video_state(gaussians, first_iter, opt)
@@ -319,6 +323,9 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                     Ll1 = (1.0 - opt.lambda_dssim) * l1_loss(image, gt_image) # (3, h, w)
                     if opt.lambda_dssim:
                         Lssim = opt.lambda_dssim * (1.0 - ssim(image, gt_image, cache=cache, view=viewpoint_cam))
+                elif consensus:
+                    # Full-frame normalization keeps sparse support weak and empty masks at zero.
+                    Ll1 = 0.02 * (1.0 - opt.lambda_dssim) * ((image - gt_image).abs() * alpha_mask).mean()
                 else:
                     if opt.lambda_lpips > 0:
                         weight = lpips_weight(iteration) if dataset.lpips_decay else opt.lambda_lpips
@@ -477,12 +484,14 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 ema.mul_(0.6).add_(torch.stack((loss, Ll1, Llpips)), alpha=0.4)
 
                 if iteration % 10 == 0:
-                    metrics = torch.cat((ema, psnr(image, gt_image).mean().reshape(1)))
-                    ema_loss_for_log, ema_l1loss_for_log, ema_lpipsloss_for_log, psnr_for_log = metrics.tolist()
+                    metrics = ema
+                    if not consensus or viewpoint_cam.is_true_image:
+                        metrics = torch.cat((ema, psnr(image, gt_image).mean().reshape(1)))
+                    ema_loss_for_log, ema_l1loss_for_log, ema_lpipsloss_for_log, *quality = metrics.tolist()
                     postfix = {
                         "Loss": f"{ema_loss_for_log:.{7}f}",
                         "N": f"{gaussians.get_xyz.shape[0]}",
-                        "PSNR": f"{psnr_for_log:.{2}f}",
+                        "PSNR": f"{quality[0]:.2f}" if quality else "-",
                         "Ll1": f"{ema_l1loss_for_log:.{4}f}",
                         "Llpips": f"{ema_lpipsloss_for_log:.{4}f}",
                     }

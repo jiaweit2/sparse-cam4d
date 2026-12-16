@@ -62,6 +62,7 @@ class ModelParams(ParamGroup):
         self.loader_workers = 16
         self.rgb_cache_mib = 0
         self.video_recovery = False
+        self.consensus_views = False
 
         self.lpips_spatial = True
         self.lpips_net = "alex"

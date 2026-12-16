@@ -20,6 +20,7 @@ import torch
 import download_models as models
 import run
 from preprocess import views, wan
+from utils.data_utils import DeviceImageCache, SharedCameraDataset
 
 
 def record(path, camera, length=3, rate=6, size=(72, 128)):
@@ -171,14 +172,14 @@ class VideoTests(unittest.TestCase):
               patch.object(run, "prepare_runtime") as prepare, patch.object(run.subprocess, "run", launch)):
             with patch.object(run, "train_scene", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
                 run.main()
-            prepare.assert_called_once_with()
+            prepare.assert_called_once_with(training_only=False, wan=False, lpips=False)
             prepare.reset_mock()
             with patch.object(run, "decode") as decode:
                 args.append("--resume")
                 run.main()
                 run.main()
                 decode.assert_not_called()
-        prepare.assert_called_once_with()
+        prepare.assert_called_once_with(training_only=False, wan=False, lpips=False)
         self.assertEqual(stages, [(self.scene / f.name, stage) for f in folders
                                   for stage in ("project", "refine", "train")])
         for folder in folders:
@@ -191,11 +192,68 @@ class VideoTests(unittest.TestCase):
             with Image.open(output / "images/cam00_0000.png") as portrait:
                 self.assertEqual(portrait.size, (405, 720))
             self.assertEqual((capture["frames"], capture["views_per_gap"]), (3, 1))
+            self.assertEqual(capture["virtual_supervision"], "consensus")
             self.assertEqual(capture["model"], models.WAN_REPO)
             self.assertEqual(capture["revision"], models.WAN_REVISION)
             self.assertEqual(capture["lora"], models.LORA_REPO)
             self.assertEqual(capture["lora_revision"], models.LORA_REVISION)
             self.assertEqual(len(list((output / "images").glob("*.png"))), 15)
+
+    def test_default_consensus_uses_verified_rgba_targets_without_wan(self):
+        for path in self.videos.iterdir():
+            record(path, 0, size=(1280, 720))
+        args = ["run.py", str(self.videos), "--output", str(self.scene), "--frames", "2"]
+        with (patch.object(sys, "argv", args), patch.object(run, "ensure_python"),
+              patch.object(run, "prepare_runtime") as prepare, patch.object(run, "train_scene"),
+              patch.object(views, "load_vggt"), patch.object(views, "predict_geometry", side_effect=geometry),
+              patch.object(wan, "WanRefiner") as refine, patch.dict(os.environ, SPARSECAM4D_PROJECTION="cpu")):
+            run.main()
+            prepare.assert_called_once_with(training_only=False, wan=False, lpips=False)
+            capture = json.loads((self.scene / "capture.json").read_text())
+            self.assertEqual(capture["virtual_supervision"], "consensus")
+            for stage in ("project", "refine"):
+                with patch.object(sys, "argv", ["views", stage, str(self.scene)]):
+                    views.main()
+            refine.assert_not_called()
+            self.assertEqual(run.resume_scene(self.scene, capture), ("train", None))
+            args.append("--resume")
+            run.main()
+            prepare.assert_called_with(training_only=True, wan=False, lpips=False)
+        cfg = OmegaConf.load(self.scene / "train.yaml")
+        self.assertTrue(cfg.ModelParams.consensus_views)
+        self.assertEqual(cfg.OptimizationParams.lambda_lpips, 0)
+        self.assertEqual(cfg.OptimizationParams.iterations, 30_000)
+        self.assertEqual(cfg.OptimizationParams.densify_until_num_points, 600_000)
+        records = json.loads((self.scene / views.TRANSFORMS_FILE).read_text())
+        real = [r for r in records if r["is_true_image"]]
+        virtual = [r for r in records if not r["is_true_image"]]
+        self.assertEqual([r["file_path"] for r in real],
+                         [f"images/cam{i:02d}_{t:04d}.png" for i in range(3) for t in range(2)])
+        self.assertEqual(len(virtual), 4)
+        self.assertTrue(all("/projected/" in r["file_path"] for r in virtual))
+        path = self.scene / virtual[-1]["file_path"]
+        with Image.open(path) as image:
+            self.assertEqual((image.size, image.mode), ((1280, 720), "RGBA"))
+            rgba = torch.from_numpy(np.array(image)).permute(2, 0, 1)
+        self.assertEqual(set(np.unique(rgba[3].numpy())), {0, 255})
+        view = SimpleNamespace(image_path=path, resolution=(1280, 720), meta_only=True, is_true_image=False)
+        data = SharedCameraDataset([view], True, None, None, cache_activate=False, rgb_cache_mib=4, consensus=True)
+        cache = DeviceImageCache("cpu", [view], consensus=True)
+        self.assertEqual(cache.demand, rgba.nbytes)
+        cache.resize(cache.demand)
+        for rgb, _, mask in (data[0], cache.sample(data, view), cache.sample(data, view)):
+            torch.testing.assert_close(torch.cat((rgb, mask)), rgba / 255., rtol=0, atol=0)
+        self.assertFalse(data.rgb_cache)
+        self.assertEqual((cache.hits["RGB"], cache.used), (1, rgba.nbytes))
+        cache.resize(rgba.nbytes - 1)
+        self.assertFalse(cache.entries)
+        cache.sample(data, view)
+        self.assertEqual(data.rgb_cache_free, 4 * 1024**2 - rgba.nbytes)
+        Image.new("RGB", view.resolution).save(path)
+        with self.assertRaisesRegex(ValueError, "corrupt scene"):
+            run.resume_scene(self.scene, capture)
+        with self.assertRaisesRegex(ValueError, "RGBA projection"):
+            data.decode_image(view, True)
 
     def test_720p_wrapper_to_native_trainer(self):
         self.check_720p_scene(518)
@@ -207,6 +265,7 @@ class VideoTests(unittest.TestCase):
             self.check_720p_scene(672)
             select.assert_called_once_with("cuda")
 
+    @patch.dict(os.environ, SPARSECAM4D_VIRTUAL_SUPERVISION="wan")
     def check_720p_scene(self, edge):
         for i, path in enumerate(sorted(self.videos.iterdir())):
             record(path, i, size=(1280, 720))
@@ -250,7 +309,7 @@ class VideoTests(unittest.TestCase):
         self.assertEqual(capture["vggt_edge"], edge)
         self.assertEqual(capture["projection"], "cuda" if edge == 672 else "auto")
         self.assertEqual(stages, ["project", "refine", "train"])
-        prepare.assert_called_once_with()
+        prepare.assert_called_once_with(training_only=False, wan=True, lpips=True)
         load.assert_called_once_with()
         self.assertEqual(predict.call_count, 2)
         for t, call in enumerate(predict.call_args_list):
@@ -267,6 +326,8 @@ class VideoTests(unittest.TestCase):
         self.assertEqual(cfg.OptimizationParams.iterations, 30_000)
         self.assertEqual((cfg.batch_size, cfg.ModelParams.resolution), (2, 1))
         self.assertTrue(cfg.ModelParams.video_recovery)
+        self.assertFalse(cfg.ModelParams.consensus_views)
+        self.assertEqual(cfg.OptimizationParams.lambda_lpips, 0.2)
         self.assertTrue(cfg.ModelHiddenParams.train_distortion)
         self.assertEqual(cfg.ModelParams.Ntime, 2)
         self.assertEqual(cfg.target_ts_train, [0, 1])
@@ -314,7 +375,6 @@ class VideoTests(unittest.TestCase):
         with patch.dict(sys.modules, {"simple_knn._C": SimpleNamespace(distCUDA2=None)}):
             from scene.dataset_readers import readCamerasFromTransforms2
             from utils.camera_utils import cameraList_from_camInfos
-            from utils.data_utils import SharedCameraDataset
 
         infos = readCamerasFromTransforms2(str(self.scene), cfg.ModelParams.transforms_file, False,
                                           dataloader=True, camera_downsample=cfg.ModelParams.camera_downsample)
@@ -356,7 +416,7 @@ class VideoTests(unittest.TestCase):
         args = ["run.py", str(self.videos), "--output", str(self.scene)]
         with (patch.object(sys, "argv", args), patch.object(run, "ensure_python"),
               patch.object(run, "prepare_runtime") as prepare, patch.object(run, "train_scene") as train):
-            for option, value in (("VGGT_EDGE", "640"), ("PROJECTION", "gpu"), ("PREFETCH", "2"),
+            for option, value in (("VIRTUAL_SUPERVISION", "invalid"), ("VGGT_EDGE", "640"), ("PROJECTION", "gpu"), ("PREFETCH", "2"),
                                   ("CONCURRENT_VIEWS", "yes"), ("COMPILE", "on")):
                 with patch.dict(os.environ, {"SPARSECAM4D_" + option: value}), self.assertRaisesRegex(SystemExit, option):
                     run.main()
@@ -368,8 +428,12 @@ class VideoTests(unittest.TestCase):
             args.append("--resume")
             run.main()
             train.assert_called_with(self.scene, "project", None)
-            self.assertEqual(views.geometry_options(json.loads(original)), {"projection": "cpu", "vggt_edge": 672})
+            self.assertEqual(views.geometry_options(json.loads(original)),
+                             {"virtual_supervision": "consensus", "projection": "cpu", "vggt_edge": 672})
             prepare.reset_mock()
+            with (patch.dict(os.environ, SPARSECAM4D_VIRTUAL_SUPERVISION="wan"),
+                  self.assertRaisesRegex(SystemExit, "VIRTUAL_SUPERVISION conflicts")):
+                run.main()
             for option, value in (("VGGT_EDGE", "518"), ("PROJECTION", "auto")):
                 with (patch.dict(os.environ, {"SPARSECAM4D_" + option: value}),
                       self.assertRaisesRegex(SystemExit, "geometry overrides")):
@@ -385,15 +449,20 @@ class VideoTests(unittest.TestCase):
             # A pre-options 720p scene must keep its exact original checkpoint digest.
             manifest = self.scene / "capture.json"
             capture = json.loads(manifest.read_text())
-            del capture["projection"], capture["vggt_edge"]
+            del capture["projection"], capture["vggt_edge"], capture["virtual_supervision"]
             manifest.write_text(json.dumps(capture))
             original = manifest.read_bytes()
             run.finish_stage(self.scene, run.EXTRACTED)
-            self.assertEqual(views.geometry_options(capture), {"projection": "cpu", "vggt_edge": 518})
+            self.assertEqual(views.geometry_options(capture),
+                             {"virtual_supervision": "wan", "projection": "cpu", "vggt_edge": 518})
             args.append("--resume")
+            with (patch.dict(os.environ, SPARSECAM4D_VIRTUAL_SUPERVISION="consensus"),
+                  self.assertRaisesRegex(SystemExit, "VIRTUAL_SUPERVISION conflicts")):
+                run.main()
             with patch.object(run, "decode", side_effect=AssertionError("decoded twice")):
                 run.main()
                 train.assert_called_with(self.scene, "project", None)
+                prepare.assert_called_with(training_only=False, wan=True, lpips=True)
                 (self.scene / "vggt.ply").write_bytes(b"ply")
                 anchor = self.scene / views.ANCHOR_FILE
                 anchor.parent.mkdir(parents=True)
@@ -411,7 +480,7 @@ class VideoTests(unittest.TestCase):
                 run.main()
                 train.assert_called_with(self.scene, "train", None)
                 self.assertEqual(manifest.read_bytes(), original)
-                prepare.assert_called_with(training_only=True)
+                prepare.assert_called_with(training_only=True, wan=False, lpips=True)
                 model = self.scene / "model"
                 model.mkdir()
                 checkpoint = model / "chkpnt7000.pth"
@@ -464,6 +533,35 @@ class VideoTests(unittest.TestCase):
 
 
 class ProjectionTests(unittest.TestCase):
+    def check_consensus(self, device):
+        camera = dict(width=9, height=1, fx=1, fy=1, cx=0, cy=0, transform_matrix=np.eye(4).tolist())
+        for n in (3, 5):
+            # Each tuple is (pixel, depth, red, trusted). Only pixels 0, 5 and 8 have support.
+            sources = [
+                [(1, 1, 20, True), (1, 1, 22, True),  # Many samples but only one camera.
+                 (2, 1, 20, True), (3, .999, 20, False), (4, 1, 20, True),
+                 (5, 1.01, 24, True), (6, 1, 20, True), (8, 1, 10, True)],
+                [(2, 2, 20, True), (3, 1, 20, True), (4, 1, 22, True),
+                 (5, 1, 20, True), (6, 1.03, 20, True), (8, 1.02, 34, True)],
+                [(2, 2, 20, True), (3, 1, 20, True), (4, 1, 45, True),
+                 (5, 2, 200, True), (7, -1, 20, True)],
+            ] + [[] for _ in range(n - 3)]
+            clouds = []
+            for i, samples in enumerate(sources):
+                samples.append((0, 1 + i * .004, 20 + 4 * i, True))
+                clouds.append((torch.tensor([[x * z, 0, z] for x, z, _, _ in samples], device=device, dtype=torch.float32),
+                               torch.tensor([[r, 130, 250] for _, _, r, _ in samples], device=device, dtype=torch.uint8),
+                               torch.tensor([valid for *_, valid in samples], device=device)))
+            expected = np.zeros((1, 9, 4), np.uint8)
+            expected[0, 0] = [20 + 2 * (n - 1), 130, 250, 255]
+            expected[0, [5, 8]] = [22, 130, 250, 255]
+            for order, chunk in ((clouds, 1), (clouds[::-1], 3), (clouds, 100)):
+                np.testing.assert_array_equal(views.project_consensus(camera, order, chunk), expected)
+            self.assertFalse(views.project_consensus(camera, clouds[:1]).any())
+
+    def test_consensus_blends_distinct_sources_and_respects_occlusion_and_disagreement(self):
+        self.check_consensus("cpu")
+
     def test_mapped_vggt_load_keeps_generated_buffers_and_only_required_heads(self):
         class TinyVGGT(torch.nn.Module):
             def __init__(self):
@@ -535,6 +633,7 @@ class ProjectionTests(unittest.TestCase):
     @unittest.skipUnless(torch.cuda.is_available(), "requires CUDA scatter-reduce")
     def test_cuda_occluders_ties_and_pixel_rounding(self):
         self.check_tensor_projection("cuda")
+        self.check_consensus("cuda")
 
     def check_tensor_projection(self, device):
         camera = dict(width=5, height=2, fx=1, fy=1, cx=0, cy=0, transform_matrix=np.eye(4).tolist())
@@ -582,7 +681,7 @@ class ProjectionTests(unittest.TestCase):
                     if i == 0:
                         image.putpixel((18, 8), (255, t, 0))
                     image.save(path)
-            views.project_scene(scene, files, 1)
+            views.project_scene(scene, files, 1, virtual_supervision="wan")
             for t, x in enumerate([14, 10]):
                 path = scene / f"preprocess/time_{t:04d}/projected/frame_00001.png"
                 with Image.open(path) as image:

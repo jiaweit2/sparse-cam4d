@@ -68,15 +68,16 @@ def _read_ahead(dataset, view, cached, stream, budget):
 class DeviceImageCache:
     """One device's immutable RGB and loss targets, populated by normal training."""
 
-    def __init__(self, device, views, *, ssim=False, lpips=False, concurrent=False, prefetch=False):
+    def __init__(self, device, views, *, ssim=False, lpips=False, consensus=False, concurrent=False, prefetch=False):
         unique = {(v.image_path, v.resolution): v.is_true_image for v in views if v.meta_only}
-        self.rgb_demand = sum(3 * w * h for _, (w, h) in unique)
+        self.rgb_demand = 0
         self.target_sizes = {}
         for (path, resolution), real in unique.items():
             w, h = resolution
+            self.rgb_demand += (4 if consensus and not real else 3) * w * h
             if real and ssim:
                 self.target_sizes["SSIM", path, resolution] = 2 * 3 * w * h * 4
-            elif not real and lpips:
+            elif not real and lpips and not consensus:
                 self.target_sizes["LPIPS", path, resolution] = alexnet_target_bytes(w, h)
         self.demand = self.rgb_demand + sum(self.target_sizes.values())
         self.entries = {}
@@ -215,13 +216,17 @@ class DeviceImageCache:
                 self.entries[key] = image, mask, size
                 self.used += size
         if mask is None:
-            return image / self.divisor, view, self.opaque.expand(1, *image.shape[1:])
+            image = image / self.divisor
+            if image.shape[0] == 4:
+                return image[:3], view, image[3:]
+            return image, view, self.opaque.expand(1, *image.shape[1:])
         return image, view, mask
 
 
 class SharedCameraDataset(Dataset):
     def __init__(self, viewpoint_stack, white_background, shared_cache, cache_lock, target_time=[-1], cache_activate=True,
-                 rgb_cache_mib=0):
+                 rgb_cache_mib=0, consensus=False):
+        self.consensus = consensus
         self.cache_activate = cache_activate and not rgb_cache_mib
         self.rgb_cache = {} if rgb_cache_mib else None
         self.rgb_cache_free = rgb_cache_mib * 1024**2
@@ -307,11 +312,18 @@ class SharedCameraDataset(Dataset):
                 self.rgb_cache_free -= rgb.nbytes
         if compact:
             return rgb, None
+        if rgb.shape[0] == 4:
+            rgba = rgb / 255.0
+            return rgba[:3], rgba[3:]
         return rgb / 255.0, torch.ones((1, *rgb.shape[1:]))
 
     def decode_image(self, viewpoint_cam, compact):
         with Image.open(viewpoint_cam.image_path) as image_load:
-            # Video training uses opaque RGB PNGs. Keep alpha compositing for other inputs.
+            if self.consensus and not viewpoint_cam.is_true_image:
+                # Alpha is a supervision mask, not transparency. Never composite or resample it.
+                if image_load.mode != "RGBA" or image_load.size != viewpoint_cam.resolution:
+                    raise ValueError(f"Expected a full-resolution RGBA projection: {viewpoint_cam.image_path}")
+                return torch.from_numpy(np.array(image_load)).permute(2, 0, 1), None
             if (compact or self.rgb_cache is not None) and image_load.mode == "RGB" and "transparency" not in image_load.info:
                 if image_load.size != viewpoint_cam.resolution:
                     image_load = image_load.resize(viewpoint_cam.resolution)

@@ -25,6 +25,9 @@ TRANSFORMS_FILE = "sfm_transforms_extend.json"
 CLOUD_FILE = "vggt.ply"
 MAX_POINTS = 120_000
 MIN_COVERAGE = 0.2
+EMPTY = 0xffffffff
+DEPTH_TOLERANCE = 0.02
+COLOR_TOLERANCE = 24
 
 
 def camera_poses(extrinsics, intrinsics):
@@ -180,7 +183,7 @@ def project(camera, points, colors, trusted):
     return rgba.reshape(height, width, 4)
 
 
-def project_tensor(camera, points, colors, trusted, chunk=262144):
+def _front(camera, points, trusted, chunk):
     """One target at a time, with fixed-size scratch and no per-chunk host sync."""
     width, height = camera["width"], camera["height"]
     pose = points.new_tensor(camera["transform_matrix"])
@@ -197,17 +200,54 @@ def project_tensor(camera, points, colors, trusted, chunk=262144):
         # Positive float32 depth bits sort as integers. At identical Z select the last
         # trusted source, or a transparent occluder if no nearest source was trusted.
         index = torch.arange(start, start + len(z), device=points.device)
-        tie = torch.where(trusted[start:start + chunk], count - 1 - index, count)
+        tie = torch.where(trusted[start:start + chunk], EMPTY - 1 - index, EMPTY)
         packed = (z.contiguous().view(torch.int32).long() << 32) | tie
         # Spread ignored writes instead of contending on pixel zero for all offscreen points.
         pixel = torch.where(valid, pixel, index % nearest.numel())
         nearest.scatter_reduce_(0, pixel, packed.masked_fill(~valid, empty), "amin")
-    winner = count - 1 - (nearest & 0xffffffff)
+    return nearest
+
+
+def project_tensor(camera, points, colors, trusted, chunk=262144):
+    width, height = camera["width"], camera["height"]
+    winner = EMPTY - 1 - (_front(camera, points, trusted, chunk) & EMPTY)
     observed = winner >= 0
     rgba = colors.new_zeros((width * height, 4))
-    if count:
+    if len(points):
         rgba[:, :3] = torch.where(observed[:, None], colors[winner.clamp_min(0)], 0)
         rgba[:, 3] = observed.byte() * 255
+    return rgba.view(height, width, 4).cpu().numpy()
+
+
+@torch.no_grad()
+def project_consensus(camera, clouds, chunk=262144):
+    """Give each source camera at most one vote at the visible surface."""
+    width, height = camera["width"], camera["height"]
+    fronts = [(_front(camera, points, trusted, chunk), colors)
+              for points, colors, trusted in clouds if len(points)]
+    rgba = clouds[0][1].new_zeros((height * width, 4))
+    if len(fronts) < 2:
+        return rgba.view(height, width, 4).cpu().numpy()
+
+    # Keep one packed z-buffer per camera, but gather and blend only a tile at a time.
+    for start in range(0, len(rgba), chunk):
+        tile = rgba[start:start + chunk]
+        keys = torch.stack([front[start:start + chunk] for front, _ in fronts])
+        nearest = keys.amin(0)
+        depth = (keys >> 32).int().view(torch.float32)
+        z = (nearest >> 32).int().view(torch.float32)
+        index = EMPTY - 1 - (keys & EMPTY)
+        votes = (index >= 0) & (depth <= z * (1 + DEPTH_TOLERANCE))
+        count = votes.sum(0)
+        rgb = torch.stack([colors[idx.clamp_min_(0)] for idx, (_, colors) in zip(index, fronts, strict=True)])
+        low = rgb.masked_fill(~votes[..., None], 255).amin(0)
+        rgb.masked_fill_(~votes[..., None], 0)
+        consistent = (rgb.amax(0) - low <= COLOR_TOLERANCE).all(1)
+        # Even inside the tolerance band, never see through an uncertain foreground.
+        keep = ((nearest & EMPTY) != EMPTY) & (count >= 2) & consistent
+        mean = rgb.sum(0, dtype=torch.float32) / count.clamp_min_(1)[:, None]
+        tile[:, :3] = mean.round().masked_fill_(~keep[:, None], 0)
+        tile[:, 3] = keep.byte() * 255
     return rgba.view(height, width, 4).cpu().numpy()
 
 
@@ -239,7 +279,8 @@ def projection_path(scene, t, camera):
     return scene / "preprocess" / f"time_{t:04d}" / "projected" / Path(camera["file_path"]).name
 
 
-def project_scene(scene, files, views_per_gap, *, vggt_edge=518, projection="auto"):
+def project_scene(scene, files, views_per_gap, *, vggt_edge=518, projection="auto", virtual_supervision="consensus"):
+    consensus = virtual_supervision == "consensus"
     model = load_vggt()
     with Image.open(next(iter(files.values()))[0]) as first:
         size = first.size
@@ -257,36 +298,47 @@ def project_scene(scene, files, views_per_gap, *, vggt_edge=518, projection="aut
         poses, intrinsics, depth, confidence = predict_geometry(model, np.stack(inputs))
         if t == 0:
             device = projection_device(projection)
+            if consensus and device is None:
+                device = "cpu"
             print(f"VGGT grid {prediction_size}, projection: {device or 'cpu'} ({projection})", flush=True)
             cameras = camera_path(poses, intrinsics, prediction_size, size, views_per_gap)
             anchors = [c for c in cameras if c["is_true_image"]]
             targets = [c for c in cameras if not c["is_true_image"]]
+            if consensus:
+                for target in targets:
+                    target["file_path"] = f"projected/frame_{target['id']:05d}.png"
         scale = depth_scale(anchors, poses)
         clouds = [unproject(cam, rgb, z * scale, conf, device)
                   for cam, rgb, z, conf in zip(anchors, images, depth, confidence, strict=True)]
         concatenate = torch.cat if device else np.concatenate
-        points, colors, trusted = (concatenate(parts) for parts in zip(*clouds))
-        del clouds
         if t == 0:
-            cloud, rgb = points[trusted], colors[trusted]
+            cloud, rgb = (concatenate([source[i][source[2]] for source in clouds]) for i in (0, 1))
             if device:
                 cloud, rgb = cloud.cpu().numpy(), rgb.cpu().numpy()
             save_calibration(scene, cameras, cloud, rgb)
             del cloud, rgb
         workspace = scene / "preprocess" / f"time_{t:04d}"
-        (workspace / "diffusion").mkdir(parents=True, exist_ok=True)
-        (workspace / "projected").mkdir(exist_ok=True)
-        for path, cam in zip(paths, anchors, strict=True):
-            shutil.copyfile(path, workspace / cam["file_path"])
-        rasterize = project_tensor if device else project
+        (workspace / "projected").mkdir(parents=True, exist_ok=True)
+        if t == 0 or not consensus:
+            (workspace / "diffusion").mkdir(exist_ok=True)
+            for path, cam in zip(paths, anchors, strict=True):
+                shutil.copyfile(path, workspace / cam["file_path"])
+        if consensus:
+            rasterize, sources = project_consensus, (clouds,)
+        else:
+            rasterize = project_tensor if device else project
+            sources = tuple(concatenate(parts) for parts in zip(*clouds))
+        del clouds
         for target in targets:
-            rgba = rasterize(target, points, colors, trusted)
+            rgba = rasterize(target, *sources)
             coverage = (rgba[..., 3] > 0).mean()
-            if coverage < MIN_COVERAGE:
+            if consensus and t == 0:
+                print(f"Virtual camera {target['id']}: {coverage:.1%} corroborated at time 0", flush=True)
+            if not consensus and coverage < MIN_COVERAGE:
                 raise ValueError(f"Insufficient projection coverage ({coverage:.1%}) at time {t}, "
                                  f"camera {target['id']}; check calibration and overlap")
             Image.fromarray(rgba).save(projection_path(scene, t, target))
-        del points, colors, trusted
+        del sources
 
 
 def read_projection(scene, t, camera):
@@ -327,9 +379,10 @@ def refine_views(refine, scene, cameras, frames):
             previous = completed[-1].copy()
 
 
-def finish_scene(scene, files, frames, num_views):
+def finish_scene(scene, files, frames, num_views, *, consensus=False):
     extend_anchor_to_all_timestamps(
         scene / ANCHOR_FILE, scene / TRANSFORMS_FILE, files, depth_folder=None,
+        diffusion_dir="projected" if consensus else "diffusion",
     )
     config = OmegaConf.create({
         "gaussian_dim": 4, "rot_4d": True, "time_duration": [0.0, 1.0],
@@ -338,14 +391,16 @@ def finish_scene(scene, files, frames, num_views):
         "ModelParams": {
             "source_path": str(scene), "model_path": str(scene / "model"),
             "transforms_file": TRANSFORMS_FILE, "ply_file": CLOUD_FILE,
-            "experiment_name": "wan22_5b", "Ntime": frames, "frame_ratio": 0.1,
+            "experiment_name": "consensus" if consensus else "wan22_5b", "Ntime": frames, "frame_ratio": 0.1,
             "resolution": 1, "camera_downsample": 1, "eval": True, "dataloader": True,
             "loader_workers": 0, "rgb_cache_mib": 2304, "video_recovery": True,
+            "consensus_views": consensus,
         },
         "PipelineParams": {"eval_shfs_4d": True},
         "OptimizationParams": {
             "iterations": TRAIN_ITERATIONS, "densify_until_num_points": 600_000,
-            "lambda_lpips": 0.2, "lambda_depth": 0.0, "lambda_pose": 1.0, "cam_optim_from_iter": 1000,
+            "lambda_lpips": 0.0 if consensus else 0.2, "lambda_depth": 0.0,
+            "lambda_pose": 1.0, "cam_optim_from_iter": 1000,
         },
         "ModelHiddenParams": {
             "train_distortion": True, "distortion_optim_from_iter": 1000,
@@ -379,14 +434,16 @@ def main():
         project_scene(scene, files, capture["views_per_gap"], **geometry)
         finish_stage(scene, PROJECTED)
     else:
-        from .wan import WanRefiner
-
         cameras = json.loads((scene / ANCHOR_FILE).read_text())
         if (sum(c["is_true_image"] for c in cameras) != len(files)
                 or len(cameras) != (len(files) - 1) * (capture["views_per_gap"] + 1) + 1):
             raise ValueError("Camera path does not match the input views")
-        refine_views(WanRefiner(), scene, cameras, frames)
-        finish_scene(scene, files, frames, len(cameras))
+        consensus = geometry["virtual_supervision"] == "consensus"
+        if not consensus:
+            from .wan import WanRefiner
+
+            refine_views(WanRefiner(), scene, cameras, frames)
+        finish_scene(scene, files, frames, len(cameras), consensus=consensus)
         finish_stage(scene, PREPARED)
 
 
