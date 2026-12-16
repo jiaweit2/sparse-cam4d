@@ -9,7 +9,7 @@
 
 This fork of [SparseCam4D](https://github.com/inspatio/sparse-cam4d) trains on
 the full real images. New runs use virtual pixels only where at least two
-real cameras agree on the visible surface and its color. The original
+real cameras agree on the visible surface and its color. The experimental
 [Wan2.2 TI2V-5B](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B-Diffusers)
 completion path with the [Perflow-Shuai NonAR DMD four-step LoRA](https://huggingface.co/Perflow-Shuai/Wan2.2-5B-NonAR-DMD-4Step-LoRA-r64-iter1600/tree/3e23ff0e949cec32c3dce7213fc55e182c9f142c)
 is [opt-in](#experimental-novel-views). Both modes train **one native 4D
@@ -29,7 +29,7 @@ python3 download_models.py
 No checkout, packages, GPU, videos or training are needed. This uses Python
 3.8+ and HTTPS to fetch **25 files (40.12 GB)**: the 5B Diffusers model
 including UMT5, tokenizer and VAE, the rank-64 iteration-1600 adapter and
-settings, VGGT and Torchvision AlexNet for the training loss. It does not
+settings, VGGT and Torchvision AlexNet for legacy training resumes. It does not
 download the duplicate native LoRA, install the training environment or
 start training. `python3 download_models.py --list` previews paths and sizes.
 
@@ -106,21 +106,27 @@ SPARSECAM4D_VGGT_EDGE=672 SPARSECAM4D_CONCURRENT_VIEWS=1 \
 
 | Variable | Default | Behavior |
 |---|---|---|
-| `SPARSECAM4D_VIRTUAL_SUPERVISION` | `consensus` | Use only corroborated pixels for virtual supervision. Set `wan` for the original completed RGB targets and perceptual loss. |
+| `SPARSECAM4D_VIRTUAL_SUPERVISION` | `consensus` | Set `wan` to also generate completions for inspection. Both modes train only on corroborated virtual pixels. |
 | `SPARSECAM4D_PROJECTION` | `auto` | Back-project and depth-test on CUDA in bounded batches when at least 1 GiB is free after VGGT, otherwise use the CPU reference. Set `cpu` or `cuda` to force either path. VGGT and Wan still require CUDA. |
 | `SPARSECAM4D_VGGT_EDGE` | `518` | For 16:9 footage, `672` changes VGGT's grid from 518×294 to 672×378. It costs more memory and may improve depth detail; Wan and training still use 1280×720. |
 | `SPARSECAM4D_PREFETCH` | `1` | Decode misses in CPU threads and, when memory permits, upload the next batch from pinned RAM on a separate CUDA stream. Set `0` to load on demand. |
-| `SPARSECAM4D_CONCURRENT_VIEWS` | `0` | Set `1` to overlap the second view's uncached, frozen SSIM or (Wan only) AlexNet targets with the first view on a separate CUDA stream when memory permits. Native rendering, gradients and optimizer updates stay serial. |
-| `SPARSECAM4D_COMPILE` | `0` | Wan mode only: set `1` to compile the spatial AlexNet LPIPS loss head. The first use checks outputs and gradients against eager execution and logs a fallback if compilation or parity fails. |
+| `SPARSECAM4D_CONCURRENT_VIEWS` | `0` | Set `1` to overlap the second view's uncached, frozen SSIM or (legacy Wan resumes only) AlexNet targets with the first view on a separate CUDA stream when memory permits. Native rendering, gradients and optimizer updates stay serial. |
+| `SPARSECAM4D_COMPILE` | `0` | Legacy Wan resumes only: set `1` to compile the spatial AlexNet LPIPS loss head. The first use checks outputs and gradients against eager execution and logs a fallback if compilation or parity fails. |
 
 `capture.json` records `virtual_supervision`, `vggt_edge` and `projection`.
 Leave these overrides unset on `--resume` to reuse each scene's settings.
-Earlier 720p scenes without `virtual_supervision` keep Wan; missing geometry
-fields mean 518 and CPU projection. Conflicting overrides stop the launcher.
-To switch an existing Wan scene to consensus, use a **fresh results directory**
-without `--resume`. You can change the three training switches
-on resume. Compilation adds startup cost; compare the logged steps/s and
-peak memory on your own hardware.
+Conflicting overrides stop the launcher. You can change the three training
+switches on resume. Compilation adds startup cost; compare the logged steps/s
+and peak memory on your own hardware.
+
+**Older Wan scenes:** new Wan runs record `"wan_refinement": "consensus-v1"`
+in `capture.json`. Already prepared 720p scenes without this field in Wan
+mode (including those without `virtual_supervision`) keep their original RGB
+targets, LPIPS and checkpoint hashes on resume. Missing geometry fields mean
+518 and CPU projection. Incomplete legacy Wan preprocessing cannot establish
+multi-camera mask provenance and will not resume. To get masked Wan targets
+or change modes, use a **fresh results directory** without `--resume`. Do not
+edit the manifest or reuse old projections.
 
 ### Checkpoints and resume
 
@@ -174,9 +180,9 @@ models and results on disk, not a RAM-backed filesystem. Budget **at least
 (80 GB with the full Wan preset),
 **plus space for all scenes' images, projections and checkpoints**.
 For example, 210 frames from five cameras with four virtual views at 720p
-represent about 5.59 GiB of uncompressed RGB and RGBA training targets
-(4.87 GiB for RGB-only Wan targets). PNG sizes vary with content. Wan mode
-keeps both projected RGBA and completed RGB images.
+represent about 5.59 GiB of uncompressed RGB and RGBA training targets.
+PNG sizes vary with content. Wan mode keeps both projected and completed
+RGBA images plus copies of the real frames.
 
 The [launcher](launch.sh) uses apt as root or via sudo **only for missing** `git`, `python3`,
 `python3-venv`, `build-essential` and `ca-certificates`. It starts with
@@ -203,7 +209,7 @@ frames to match the shortest clip, or switch generators on failure.
 
 ### Experimental novel views
 
-**Consensus (default for new runs).** VGGT estimates the fixed rig once and
+**Consensus (default; also used by Wan).** VGGT estimates the fixed rig once and
 predicts depth from all real cameras **at each timestamp**. The wrapper aligns
 depth scale to the original baselines, unprojects the simultaneous RGB images,
 then projects into each interpolated camera with its own pose and intrinsics.
@@ -218,18 +224,22 @@ keep full-frame L1 and SSIM. Virtual views use only 2% of the real L1
 coefficient, averaged over the **entire** image after masking. Sparse masks
 contribute proportionally less; empty masks give zero image loss. There is
 no virtual SSIM or LPIPS across holes. Progress shows `PSNR=-` for a virtual
-sample. This mode does not fill holes or download or run Wan, LoRA or AlexNet.
+sample. The default mode does not fill holes or download or run Wan, LoRA or AlexNet.
 
-**Original Wan mode.** To use the previous supervision on a fresh scene:
+**Optional Wan completion.** To generate virtual views on a fresh scene:
 
 ```bash
 SPARSECAM4D_VIRTUAL_SUPERVISION=wan bash launch.sh ~/4DGS ~/4DGS-results-wan
 ```
 
-Wan is not camera-aware: projection defines each view. In this mode the
-z-buffer keeps the nearest trusted colors. Coverage below 20% stops the run.
-Completed RGB views, including generated regions, receive the original
-virtual L1 and LPIPS losses.
+Wan is not camera-aware: the same multi-camera projections define each
+view and its observation mask. Wan requires at least 20% corroborated
+coverage in every virtual frame. All views use the same source-frame windows
+(0–16, 12–28, 24–40, …), shortened at the end. Each window starts from
+the real projections at those timestamps, never a previous completion.
+The windows share five frames of context. The earlier window supplies the
+first three shared frames and the later window supplies the last two.
+No generated motion is carried into the next window as evidence.
 
 Only holes and low-confidence regions use the generated RGB. The wrapper
 seeds holes from nearby observed pixels in the same frame and encodes the
@@ -237,14 +247,21 @@ seeds holes from nearby observed pixels in the same frame and encodes the
 full-sequence Flow-UniPC steps (shift 5, scale 1, no classifier-free guidance).
 Fully observed patches stay fixed. Mixed regions get the projected latent
 back at every step in proportion to their observed coverage. The wrapper
-then restores every trusted pixel exactly. Real anchors are never regenerated.
+then restores every corroborated pixel exactly. Real anchors are never regenerated.
+
+Virtual `diffusion/*.png` files contain the completed RGB plus the original
+binary projection mask in alpha. To inspect generated detail, view the RGB
+channels without compositing alpha (e.g. Pillow's `image.convert("RGB")`).
+**Wan adds no training evidence beyond consensus.** Generated pixels have
+zero weight, and no virtual SSIM or LPIPS is computed. If you only need the
+4DGS model, the default mode avoids the cost of generating these fills.
 
 **The adapter was published for text-to-video, not masked refinement or
 camera control.** The four-step schedule starts near pure noise, so unseen
 areas can contain invented content. Depth errors, thin objects, reflections and
-poor overlap can cause ghosts or incorrect occlusion. Completed regions
-can flicker, disagree across cameras or bias training. Inspect the projections
-and `diffusion/` images before treating reconstructed details as observations.
+poor overlap can cause ghosts or incorrect occlusion. Shared frame indices
+do not synchronize a misaligned recording or guarantee that independently
+generated holes agree across cameras or clips.
 
 ### Optional: Python entry point
 
@@ -280,10 +297,11 @@ More frames also increase training memory and disk use.
    inference only, extend the right and bottom edges to multiples of 32
    and repeat the final frame to reach `4k+1` frames. A 1280×720 frame
    gets 16 extra rows, so Wan sees **1280×736**, not a 704-pixel crop.
-   Remove padding and restore trusted pixels before saving 1280×720 views.
+   Neither spatial nor temporal padding counts as observed. Remove padding
+   and restore trusted pixels before saving 1280×720 views.
    The 48-channel VAE compresses space by 16 and time by 4.
-   Clips span at most 17 frames, sharing the previous completed endpoint.
-   Write each timestamp once. Wan loads one checkpoint shard
+   Clips span at most 17 frames and advance by 12, writing each timestamp
+   once per camera. Wan loads one checkpoint shard
    at a time onto the GPU. It encodes the prompt once per scene and releases
    UMT5 before loading the transformer. It validates all 300 LoRA pairs and
    fuses them one layer at a time on the GPU without changing the cached files.
@@ -307,7 +325,7 @@ More frames also increase training memory and disk use.
    The trainer caches RGB and consensus mask
    bytes first to skip decoding and uploads. After warmup, spare VRAM
    can also hold fixed FP32 targets: SSIM means and variances for real
-   views and, in Wan mode only, normalized AlexNet features for generated views. A hit skips
+   views and, on legacy Wan resumes only, normalized AlexNet features for generated views. A hit skips
    two SSIM convolutions or one LPIPS target pass. Predictions still use
    normal backpropagation. Caches fill on demand and restart empty on resume.
    Under pressure the trainer evicts loss targets before RGB, then can

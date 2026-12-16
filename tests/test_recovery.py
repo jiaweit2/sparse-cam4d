@@ -12,10 +12,12 @@ import unittest
 from unittest.mock import Mock, patch
 
 import numpy as np
+from omegaconf import OmegaConf
 from PIL import Image
 import torch
 
 from arguments import ModelHiddenParams, ModelParams, OptimizationParams, PipelineParams
+from preprocess import views
 from preprocess.utils.sfm_utils import store_ply_with_time
 from utils import checkpoints as saves
 from utils.data_utils import DeviceImageCache, EpochAwareStratifiedSampler
@@ -362,6 +364,38 @@ class RecoveryTests(unittest.TestCase):
     def test_consensus_gradients_are_weak_and_confined_to_supported_pixels(self):
         train, _, args = self.cpu_trainer()
         self.consensus_targets(args)
+        masks = torch.zeros(3, 17, 19)
+        masks[0, 6, 5] = 1
+        masks[2] = 1
+        self.check_masked_gradients(train, args, masks)
+
+    def test_wan_training_ignores_generated_pixels_even_next_to_observations(self):
+        train, _, args = self.cpu_trainer()
+        cameras = json.loads((self.root / args.transforms_file).read_text())[::3]
+        target = cameras[-1]
+        target["file_path"] = "diffusion/frame_00002.png"
+        (self.root / views.ANCHOR_FILE).write_text(json.dumps(cameras))
+        (self.root / "images").mkdir()
+        files = {i: [self.root / f"images/cam{i:02d}_{t:04d}.png" for t in range(3)] for i in range(2)}
+        masks = torch.zeros(3, 17, 19, dtype=torch.uint8)
+        for t in range(3):
+            for paths in files.values():
+                Image.new("RGB", (19, 17), (30, 0, 50)).save(paths[t])
+            masks[t, :, t::3] = 1
+            path = views.projection_path(self.root, t, target)
+            path.parent.mkdir()
+            image = Image.new("RGB", (19, 17))
+            image.putalpha(Image.fromarray(masks[t].numpy() * 255))
+            image.save(path)
+        views.refine_views(lambda video, mask: np.full_like(video, 255), self.root, cameras, 3)
+        views.finish_scene(self.root, files, 3, len(cameras), wan=True)
+        saves.finish_stage(self.root, saves.PREPARED)
+        cfg = OmegaConf.load(args.config)
+        args.consensus_views = cfg.ModelParams.consensus_views
+        args.lambda_lpips = cfg.OptimizationParams.lambda_lpips
+        self.check_masked_gradients(train, args, masks)
+
+    def check_masked_gradients(self, train, args, masks):
         args.iterations, args.densify_until_iter = 2, 0
         images = {}
 
@@ -379,8 +413,6 @@ class RecoveryTests(unittest.TestCase):
         real_loss = .8 * train.l1_loss(reference, target) + .2 * (1 - train.ssim(reference, target))
         (real_loss / 2).backward()
         weak = torch.full_like(reference, .02 * .8 / (2 * reference.numel()))
-        sparse = torch.zeros_like(reference)
-        sparse[:, 6, 5] = weak[:, 6, 5]
         with (patch.object(EpochAwareStratifiedSampler, "__iter__", ordered),
               patch.object(train, "differentiable_render_with_hexplane", render),
               patch.object(train, "ssim", wraps=train.ssim) as structural):
@@ -388,8 +420,9 @@ class RecoveryTests(unittest.TestCase):
                            True, False, 2, [], [0, 2], [0], args)
         structural.assert_called_once()
         train.PerceptualLoss.assert_not_called()
-        for key, expected in (("real", reference.grad), (0, sparse), (1, torch.zeros_like(weak)), (2, weak)):
-            torch.testing.assert_close(images[key].grad, expected, atol=1e-10, rtol=1e-5)
+        torch.testing.assert_close(images["real"].grad, reference.grad, atol=1e-10, rtol=1e-5)
+        for t, mask in enumerate(masks):
+            torch.testing.assert_close(images[t].grad, weak * mask, atol=1e-10, rtol=1e-5)
 
     def test_consensus_cold_resume_with_density_control_at_capacity(self):
         train, _, args = self.cpu_trainer()

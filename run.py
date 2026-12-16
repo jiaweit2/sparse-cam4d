@@ -14,7 +14,7 @@ from preprocess.runtime import (CAPTURE_SIZE, ROOT, RUNTIME, TRAIN_ITERATIONS, c
                                 ensure_python, prepare_runtime)
 from utils.checkpoints import (EXTRACTED, PREPARED, PROJECTED, checkpoint_path, finish_stage,
                                latest_checkpoint, sha256, stage_digest)
-from utils.video_options import geometry_options, training_options
+from utils.video_options import WAN_REFINEMENT, geometry_options, training_options
 
 
 VIDEO_TYPES = {".mp4", ".mov", ".mkv", ".avi", ".m4v", ".webm"}
@@ -129,7 +129,7 @@ def resume_scene(output, expected):
             raise ValueError(f"Refusing linked files in a resumed scene: {path}")
     capture = json.loads((output / "capture.json").read_text())
     check_capture_size(capture, output)
-    geometry_options(capture)
+    geometry_options(capture, preparing=not (output / PREPARED).is_file())
     if any(capture.get(k) != value for k, value in expected.items()):
         raise ValueError(f"Recordings, paths or settings changed for {output}; use a fresh --output path")
     model = output / "model"
@@ -216,6 +216,8 @@ def run(args):
             manifest = decode(videos, args.frames, scene / "images")
             manifest.update(expected)
             manifest.update(geometry)
+            if geometry["virtual_supervision"] == "wan":
+                manifest["wan_refinement"] = WAN_REFINEMENT
             (scene / "capture.json").write_text(json.dumps(manifest, indent=2))
             finish_stage(scene, EXTRACTED)
             lock_scene(stack, scene)
@@ -224,14 +226,21 @@ def run(args):
         if not staged:
             return
         # A batch can mix new scenes with older Wan training-only resumes.
-        wan_stages = []
+        need_wan = need_lpips = False
         for output, scene, stage, _ in staged:
-            policy = geometry_options(json.loads(((scene or output) / "capture.json").read_text()))
+            capture = json.loads(((scene or output) / "capture.json").read_text())
+            policy = geometry_options(capture)
             print(f"{output}: virtual supervision = {policy['virtual_supervision']}", flush=True)
-            if policy["virtual_supervision"] == "wan":
-                wan_stages.append(stage)
+            if policy["virtual_supervision"] != "wan":
+                continue
+            if stage != "train":
+                need_wan = True
+            elif "wan_refinement" not in capture:
+                need_lpips = True
+                print(f"{output}: resuming legacy Wan RGB targets including generated regions and LPIPS. "
+                      "Use a fresh results directory for masked supervision.", flush=True)
         prepare_runtime(training_only=all(stage == "train" for _, _, stage, _ in staged),
-                        wan=any(stage != "train" for stage in wan_stages), lpips=bool(wan_stages))
+                        wan=need_wan, lpips=need_lpips)
         # Publish all validated extractions before the first long-running scene.
         for output, scene, _, _ in staged:
             if scene is not None:

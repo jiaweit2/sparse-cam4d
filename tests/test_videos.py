@@ -267,8 +267,8 @@ class VideoTests(unittest.TestCase):
 
     @patch.dict(os.environ, SPARSECAM4D_VIRTUAL_SUPERVISION="wan")
     def check_720p_scene(self, edge):
-        for i, path in enumerate(sorted(self.videos.iterdir())):
-            record(path, i, size=(1280, 720))
+        for path in self.videos.iterdir():
+            record(path, 0, size=(1280, 720))
         originals = {p: p.read_bytes() for p in self.videos.iterdir()}
         with av.open(str(self.videos / "view 0.mp4")) as source:
             first = np.asarray(next(source.decode(video=0)).to_image())
@@ -277,9 +277,10 @@ class VideoTests(unittest.TestCase):
             self.assertEqual(video.shape, (5, 736, 1280, 3))
             self.assertEqual(observed.shape, video.shape[:3])
             self.assertFalse(observed[:, 0].any())
-            self.assertTrue(observed[:, 719].all())
+            self.assertTrue(observed[:2, 719, 128:-128].all())
             self.assertTrue((video[:, 720:] == video[:, 719:720]).all())
-            self.assertTrue((observed[:, 720:] == observed[:, 719:720]).all())
+            self.assertFalse(observed[:, 720:].any())
+            self.assertFalse(observed[2:].any())
             return np.full_like(video, 255)  # Must never replace trusted RGB.
 
         stages = []
@@ -293,6 +294,7 @@ class VideoTests(unittest.TestCase):
                 return  # No real GPU trainer, so there must be no success report.
             self.assertEqual(cmd[1:3], ["-m", "preprocess.views"])
             stages.append(cmd[3])
+            self.assertEqual(run.resume_scene(self.scene, {}), (cmd[3], None))
             with patch.object(sys, "argv", [str(arg) for arg in cmd[2:]]):
                 views.main()
 
@@ -306,10 +308,16 @@ class VideoTests(unittest.TestCase):
                 run.main()
 
         capture = json.loads((self.scene / "capture.json").read_text())
+        self.assertEqual(capture["wan_refinement"], run.WAN_REFINEMENT)
         self.assertEqual(capture["vggt_edge"], edge)
         self.assertEqual(capture["projection"], "cuda" if edge == 672 else "auto")
         self.assertEqual(stages, ["project", "refine", "train"])
-        prepare.assert_called_once_with(training_only=False, wan=True, lpips=True)
+        prepare.assert_called_once_with(training_only=False, wan=True, lpips=False)
+        with (patch.object(sys, "argv", [*args, "--resume"]), patch.object(run, "ensure_python"),
+              patch.object(run, "prepare_runtime") as prepare, patch.object(run, "train_scene") as train):
+            run.main()
+            train.assert_called_once_with(self.scene, "train", None)
+            prepare.assert_called_once_with(training_only=True, wan=False, lpips=False)
         load.assert_called_once_with()
         self.assertEqual(predict.call_count, 2)
         for t, call in enumerate(predict.call_args_list):
@@ -326,8 +334,8 @@ class VideoTests(unittest.TestCase):
         self.assertEqual(cfg.OptimizationParams.iterations, 30_000)
         self.assertEqual((cfg.batch_size, cfg.ModelParams.resolution), (2, 1))
         self.assertTrue(cfg.ModelParams.video_recovery)
-        self.assertFalse(cfg.ModelParams.consensus_views)
-        self.assertEqual(cfg.OptimizationParams.lambda_lpips, 0.2)
+        self.assertTrue(cfg.ModelParams.consensus_views)
+        self.assertEqual(cfg.OptimizationParams.lambda_lpips, 0)
         self.assertTrue(cfg.ModelHiddenParams.train_distortion)
         self.assertEqual(cfg.ModelParams.Ntime, 2)
         self.assertEqual(cfg.target_ts_train, [0, 1])
@@ -364,13 +372,15 @@ class VideoTests(unittest.TestCase):
                         rgba = np.asarray(image)
                     self.assertEqual(rgba.shape, (720, 1280, 4))
                     if i == 3 and t == 0:
-                        # At depth 2 the first virtual pose shifts this anchor left by 32 pixels.
-                        np.testing.assert_array_equal(rgba[719, :32, :3], first[719, 32:64])
+                        # The two nearest cameras shift by +/-32 pixels. One vote is insufficient.
+                        self.assertFalse(rgba[719, :32, 3].any())
+                        mean = np.stack((first[719, 64:128], first[719, :64])).mean(0).round()
+                        np.testing.assert_array_equal(rgba[719, 32:96, :3], mean)
                     self.assertTrue((rgba[0, :, 3] == 0).all())
-                    self.assertTrue((rgba[719, :, 3] == 255).all())
                     observed = rgba[..., 3] == 255
-                    np.testing.assert_array_equal(completed[observed], rgba[observed, :3])
-                    self.assertTrue((completed[~observed] == 255).all())
+                    np.testing.assert_array_equal(completed[..., 3], rgba[..., 3])
+                    np.testing.assert_array_equal(completed[observed], rgba[observed])
+                    self.assertTrue((completed[~observed, :3] == 255).all())
 
         with patch.dict(sys.modules, {"simple_knn._C": SimpleNamespace(distCUDA2=None)}):
             from scene.dataset_readers import readCamerasFromTransforms2
@@ -380,13 +390,25 @@ class VideoTests(unittest.TestCase):
                                           dataloader=True, camera_downsample=cfg.ModelParams.camera_downsample)
         cfg.ModelParams.data_device = "cpu"
         cameras = cameraList_from_camInfos(infos, 1, cfg.ModelParams)
-        data = SharedCameraDataset(cameras, False, None, None, cache_activate=False, rgb_cache_mib=1)
+        data = SharedCameraDataset(cameras, False, None, None, cache_activate=False, rgb_cache_mib=1,
+                                   consensus=cfg.ModelParams.consensus_views)
         self.assertEqual(len(data), 10)
         for idx in (0, -1):
             rgb, cam, mask = data[idx]
             self.assertEqual(cam.is_true_image, idx == 0)
             self.assertEqual(rgb.shape, (3, 720, 1280))
             self.assertEqual(mask.shape, (1, 720, 1280))
+            if cam.is_true_image:
+                self.assertTrue(mask.all())
+            else:
+                with Image.open(cam.image_path) as image:
+                    target = np.array(image)
+                np.testing.assert_array_equal(mask[0].numpy(), target[..., 3] == 255)
+                self.assertTrue((rgb[:, target[..., 3] == 0] == 1).all())
+                target[0, 0, 3] = 255
+                Image.fromarray(target).save(cam.image_path)
+        with self.assertRaisesRegex(ValueError, "corrupt scene"):
+            run.resume_scene(self.scene, capture)
 
     def test_resume_refuses_legacy_and_different_capture_profiles_before_any_stage(self):
         args = ["run.py", str(self.videos), "--output", str(self.scene)]
@@ -460,9 +482,10 @@ class VideoTests(unittest.TestCase):
                   self.assertRaisesRegex(SystemExit, "VIRTUAL_SUPERVISION conflicts")):
                 run.main()
             with patch.object(run, "decode", side_effect=AssertionError("decoded twice")):
-                run.main()
-                train.assert_called_with(self.scene, "project", None)
-                prepare.assert_called_with(training_only=False, wan=True, lpips=True)
+                prepare.reset_mock()
+                train.reset_mock()
+                with self.assertRaisesRegex(SystemExit, "Legacy Wan preprocessing"):
+                    run.main()
                 (self.scene / "vggt.ply").write_bytes(b"ply")
                 anchor = self.scene / views.ANCHOR_FILE
                 anchor.parent.mkdir(parents=True)
@@ -472,8 +495,10 @@ class VideoTests(unittest.TestCase):
                     path.parent.mkdir(parents=True)
                     path.write_bytes(b"projection")
                 run.finish_stage(self.scene, run.PROJECTED)
-                run.main()
-                train.assert_called_with(self.scene, "refine", None)
+                with self.assertRaisesRegex(SystemExit, "Legacy Wan preprocessing"):
+                    run.main()
+                prepare.assert_not_called()
+                train.assert_not_called()
                 (self.scene / "train.yaml").write_text("fixture")
                 (self.scene / views.TRANSFORMS_FILE).write_text('[{"file_path":"images/cam00_0000.png"}]')
                 run.finish_stage(self.scene, run.PREPARED)
@@ -668,7 +693,7 @@ class ProjectionTests(unittest.TestCase):
             poses[:, 0, 3] = np.arange(3) * scale + t * 10
             k[:, 0, 0] *= t + 1
             depth[:] = 8 * scale
-            depth[0] = (4 if t == 0 else 2) * scale
+            depth[:2] = (4 if t == 0 else 2) * scale
             return poses, k, depth, np.ones_like(confidence)
 
         with (tempfile.TemporaryDirectory() as tmp, patch.object(views, "load_vggt"),
@@ -679,49 +704,78 @@ class ProjectionTests(unittest.TestCase):
                 for t, path in enumerate(paths):
                     image = Image.new("RGB", (32, 16), (0, t, 0))
                     if i == 0:
-                        image.putpixel((18, 8), (255, t, 0))
+                        image.putpixel((18, 8), (250, t, 0))
+                        image.putpixel((17, 8), (255, t, 0))
+                    elif i == 1:
+                        image.putpixel((10 if t == 0 else 2, 8), (240, t, 0))
                     image.save(path)
             views.project_scene(scene, files, 1, virtual_supervision="wan")
             for t, x in enumerate([14, 10]):
                 path = scene / f"preprocess/time_{t:04d}/projected/frame_00001.png"
                 with Image.open(path) as image:
-                    self.assertEqual(image.getpixel((x, 8)), (255, t, 0, 255))
+                    self.assertEqual(image.getpixel((x, 8)), (245, t, 0, 255))
+                    self.assertEqual(image.getpixel((x - 1, 8)), (0, 0, 0, 0))
 
-    def test_overlap_and_padded_tail_are_not_extra_training_frames(self):
-        cam = dict(width=37, height=16, is_true_image=0, file_path="diffusion/frame_00001.png", id=1)
+    def test_wan_rejects_high_coverage_from_disagreeing_cameras(self):
+        with (tempfile.TemporaryDirectory() as tmp, patch.object(views, "load_vggt"),
+              patch.object(views, "predict_geometry", side_effect=geometry)):
+            scene = Path(tmp)
+            files = {i: [scene / f"{i}.png"] for i in range(3)}
+            for i, paths in files.items():
+                Image.new("RGB", (32, 16), (i * 80, 0, 0)).save(paths[0])
+            with self.assertRaisesRegex(ValueError, "Insufficient corroborated coverage .*time 0, camera 1"):
+                views.project_scene(scene, files, 1, projection="cpu", virtual_supervision="wan")
+
+    def test_wan_windows_share_real_time_and_never_promote_fills_or_padding(self):
+        targets = [dict(width=37, height=16, is_true_image=0, file_path=f"diffusion/frame_{i:05d}.png", id=i)
+                   for i in (1, 3)]
         with tempfile.TemporaryDirectory() as tmp:
             scene = Path(tmp)
-            for t in range(18):
-                path = views.projection_path(scene, t, cam)
-                path.parent.mkdir(parents=True)
-                (path.parent.parent / "diffusion").mkdir()
-                rgba = np.full((16, 37, 4), (t, 0, 0, 255), dtype=np.uint8)
-                rgba[:, 0] = 0
-                Image.fromarray(rgba).save(path)
+            for t in range(30):
+                for cam in targets:
+                    path = views.projection_path(scene, t, cam)
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    (path.parent.parent / "diffusion").mkdir(exist_ok=True)
+                    rgba = np.full((16, 37, 4), (t, cam["id"], 0, 255), dtype=np.uint8)
+                    rgba[:, [0, t + 1]] = 0
+                    Image.fromarray(rgba).save(path)
+
+            calls = []
 
             def refine(video, mask):
-                if len(video) == 17:
-                    self.assertEqual(video.shape, (17, 32, 64, 3))
-                    np.testing.assert_array_equal(video[:, 0, 0, 0], np.arange(17))
-                    return np.full_like(video, 200)
-                self.assertEqual(video.shape, (5, 32, 64, 3))
-                self.assertTrue(mask[0].all())
-                np.testing.assert_array_equal(video[:, 0, 0, 0], [200, 17, 17, 17, 17])
-                return np.full_like(video, 210)
+                start, camera = video[0, 0, 0, :2].tolist()
+                calls.append((start, camera))
+                times = np.arange(start, min(start + 17, 30))
+                padded = 9 if start == 24 else 17
+                self.assertEqual(video.shape, (padded, 32, 64, 3))
+                expected = np.zeros_like(mask)
+                expected[:len(times), :16, 1:37] = True
+                expected[np.arange(len(times)), :16, times + 1] = False
+                np.testing.assert_array_equal(mask, expected)
+                # Even in holes, seeds must come from this camera and timestamp.
+                for i in range(padded):
+                    self.assertTrue((video[i] == [min(start + i, 29), camera, 0]).all())
+                return np.full_like(video, 200 + start)
 
             with self.assertRaisesRegex(RuntimeError, "Invalid Wan2.2 output"):
-                views.refine_views(lambda video, mask: video[:-1], scene, [cam], 18)
+                views.refine_views(lambda video, mask: video[:-1], scene, targets, 30)
             self.assertEqual(list(scene.glob("preprocess/*/diffusion/*.png")), [])
-            views.refine_views(refine, scene, [cam], 18)
-            paths = sorted(scene.glob("preprocess/*/diffusion/*.png"))
-            self.assertEqual(len(paths), 18)
-            for t, path in enumerate(paths):
-                with Image.open(path) as image:
-                    self.assertEqual(image.size, (37, 16))
-                    self.assertEqual(image.getpixel((1, 0)), (t, 0, 0))
-                    self.assertEqual(image.getpixel((0, 0))[0], 200 if t < 17 else 210)
+            with patch.object(Image.Image, "save", autospec=True, side_effect=Image.Image.save) as save:
+                views.refine_views(refine, scene, [dict(is_true_image=1), *targets], 30)
+            self.assertEqual(calls, [(start, cam) for start in (0, 12, 24) for cam in (1, 3)])
+            self.assertEqual(save.call_count, 60)
+            for cam in targets:
+                for t in range(30):
+                    source = views.projection_path(scene, t, cam)
+                    with Image.open(source) as projection, Image.open(source.parent.parent / cam["file_path"]) as image:
+                        expected = np.array(projection)
+                        expected[expected[..., 3] == 0, :3] = 200 if t < 15 else 212 if t < 27 else 224
+                        np.testing.assert_array_equal(np.asarray(image), expected)
             Image.new("RGBA", (37, 16)).save(views.projection_path(scene, 0, cam))
             with self.assertRaisesRegex(ValueError, "Insufficient observed"):
+                views.read_projection(scene, 0, cam)
+            Image.new("RGBA", (37, 16), (1, 2, 3, 254)).save(views.projection_path(scene, 0, cam))
+            with self.assertRaisesRegex(ValueError, "binary projection mask"):
                 views.read_projection(scene, 0, cam)
 
 

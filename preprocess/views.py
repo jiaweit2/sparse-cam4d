@@ -28,6 +28,8 @@ MIN_COVERAGE = 0.2
 EMPTY = 0xffffffff
 DEPTH_TOLERANCE = 0.02
 COLOR_TOLERANCE = 24
+# Share a VAE endpoint and one four-frame group, keeping the stride aligned.
+CLIP_OVERLAP = 5
 
 
 def camera_poses(extrinsics, intrinsics):
@@ -280,7 +282,7 @@ def projection_path(scene, t, camera):
 
 
 def project_scene(scene, files, views_per_gap, *, vggt_edge=518, projection="auto", virtual_supervision="consensus"):
-    consensus = virtual_supervision == "consensus"
+    wan = virtual_supervision == "wan"
     model = load_vggt()
     with Image.open(next(iter(files.values()))[0]) as first:
         size = first.size
@@ -297,48 +299,37 @@ def project_scene(scene, files, views_per_gap, *, vggt_edge=518, projection="aut
                 inputs.append(np.asarray(image.resize(prediction_size, Image.Resampling.BICUBIC)))
         poses, intrinsics, depth, confidence = predict_geometry(model, np.stack(inputs))
         if t == 0:
-            device = projection_device(projection)
-            if consensus and device is None:
-                device = "cpu"
-            print(f"VGGT grid {prediction_size}, projection: {device or 'cpu'} ({projection})", flush=True)
+            device = projection_device(projection) or "cpu"
+            print(f"VGGT grid {prediction_size}, projection: {device} ({projection})", flush=True)
             cameras = camera_path(poses, intrinsics, prediction_size, size, views_per_gap)
             anchors = [c for c in cameras if c["is_true_image"]]
             targets = [c for c in cameras if not c["is_true_image"]]
-            if consensus:
+            if not wan:
                 for target in targets:
                     target["file_path"] = f"projected/frame_{target['id']:05d}.png"
         scale = depth_scale(anchors, poses)
         clouds = [unproject(cam, rgb, z * scale, conf, device)
                   for cam, rgb, z, conf in zip(anchors, images, depth, confidence, strict=True)]
-        concatenate = torch.cat if device else np.concatenate
         if t == 0:
-            cloud, rgb = (concatenate([source[i][source[2]] for source in clouds]) for i in (0, 1))
-            if device:
-                cloud, rgb = cloud.cpu().numpy(), rgb.cpu().numpy()
-            save_calibration(scene, cameras, cloud, rgb)
+            cloud, rgb = (torch.cat([source[i][source[2]] for source in clouds]) for i in (0, 1))
+            save_calibration(scene, cameras, cloud.cpu().numpy(), rgb.cpu().numpy())
             del cloud, rgb
         workspace = scene / "preprocess" / f"time_{t:04d}"
         (workspace / "projected").mkdir(parents=True, exist_ok=True)
-        if t == 0 or not consensus:
+        if t == 0 or wan:
             (workspace / "diffusion").mkdir(exist_ok=True)
             for path, cam in zip(paths, anchors, strict=True):
                 shutil.copyfile(path, workspace / cam["file_path"])
-        if consensus:
-            rasterize, sources = project_consensus, (clouds,)
-        else:
-            rasterize = project_tensor if device else project
-            sources = tuple(concatenate(parts) for parts in zip(*clouds))
-        del clouds
         for target in targets:
-            rgba = rasterize(target, *sources)
+            rgba = project_consensus(target, clouds)
             coverage = (rgba[..., 3] > 0).mean()
-            if consensus and t == 0:
+            if t == 0:
                 print(f"Virtual camera {target['id']}: {coverage:.1%} corroborated at time 0", flush=True)
-            if not consensus and coverage < MIN_COVERAGE:
-                raise ValueError(f"Insufficient projection coverage ({coverage:.1%}) at time {t}, "
+            if wan and coverage < MIN_COVERAGE:
+                raise ValueError(f"Insufficient corroborated coverage ({coverage:.1%}) at time {t}, "
                                  f"camera {target['id']}; check calibration and overlap")
             Image.fromarray(rgba).save(projection_path(scene, t, target))
-        del sources
+        del clouds
 
 
 def read_projection(scene, t, camera):
@@ -348,6 +339,8 @@ def read_projection(scene, t, camera):
             raise ValueError(f"Invalid projected image or mask: {path}")
         rgba = np.asarray(image)
     observed = rgba[..., 3] == 255
+    if np.any((rgba[..., 3] != 0) & ~observed):
+        raise ValueError(f"Expected a binary projection mask: {path}")
     if observed.mean() < MIN_COVERAGE:
         raise ValueError(f"Insufficient observed pixels: {path}")
     # Seed disocclusions from the same timestamp, not from a different time or view.
@@ -356,33 +349,41 @@ def read_projection(scene, t, camera):
 
 
 def refine_views(refine, scene, cameras, frames):
+    if frames < 2:
+        raise ValueError("Wan refinement requires at least two synchronized frames")
     targets = [cam for cam in cameras if not cam["is_true_image"]]
-    for cam in tqdm(targets, desc="Wan2.2 virtual cameras"):
-        previous = None
-        for start in range(0, frames - 1, CLIP_FRAMES - 1):
-            stop = min(start + CLIP_FRAMES, frames)
+    start = write_from = 0
+    while True:
+        stop = min(start + CLIP_FRAMES, frames)
+        # Select each timestamp from the window with more context at the seam.
+        write_until = stop if stop == frames else stop - CLIP_OVERLAP // 2
+        for cam in tqdm(targets, desc=f"Wan2.2 frames {start}-{stop - 1}"):
+            # Re-read real projections in the overlap. Never feed completions back.
             clip = [read_projection(scene, t, cam) for t in range(start, stop)]
-            if previous is not None:
-                clip[0] = previous, np.ones_like(clip[0][1])
             rgb, observed = (np.stack(parts) for parts in zip(*clip))
+            del clip
             length, height, width = observed.shape
             pad = ((0, (1 - length) % 4), (0, -height % 32), (0, -width % 32))
             video = np.pad(rgb, (*pad, (0, 0)), mode="edge")
-            mask = np.pad(observed, pad, mode="edge")
+            mask = np.pad(observed, pad, mode="constant", constant_values=False)
             result = refine(video, mask)
             if not isinstance(result, np.ndarray) or result.shape != video.shape or result.dtype != np.uint8:
                 raise RuntimeError(f"Invalid Wan2.2 output at time {start}, camera {cam['id']}")
-            completed = np.where(observed[..., None], rgb, result[:length, :height, :width])
-            for offset in range(int(previous is not None), length):
-                workspace = scene / "preprocess" / f"time_{start + offset:04d}"
-                Image.fromarray(completed[offset]).save(workspace / cam["file_path"])
-            previous = completed[-1].copy()
+            for t in range(write_from, write_until):
+                i = t - start
+                completed = np.where(observed[i, ..., None], rgb[i], result[i, :height, :width])
+                rgba = np.dstack((completed, observed[i].astype(np.uint8) * 255))
+                workspace = scene / "preprocess" / f"time_{t:04d}"
+                Image.fromarray(rgba).save(workspace / cam["file_path"])
+        if stop == frames:
+            break
+        start, write_from = stop - CLIP_OVERLAP, write_until
 
 
-def finish_scene(scene, files, frames, num_views, *, consensus=False):
+def finish_scene(scene, files, frames, num_views, *, wan=False):
     extend_anchor_to_all_timestamps(
         scene / ANCHOR_FILE, scene / TRANSFORMS_FILE, files, depth_folder=None,
-        diffusion_dir="projected" if consensus else "diffusion",
+        diffusion_dir="diffusion" if wan else "projected",
     )
     config = OmegaConf.create({
         "gaussian_dim": 4, "rot_4d": True, "time_duration": [0.0, 1.0],
@@ -391,15 +392,15 @@ def finish_scene(scene, files, frames, num_views, *, consensus=False):
         "ModelParams": {
             "source_path": str(scene), "model_path": str(scene / "model"),
             "transforms_file": TRANSFORMS_FILE, "ply_file": CLOUD_FILE,
-            "experiment_name": "consensus" if consensus else "wan22_5b", "Ntime": frames, "frame_ratio": 0.1,
+            "experiment_name": "wan22_5b" if wan else "consensus", "Ntime": frames, "frame_ratio": 0.1,
             "resolution": 1, "camera_downsample": 1, "eval": True, "dataloader": True,
             "loader_workers": 0, "rgb_cache_mib": 2304, "video_recovery": True,
-            "consensus_views": consensus,
+            "consensus_views": True,
         },
         "PipelineParams": {"eval_shfs_4d": True},
         "OptimizationParams": {
             "iterations": TRAIN_ITERATIONS, "densify_until_num_points": 600_000,
-            "lambda_lpips": 0.0 if consensus else 0.2, "lambda_depth": 0.0,
+            "lambda_lpips": 0.0, "lambda_depth": 0.0,
             "lambda_pose": 1.0, "cam_optim_from_iter": 1000,
         },
         "ModelHiddenParams": {
@@ -423,7 +424,8 @@ def main():
     scene = args.scene.resolve()
     capture = json.loads((scene / "capture.json").read_text())
     check_capture_size(capture, scene)
-    geometry = geometry_options(capture)
+    geometry = geometry_options(capture, preparing=True)
+    wan = geometry["virtual_supervision"] == "wan"
     if (capture.get("model") != WAN_REPO or capture.get("revision") != WAN_REVISION
             or capture.get("lora") != LORA_REPO or capture.get("lora_revision") != LORA_REVISION):
         raise ValueError(f"Expected a fresh Wan2.2 TI2V-5B + NonAR DMD LoRA capture: {scene / 'capture.json'}")
@@ -438,12 +440,11 @@ def main():
         if (sum(c["is_true_image"] for c in cameras) != len(files)
                 or len(cameras) != (len(files) - 1) * (capture["views_per_gap"] + 1) + 1):
             raise ValueError("Camera path does not match the input views")
-        consensus = geometry["virtual_supervision"] == "consensus"
-        if not consensus:
+        if wan:
             from .wan import WanRefiner
 
             refine_views(WanRefiner(), scene, cameras, frames)
-        finish_scene(scene, files, frames, len(cameras), consensus=consensus)
+        finish_scene(scene, files, frames, len(cameras), wan=wan)
         finish_stage(scene, PREPARED)
 
 

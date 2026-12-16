@@ -6,7 +6,12 @@ New scenes use per-timestamp VGGT projections in `views.py`. The alpha mask
 in `projected/` selects virtual pixels supported by at least two real cameras.
 The launcher downloads only VGGT weights for this mode. Set
 `SPARSECAM4D_VIRTUAL_SUPERVISION=wan` for experimental completion with Wan2.2
-5B and the four-step LoRA. Older 720p scenes resume in Wan mode.
+5B and the four-step LoRA. All virtual cameras use the same 17-frame windows
+with five frames of overlap, reusing only real projections as context.
+Completed `diffusion/` targets keep the projection mask in alpha. Generated
+RGB is for inspection only and contributes no image or perceptual loss.
+Already prepared legacy Wan scenes keep their original training objective;
+use a fresh output directory for the [masked workflow](../README.md#experimental-novel-views).
 The [standalone downloader](../README.md#download-models-only-optional)
 prefetches the full Wan preset. Do not run the legacy stages below first.
 

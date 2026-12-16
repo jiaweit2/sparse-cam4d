@@ -2,7 +2,10 @@
 import os
 
 
-def geometry_options(capture=None):
+WAN_REFINEMENT = "consensus-v1"
+
+
+def geometry_options(capture=None, *, preparing=False):
     supervision = os.getenv("SPARSECAM4D_VIRTUAL_SUPERVISION")
     if supervision is not None and supervision not in ("consensus", "wan"):
         raise ValueError("SPARSECAM4D_VIRTUAL_SUPERVISION must be consensus or wan")
@@ -23,6 +26,12 @@ def geometry_options(capture=None):
     if supervision is not None and supervision != saved_supervision:
         raise ValueError(f"SPARSECAM4D_VIRTUAL_SUPERVISION conflicts with saved mode {saved_supervision}; "
                          "unset it to resume or use a fresh --output path")
+    if "wan_refinement" in capture:
+        if saved_supervision != "wan" or capture["wan_refinement"] != WAN_REFINEMENT:
+            raise ValueError(f"Invalid wan_refinement in capture.json: {capture['wan_refinement']!r}")
+    elif preparing and saved_supervision == "wan":
+        raise ValueError("Legacy Wan preprocessing cannot certify multi-camera masks; keep the old scene "
+                         "and start in a fresh results directory without --resume")
     saved_edge = capture.get("vggt_edge", 518)
     saved_projection = capture.get("projection", "cpu")
     if (("vggt_edge" in capture) != ("projection" in capture)
