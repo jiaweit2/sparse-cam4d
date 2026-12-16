@@ -262,7 +262,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             yield from training_dataloader
 
     workers = training_workers() if dataset.video_recovery else 1
-    rgb_only = dataset.video_recovery and not (opt.lambda_depth or opt.lambda_flow)
+    reuse_backward = dataset.video_recovery and not any(
+        (opt.lambda_depth, opt.lambda_flow, opt.lambda_motion, opt.lambda_lifespan))
     prefetch = dataset.video_recovery and training_flag("PREFETCH", default=True)
     compile_ssim = dataset.video_recovery and training_flag("COMPILE") and opt.lambda_dssim > 0
     ssim_kernels = [CompiledSSIM() if compile_ssim else None for _ in range(workers)]
@@ -356,7 +357,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 render_pkg = differentiable_render_with_hexplane(
                     viewpoint_cam, differentiable_cam, gaussians, pipe, background,
                     apply_distortion=(iteration >= hyper.distortion_optim_from_iter), # apply distortion fields after warmup stage
-                    rgb_only=rgb_only,
+                    rgb_only=reuse_backward,
                     screen_grad=not dataset.video_recovery or collect or (densifying and batch_size == 1),
                     time_logger=time_logger, batch_idx=batch_idx
                 )
@@ -475,8 +476,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 # Real video samples have RGB + independent pose regularization.
                 # Capture the incoming time gradient before leaf accumulation, not
                 # the previous sample's gradient or a second rasterizer backward.
-                reuse = (collect and dataset.video_recovery and not any(
-                    (opt.lambda_depth, opt.lambda_flow, opt.lambda_motion, opt.lambda_lifespan)))
+                reuse = collect and reuse_backward
                 if reuse:
                     incoming = []
                     hook = gaussians._t.register_hook(lambda grad: incoming.append(grad[:, 0].detach().clone()))

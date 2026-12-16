@@ -255,7 +255,11 @@ def differentiable_render_with_hexplane(
     if rgb_only:
         screenspace_points = pc.get_xyz.new_zeros(()).expand_as(pc.get_xyz).requires_grad_(screen_grad)
     else:
-        screenspace_points = torch.zeros_like(pc.get_xyz, requires_grad=screen_grad)
+        screenspace_points = torch.zeros_like(pc.get_xyz)
+        if screen_grad and torch.is_grad_enabled():
+            # Single-view densification reads both autograd.grad and backward contributions.
+            screenspace_points = screenspace_points.requires_grad_() + 0
+            screenspace_points.retain_grad()
 
     # Set up rasterization configuration
     if rgb_only and not (differentiable_camera.fl_x.requires_grad or differentiable_camera.fl_y.requires_grad):

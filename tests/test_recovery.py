@@ -502,6 +502,43 @@ class RecoveryTests(unittest.TestCase):
         self.assertEqual(messages.count("demand "), 2)
         self.assertEqual(saves.sha256(cursor), digest)
 
+    def test_single_view_densification_retains_both_passes_only_for_full_rendering(self):
+        def rasterizer(raster_settings):
+            def rasterize(means2D, ts, **kwargs):
+                # Positive unit L1 derivative for the first point's x coordinate.
+                image = (1 + means2D[0, 0] + ts.mean() * 0).expand(3, 17, 19)
+                return image, torch.ones(len(ts)), None, None, None, None
+            return rasterize
+
+        train, _, args = self.cpu_trainer(rasterizer)
+        args.iterations, args.lambda_dssim = 1, 0.
+        from scene.cameras import Camera
+        self.enterContext(patch.object(Camera, "flow", None, create=True))
+        self.enterContext(patch("utils.general_utils.torch", train.torch))
+        self.enterContext(patch.object(EpochAwareStratifiedSampler, "__iter__", lambda s: iter(s.real_idxs)))
+        self.enterContext(patch.object(train, "training_workers", return_value=1))
+        original = train.MixGaussianModel.add_densification_stats
+        observed = []
+
+        def record(model, points, *values):
+            original(model, points, *values)
+            observed.append((points.is_leaf, model.xyz_gradient_accum[0, 0].item()))
+
+        self.enterContext(patch.object(train.MixGaussianModel, "add_densification_stats", record))
+        for video, aux in ((False, None), (True, None), (True, "depth"), (True, "flow"),
+                           (True, "motion"), (True, "lifespan")):
+            with self.subTest(video=video, aux=aux):
+                args.video_recovery = video
+                for name in ("depth", "flow", "motion", "lifespan"):
+                    setattr(args, f"lambda_{name}", float(name == aux))
+                observed.clear()
+                train.training(args, args, args, [], [], None, True, -1, 4, [0, 1], 3, 1,
+                               True, False, 1, [], [0, 2], [0], args)
+                (leaf, accumulated), = observed
+                one_pass = video and aux is None
+                self.assertAlmostEqual(accumulated, 1. if one_pass else 2., places=5)
+                self.assertEqual(leaf, one_pass)
+
     def test_only_real_views_contribute_to_visibility_and_per_point_normalization(self):
         train, _, _ = self.cpu_trainer(Mock())
 

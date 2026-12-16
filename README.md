@@ -526,9 +526,10 @@ More frames also increase training memory and disk use.
    point and time gradients during normal backpropagation rather than
    running a second rasterizer backward. Collection stops at iteration
    15,000 or while the 600,000-point limit is reached.
-   With depth and flow losses off, the training rasterizer skips auxiliary
-   images and their gradients. It still sorts by depth and tracks visibility
-   and transmittance for RGB blending. Camera gradients run only for trainable
+   With depth, flow, motion and lifespan losses off, the one-pass video
+   rasterizer skips auxiliary images and their gradients. It still sorts by
+   depth and tracks visibility and transmittance for RGB blending.
+   Camera gradients run only for trainable
    inputs, so pose updates stop after step 7,000. Cached opaque RGB targets
    skip all-ones mask operations; actual alpha masks still weight the losses.
    VGGT, Wan and training run in separate processes. This workflow skips
