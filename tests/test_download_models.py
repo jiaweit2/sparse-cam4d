@@ -87,6 +87,32 @@ class DownloadTests(unittest.TestCase):
             self.assertEqual(loss.path.read_bytes(), b"abcdef")
             self.assertFalse(self.asset.path.exists())
 
+    def test_dual_build_uses_sm75_and_native_attention_before_importing_models(self):
+        (self.root / "cuda-12.4.1").mkdir()
+        library = self.root / "nvidia/cuda_runtime/lib"
+        library.mkdir(parents=True)
+        commands = []
+
+        def log_command(*args):
+            commands.append(args)
+            if args[-1] == "import train" or "WanRefiner" in str(args[-1]):
+                self.assertEqual(os.environ["TORCH_CUDA_ARCH_LIST"], "7.5")
+                self.assertEqual(os.environ["TORCH_EXTENSIONS_DIR"], str(self.root / "extensions-t4"))
+                self.assertEqual(os.environ["DIFFUSERS_ATTN_BACKEND"], "native")
+                self.assertEqual(os.environ["HF_ENABLE_PARALLEL_LOADING"], "0")
+                self.assertEqual(os.environ["LD_LIBRARY_PATH"], f"{library}:/host")
+
+        with (patch.dict(os.environ, SPARSECAM4D_GPU_PROFILE="dual-t4", LD_LIBRARY_PATH="/host"),
+              patch.object(runtime, "ENV", self.root), patch.object(runtime, "RUNTIME", self.root),
+              patch.object(runtime.sysconfig, "get_path", return_value=str(self.root)),
+              patch.object(runtime, "command", log_command), patch.object(runtime, "download_weights") as download):
+            runtime.prepare_runtime()
+        self.assertEqual(commands[0][-1], "preprocess/submodules/VGGT")
+        self.assertTrue(any("--no-build-isolation" in args for args in commands))
+        self.assertIn((sys.executable, "-c", "import train"), commands)
+        self.assertIn("WanRefiner", commands[-1][-1])
+        download.assert_called_once_with(training_only=False, wan=True, lpips=True)
+
     def test_consensus_skips_wan_and_fetches_alexnet_only_for_mixed_legacy_training(self):
         geometry = self.asset._replace(path=self.root / "vggt" / "model.pt")
         loss = self.asset._replace(path=self.root / "torch" / "loss.pth")

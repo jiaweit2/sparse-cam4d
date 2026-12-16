@@ -13,6 +13,7 @@ from tempfile import TemporaryDirectory
 from urllib.request import urlopen
 
 from download_models import TORCH_HOME, WEIGHTS, download_weights
+from utils.video_options import gpu_profile
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -23,6 +24,7 @@ SUBMODULES = ROOT / "preprocess/submodules"
 CAPTURE_SIZE = (1280, 720)
 CLIP_FRAMES = 17
 TRAIN_ITERATIONS = 30_000
+SMOKE_STEPS = 4
 VIDEO_DEPS = {"av": "15.1.0", "pillow": "11.2.1"}
 
 
@@ -50,7 +52,9 @@ def ensure_python(check_input):
         for tool in ("git", "gcc", "g++", "nvidia-smi"):
             if not shutil.which(tool):
                 raise RuntimeError(f"Missing {tool}: install Git, build-essential and the NVIDIA driver (see README)")
-        if int(subprocess.check_output(["gcc", "-dumpversion"]).split(b".")[0]) not in range(9, 14):
+        gcc = int(subprocess.check_output(["gcc", "-dumpversion"]).split(b".")[0])
+        if gcc not in range(9, 14) or (gpu_profile() == "dual-t4"
+                                     and int(subprocess.check_output(["g++", "-dumpversion"]).split(b".")[0]) != gcc):
             raise RuntimeError("CUDA 12.4 needs a supported GCC/G++ pair (use Ubuntu GCC 11-13)")
         if " " in str(ROOT):
             raise ValueError("Clone into a path without spaces for the CUDA/Ninja build")
@@ -60,8 +64,14 @@ def ensure_python(check_input):
         command("nvidia-smi", "-L")
         return
     if not UV.exists():
-        command(sys.executable, "-m", "venv", UV.parents[1])
-        command(UV.parent / "python", "-m", "pip", "install", "uv==0.8.22")
+        if gpu_profile() == "dual-t4":
+            # Kaggle's notebook Python can lack venv/ensurepip. Bootstrap only
+            # the private uv binary, never change the notebook's site packages.
+            command(sys.executable, "-m", "pip", "install", "--no-deps", "--no-cache-dir",
+                    "--target", UV.parents[1], "uv==0.8.22")
+        else:
+            command(sys.executable, "-m", "venv", UV.parents[1])
+            command(UV.parent / "python", "-m", "pip", "install", "uv==0.8.22")
     python = ENV / "bin/python"
     if not python.exists():
         command(UV, "venv", "--python", "3.11.13", ENV)
@@ -101,10 +111,36 @@ def cuda_toolkit():
     # ATen also includes cuBLAS, cuSPARSE and cuSOLVER headers from Torch's wheels.
     nvidia = Path(sysconfig.get_path("purelib")) / "nvidia"
     os.environ["CPATH"] = ":".join(map(str, [target / "include", *sorted(nvidia.glob("*/include"))]))
-    os.environ["TORCH_EXTENSIONS_DIR"] = str(RUNTIME / "extensions")
+    dual = gpu_profile() == "dual-t4"
+    os.environ["TORCH_EXTENSIONS_DIR"] = str(RUNTIME / ("extensions-t4" if dual else "extensions"))
+    if dual:
+        os.environ["TORCH_CUDA_ARCH_LIST"] = "7.5"
     os.environ.setdefault("MAX_JOBS", "1")
     os.environ.setdefault("TORCHINDUCTOR_COMPILE_THREADS", "1")
     command(target / "bin/nvcc", "--version")
+
+
+def preflight_cuda():
+    import torch
+
+    if gpu_profile() == "dual-t4":
+        if not torch.cuda.is_available() or torch.cuda.device_count() != 2:
+            raise RuntimeError("dual-t4 requires exactly two visible Tesla T4 GPUs")
+        for rank in range(2):
+            gpu = torch.cuda.get_device_properties(rank)
+            free, _ = torch.cuda.mem_get_info(rank)
+            print(f"cuda:{rank} {gpu.name} SM {gpu.major}.{gpu.minor}: {free // 2**20} MiB free "
+                  f"of {gpu.total_memory // 2**20} MiB", flush=True)
+            if ("T4" not in gpu.name.split() or (gpu.major, gpu.minor) != (7, 5)
+                    or gpu.total_memory < 14 * 1024**3 or free < 13.5 * 1024**3):
+                raise RuntimeError(f"cuda:{rank} needs an SM 7.5 T4 with at least 14 GiB total and 13.5 GiB free")
+        return
+    if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
+        raise RuntimeError("CUDA 12.4 / BF16 unavailable. Check the NVIDIA driver and CUDA_VISIBLE_DEVICES.")
+    gpu = torch.cuda.get_device_properties(0)
+    print(gpu)
+    if gpu.total_memory < 23 * 1024**3:
+        raise RuntimeError("This single-GPU training workflow requires a 24 GB GPU.")
 
 
 def prepare_runtime(training_only=False, *, wan=True, lpips=True):
@@ -113,18 +149,22 @@ def prepare_runtime(training_only=False, *, wan=True, lpips=True):
     lock = ROOT / "preprocess/video.lock"
     install = [UV, "pip", "install", "--python", sys.executable]
     command(*install, "-r", lock)
-    command(sys.executable, "-c", """
-import torch
-if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
-    raise SystemExit("CUDA 12.4 / BF16 unavailable. Check the NVIDIA driver and CUDA_VISIBLE_DEVICES.")
-gpu = torch.cuda.get_device_properties(0)
-print(gpu)
-if gpu.total_memory < 23 * 1024**3:
-    raise SystemExit("This single-GPU training workflow requires a 24 GB GPU.")
-""")
+    dual = gpu_profile() == "dual-t4"
+    if dual:
+        # Prefer the CUDA 12.4 wheel libraries over the notebook's host toolkit.
+        nvidia = Path(sysconfig.get_path("purelib")) / "nvidia"
+        libraries = [str(path) for path in sorted(nvidia.glob("*/lib"))]
+        if os.environ.get("LD_LIBRARY_PATH"):
+            libraries.append(os.environ["LD_LIBRARY_PATH"])
+        os.environ["LD_LIBRARY_PATH"] = ":".join(libraries)
+        os.environ["DIFFUSERS_ATTN_BACKEND"] = "native"
+    os.environ["HF_ENABLE_PARALLEL_LOADING"] = "0"
+    command(sys.executable, "-c", "from preprocess.runtime import preflight_cuda; preflight_cuda()")
     cuda_toolkit()
     native = ROOT / "simple-knn"
     digest = hashlib.sha256(lock.read_bytes())
+    if dual:
+        digest.update(b"sm_75")
     for path in sorted(native.iterdir()):
         if path.suffix in (".cu", ".h", ".cpp", ".py"):
             digest.update(path.read_bytes())
@@ -133,8 +173,6 @@ if gpu.total_memory < 23 * 1024**3:
         command(*install, "--no-build-isolation", "--no-deps", "--reinstall", native)
     os.environ["SPARSECAM4D_MODEL_DIR"] = str(WEIGHTS)
     os.environ["TORCH_HOME"] = str(TORCH_HOME)
-    # Diffusers reads this at import. Map one checkpoint shard at a time.
-    os.environ["HF_ENABLE_PARALLEL_LOADING"] = "0"
     # Build the JIT rasterizer before downloading the models.
     command(sys.executable, "-c", "import train")
     stamp.write_text(digest.hexdigest())

@@ -1,9 +1,12 @@
 """Fixed-rig projection and temporal completion for native SparseCam4D."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from contextlib import nullcontext
 from dataclasses import dataclass
 import json
 from pathlib import Path
 import shutil
+from threading import Event
 
 import numpy as np
 import torch
@@ -15,8 +18,8 @@ from tqdm import tqdm
 
 from download_models import LORA_REPO, LORA_REVISION, VGGT_DIR, WAN_REPO, WAN_REVISION
 from utils.checkpoints import CALIBRATION, PREPARED, PROJECTED, SPATIAL, TEMPORAL, finish_stage
-from utils.video_options import ENHANCED, VIDEO_POLICY, WAN_REFINEMENTS, appearance_path, geometry_options
-from .runtime import CLIP_FRAMES, TRAIN_ITERATIONS, check_capture_size
+from utils.video_options import ENHANCED, VIDEO_POLICY, WAN_REFINEMENTS, appearance_path, geometry_options, gpu_profile
+from .runtime import CLIP_FRAMES, SMOKE_STEPS, TRAIN_ITERATIONS, check_capture_size
 from .utils.sfm_utils import store_ply_with_time
 from .utils.transforms_utils import extend_anchor_to_all_timestamps
 
@@ -100,15 +103,19 @@ def load_vggt(device="cuda"):
     model.load_state_dict(torch.load(VGGT_DIR / "model.pt", map_location="cpu", weights_only=True, mmap=True),
                           assign=True)
     model.point_head = model.track_head = None
+    if gpu_profile() == "dual-t4":
+        return model.to(device=device, dtype=torch.float32).eval()
     return model.to(device).eval()
 
 
 def predict_geometry(model, rgb):
     from vggt.utils.pose_enc import pose_encoding_to_extri_intri
 
-    images = torch.from_numpy(rgb).permute(0, 3, 1, 2).cuda().float() / 255
+    dual = gpu_profile() == "dual-t4"
+    images = torch.from_numpy(rgb).permute(0, 3, 1, 2).to(next(model.parameters()).device, torch.float32) / 255
     with torch.no_grad():
-        with torch.autocast("cuda", dtype=torch.bfloat16):
+        # Turing cannot run BF16, and FP16 can overflow on VGGT activations.
+        with nullcontext() if dual else torch.autocast("cuda", dtype=torch.bfloat16):
             prediction = model(images)
         extrinsics, intrinsics = pose_encoding_to_extri_intri(prediction["pose_enc"].float(), images.shape[-2:])
     extrinsics = extrinsics[0].cpu().numpy()
@@ -117,6 +124,8 @@ def predict_geometry(model, rgb):
     confidence = prediction["depth_conf"][0].float().cpu().numpy()
     if depth.shape != rgb.shape[:3] or confidence.shape != depth.shape:
         raise RuntimeError("VGGT depth/confidence does not match the synchronized input")
+    if dual and not (np.isfinite(depth).all() and np.isfinite(confidence).all()):
+        raise ValueError(f"Non-finite FP32 VGGT depth or confidence on {images.device}")
     return camera_poses(extrinsics, intrinsics), intrinsics, depth, confidence
 
 
@@ -394,37 +403,36 @@ def projection_path(scene, t, camera):
     return scene / "preprocess" / f"time_{t:04d}" / "projected" / Path(camera["file_path"]).name
 
 
-def _aligned_frames(model, files, size, prediction_size):
-    for t, paths in enumerate(zip(*files.values(), strict=True)):
-        images, inputs = [], []
-        for path in paths:
-            with Image.open(path) as image:
-                if image.size != size or image.mode != "RGB":
-                    raise ValueError(f"Inconsistent capture size: {path}")
-                images.append(np.asarray(image))
-                inputs.append(np.asarray(image.resize(prediction_size, Image.Resampling.BICUBIC)))
-        inputs = np.stack(inputs)
-        poses, intrinsics, depth, confidence = predict_geometry(model, inputs)
-        if t == 0:
-            # Normalize every depth map to the original VGGT gauge, not the
-            # adjusted baselines. In particular frame zero stays at scale one.
-            anchors = [{"id": i, "position": pose[:3, 3]} for i, pose in enumerate(poses)]
-        depth = depth * depth_scale(anchors, poses)
-        trusted = np.stack([depth_trust(cam, z, conf)
-                            for cam, z, conf in zip(anchors, depth, confidence, strict=True)])
-        yield poses, intrinsics, RigFrame(paths, images, inputs, depth, trusted)
+def _rig_frame(model, paths, size, prediction_size, reference=None):
+    images, inputs = [], []
+    for path in paths:
+        with Image.open(path) as image:
+            if image.size != size or image.mode != "RGB":
+                raise ValueError(f"Inconsistent capture size: {path}")
+            images.append(np.asarray(image))
+            inputs.append(np.asarray(image.resize(prediction_size, Image.Resampling.BICUBIC)))
+    inputs = np.stack(inputs)
+    poses, intrinsics, depth, confidence = predict_geometry(model, inputs)
+    if reference is not None:
+        depth = depth * depth_scale(reference, poses)
+    trusted = np.stack([depth_trust({"id": i}, z, conf)
+                        for i, (z, conf) in enumerate(zip(depth, confidence, strict=True))])
+    return poses, intrinsics, RigFrame(paths, images, inputs, depth, trusted)
 
 
 def project_scene(scene, files, views_per_gap, *, vggt_edge=518, projection="auto", virtual_supervision="consensus",
                   matched_video=True, trajectory="linear", calibrate=False):
     wan = virtual_supervision in WAN_REFINEMENTS
     real_only = virtual_supervision == "real"
-    model = load_vggt()
+    dual = gpu_profile() == "dual-t4"
+    model = load_vggt(device="cuda:0") if dual else load_vggt()
     with Image.open(next(iter(files.values()))[0]) as first:
         size = first.size
     prediction_size = tuple(max(1, round((vggt_edge // 14) * dim / max(size))) * 14 for dim in size)
-    frames = _aligned_frames(model, files, size, prediction_size)
-    poses, intrinsics, current = next(frames)
+    groups = list(zip(*files.values(), strict=True))
+    poses, intrinsics, initial = _rig_frame(model, groups[0], size, prediction_size)
+    # Both shards align depth to the unadjusted time-zero VGGT gauge.
+    reference = [{"position": pose[:3, 3].copy()} for pose in poses]
     color_model = None
     if calibrate:
         from .calibration import refine_rig
@@ -444,24 +452,72 @@ def project_scene(scene, files, views_per_gap, *, vggt_edge=518, projection="aut
             color_model = None
     cameras = camera_path(poses, intrinsics, size if calibrate else prediction_size, size,
                           0 if real_only else views_per_gap, subject_arc=trajectory == "arc150" and not real_only)
-    device = projection_device(projection) or "cpu"
-    print(f"VGGT grid {prediction_size}, projection: {device} ({projection})", flush=True)
     anchors = [c for c in cameras if c["is_true_image"]]
     targets = [c for c in cameras if not c["is_true_image"]]
     if real_only:
-        for cam, path in zip(anchors, current.paths, strict=True):
+        for cam, path in zip(anchors, initial.paths, strict=True):
             cam["file_path"] = f"images/{path.name}"
     elif not wan:
         for target in targets:
             target["file_path"] = f"projected/frame_{target['id']:05d}.png"
 
-    previous = None
-    count = 1 if real_only else len(next(iter(files.values())))
+    count = 1 if real_only else len(groups)
     print(f"{len(anchors)} real + {len(targets)} virtual cameras, {len(targets) * count} virtual images", flush=True)
+    models = [model]
+    if dual and not real_only:
+        # Accelerate patches module registration while constructing the model.
+        # Finish both loads before either thread starts its projection loop.
+        models.append(load_vggt(device="cuda:1"))
+    stop = Event()
+
+    def project_range(rank, owned):
+        def read(t):
+            if stop.is_set():
+                raise RuntimeError("Projection cancelled after the other shard failed")
+            if t == 0:
+                return initial
+            return _rig_frame(models[rank], groups[t], size, prediction_size, reference)[2]
+
+        with torch.cuda.device(rank) if dual else nullcontext():
+            device = projection_device(projection) or "cpu"
+            label = f"VGGT FP32 cuda:{rank}" if dual else "VGGT"
+            print(f"{label} grid {prediction_size}, "
+                  f"frames {owned.start}-{owned.stop - 1}, projection: {device} ({projection})", flush=True)
+            coverage = _project_frames(scene, cameras, read, owned, count, size, device, color_model,
+                                       wan=wan, matched_video=matched_video)
+            if dual:
+                torch.cuda.synchronize(rank)
+                peak = torch.cuda.max_memory_allocated(rank)
+                if not peak:
+                    raise RuntimeError(f"No VGGT activity recorded for cuda:{rank}")
+                print(f"VGGT cuda:{rank}: wrote {len(owned)} timestamps, peak {peak // 2**20} MiB", flush=True)
+            return coverage
+
+    if len(models) == 1:
+        coverage_sum = project_range(0, range(count))
+    else:
+        split = (count + 1) // 2
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            jobs = [pool.submit(project_range, 0, range(split)), pool.submit(project_range, 1, range(split, count))]
+            try:
+                coverage_sum = sum(job.result() for job in as_completed(jobs))
+            finally:
+                stop.set()
+    if targets:
+        print(f"Mean corroborated area by virtual camera (%): {(100 * coverage_sum / count).round(2)}", flush=True)
+
+
+def _project_frames(scene, cameras, read, owned, count, size, device, color_model, *, wan, matched_video):
+    anchors = [c for c in cameras if c["is_true_image"]]
+    targets = [c for c in cameras if not c["is_true_image"]]
+    # Only the core is written. The two boundary reads are neighboring shards'
+    # original synchronized frames, never interpolated depths or generated RGB.
+    previous = read(owned.start - 1) if owned.start else None
+    current = read(owned.start)
     guidance = wan and matched_video
     coverage_sum = np.zeros(len(targets))
-    for t in tqdm(range(count), desc="VGGT calibration" if real_only else "VGGT projections"):
-        following = next(frames)[2] if t + 1 < count else None
+    for t in tqdm(owned, desc="VGGT projections" if targets else "VGGT calibration"):
+        following = read(t + 1) if t + 1 < count else None
         clouds, stationary = [], []
         for i, cam in enumerate(anchors):
             trusted = current.trusted[i]
@@ -474,8 +530,8 @@ def project_scene(scene, files, views_per_gap, *, vggt_edge=518, projection="aut
             cloud, rgb = (torch.cat([source[i][source[2]] for source in clouds]) for i in (0, 1))
             save_calibration(scene, cameras, cloud.cpu().numpy(), rgb.cpu().numpy())
             del cloud, rgb
-            if real_only:
-                return
+            if not targets:
+                return coverage_sum
         if color_model is not None:
             from .photometric import apply_photometric
 
@@ -515,7 +571,7 @@ def project_scene(scene, files, views_per_gap, *, vggt_edge=518, projection="aut
             Image.fromarray(rgba).save(projection_path(scene, t, target))
         del clouds
         previous, current = current, following
-    print(f"Mean corroborated area by virtual camera (%): {(100 * coverage_sum / count).round(2)}", flush=True)
+    return coverage_sum
 
 
 def _read_rgba(path, camera):
@@ -786,8 +842,9 @@ def _save_appearance(candidates, folder, cam, enhanced):
     return np.count_nonzero(keep), np.count_nonzero(keep & candidates.moving)
 
 
-def finish_scene(scene, files, frames, num_views, *, wan=False, real_only=False, matched_video=True, enhanced=False):
-    warmup = 3000 if matched_video else 1000
+def finish_scene(scene, files, frames, num_views, *, wan=False, real_only=False, matched_video=True, enhanced=False,
+                 smoke=False):
+    warmup = 1 if smoke else 3000 if matched_video else 1000
     extend_anchor_to_all_timestamps(
         scene / ANCHOR_FILE, scene / TRANSFORMS_FILE, files, depth_folder=None,
         diffusion_dir="diffusion" if wan else "projected",
@@ -810,7 +867,7 @@ def finish_scene(scene, files, frames, num_views, *, wan=False, real_only=False,
         },
         "PipelineParams": {"eval_shfs_4d": True},
         "OptimizationParams": {
-            "iterations": TRAIN_ITERATIONS, "densify_until_num_points": 600_000,
+            "iterations": SMOKE_STEPS if smoke else TRAIN_ITERATIONS, "densify_until_num_points": 600_000,
             "lambda_lpips": 0.02 if enhanced else 0.002 if wan and matched_video else 0.0, "lambda_depth": 0.0,
             "lambda_pose": 1.0, "cam_optim_from_iter": warmup,
         },
@@ -846,6 +903,9 @@ def main():
             or capture.get("lora") != LORA_REPO or capture.get("lora_revision") != LORA_REVISION):
         raise ValueError(f"Expected a fresh Wan2.2 TI2V-5B + NonAR DMD LoRA capture: {scene / 'capture.json'}")
     frames = capture["frames"]
+    smoke = capture.get("smoke", False)
+    if smoke and (gpu_profile() != "dual-t4" or not enhanced or frames != CLIP_FRAMES):
+        raise ValueError("Smoke requires a 17-frame dual-T4 Wan Enhanced scene")
     files = {f"cam{i:02d}": [scene / f"images/cam{i:02d}_{t:04d}.png" for t in range(frames)]
              for i in range(len(capture["videos"]))}
     if args.stage == "project":
@@ -878,7 +938,7 @@ def main():
 
             refine_views(WanRefiner(), scene, cameras, frames, guidance=matched_video)
         finish_scene(scene, files, frames, len(cameras), wan=wan, real_only=real_only, matched_video=matched_video,
-                     enhanced=enhanced)
+                     enhanced=enhanced, smoke=smoke)
         finish_stage(scene, PREPARED)
 
 
@@ -886,5 +946,8 @@ if __name__ == "__main__":
     try:
         main()
     except torch.cuda.OutOfMemoryError as error:
+        if gpu_profile() == "dual-t4":
+            raise SystemExit(f"GPU memory exhausted during dual-T4 preprocessing. Free both GPUs; "
+                             f"use a fresh output for smoke, or --resume for production.\n{error}") from error
         raise SystemExit(f"GPU memory exhausted during preprocessing. Free other GPU workloads and retry "
                          f"on a dedicated 24 GB or larger GPU with --resume.\n{error}") from error

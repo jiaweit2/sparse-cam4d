@@ -10,6 +10,13 @@ VIDEO_POLICY = "matched-v2"
 SUPERVISION_MODES = (*WAN_REFINEMENTS, "consensus", "real")
 
 
+def gpu_profile():
+    profile = os.getenv("SPARSECAM4D_GPU_PROFILE", "single")
+    if profile not in ("single", "dual-t4"):
+        raise ValueError("SPARSECAM4D_GPU_PROFILE must be single or dual-t4")
+    return profile
+
+
 def appearance_path(image):
     image = Path(image)
     return image.parent.parent / "appearance" / image.name
@@ -33,6 +40,10 @@ def geometry_options(capture=None, *, preparing=False):
                 "vggt_edge": int(edge or 518), "projection": projection or "auto"}
 
     # Never rewrite an older scene's hashed manifest or change its training targets.
+    if capture.get("gpu_profile", "single") != gpu_profile():
+        raise ValueError("SPARSECAM4D_GPU_PROFILE conflicts with the saved GPU profile; use a separate output")
+    if gpu_profile() == "dual-t4" and capture.get("video_policy") != VIDEO_POLICY:
+        raise ValueError("Dual T4 requires a fresh matched-v2 capture")
     saved_supervision = capture.get("virtual_supervision", "wan")
     saved_path = capture.get("trajectory", "linear")
     if (saved_path not in ("linear", "arc150") or (trajectory and trajectory != saved_path)

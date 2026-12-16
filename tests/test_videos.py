@@ -19,7 +19,7 @@ import torch
 
 import download_models as models
 import run
-from preprocess import views, wan
+from preprocess import runtime, views, wan
 from utils.data_utils import DeviceImageCache, SharedCameraDataset
 from utils.video_options import appearance_path
 
@@ -93,6 +93,104 @@ class VideoTests(unittest.TestCase):
         with (patch.object(sys, "argv", ["run.py", str(self.videos)]), patch.object(run, "run", side_effect=killed),
               self.assertRaisesRegex(SystemExit, "host/container memory limits and OOM logs")):
             run.main()
+
+    def test_smoke_requires_a_fresh_enhanced_dual_scene(self):
+        args = ["run.py", str(self.videos), "--output", str(self.scene), "--smoke"]
+        with (patch.object(run, "ensure_python") as ensure, patch.object(sys, "stderr"),
+              patch.object(sys, "argv", args), patch.dict(os.environ, SPARSECAM4D_GPU_PROFILE="single")):
+            with self.assertRaisesRegex(SystemExit, "dual-t4"):
+                run.main()
+            os.environ["SPARSECAM4D_GPU_PROFILE"] = "dual-t4"
+            for extra in (["--batch"], ["--check-input"], ["--resume"], ["--frames", "18"]):
+                with patch.object(sys, "argv", args + extra), self.assertRaises(SystemExit) as error:
+                    run.main()
+                self.assertEqual(error.exception.code, 2)
+            with (patch.dict(os.environ, SPARSECAM4D_VIRTUAL_SUPERVISION="real"),
+                  self.assertRaisesRegex(SystemExit, "wan-enhanced")):
+                run.main()
+            ensure.assert_not_called()
+
+    @patch.dict(os.environ, SPARSECAM4D_GPU_PROFILE="dual-t4", SPARSECAM4D_PROJECTION="cpu")
+    def test_smoke_builds_both_wan_passes_and_requires_a_matching_two_device_receipt(self):
+        from PIL import ImageOps
+
+        for i in range(4):
+            record(self.videos / f"view {i}.mp4", 0, length=18, size=(64, 48))
+        args = ["run.py", str(self.videos), "--output", str(self.scene)]
+        with (patch.object(run, "ensure_python"), patch.object(run, "prepare_runtime") as prepare,
+              patch.object(run, "train_scene") as train, patch.object(sys, "argv", args + ["--smoke"]),
+              patch.object(ImageOps, "contain", side_effect=lambda image, *a: image)):
+            run.main()
+            prepare.assert_called_once_with(training_only=False, wan=True, lpips=True)
+            train.assert_called_once_with(self.scene, "project", None, smoke=True)
+            with patch.object(sys, "argv", [*args, "--resume"]), self.assertRaisesRegex(SystemExit, "cannot be resumed"):
+                run.main()
+        capture = json.loads((self.scene / "capture.json").read_text())
+        self.assertEqual((capture["frames"], capture["views_per_gap"], capture["gpu_profile"]), (17, 8, "dual-t4"))
+        self.assertIs(capture["smoke"], True)
+        with (patch.object(views, "load_vggt", side_effect=lambda device: device),
+              patch.object(torch.cuda, "synchronize"), patch.object(torch.cuda, "device"),
+              patch.object(torch.cuda, "max_memory_allocated", return_value=1024),
+              patch.object(sys, "argv", ["views", "project", str(self.scene)])):
+            def fail_on_second(device, rgb):
+                if device == "cuda:1":
+                    raise RuntimeError("second shard failed")
+                return geometry(device, rgb)
+
+            with patch.object(views, "predict_geometry", fail_on_second), self.assertRaisesRegex(RuntimeError, "second shard"):
+                views.main()
+            self.assertFalse((self.scene / run.PROJECTED).exists())
+            with patch.object(views, "predict_geometry", geometry):
+                views.main()
+        with (patch.object(wan, "WanRefiner") as factory,
+              patch.object(sys, "argv", ["views", "refine", str(self.scene)])):
+            factory.return_value.side_effect = lambda video, mask, **kw: video
+            views.main()
+            calls = factory.return_value.call_args_list
+            self.assertEqual(sum(not call.kwargs.get("spatial") for call in calls), 24)
+            self.assertGreaterEqual(sum(bool(call.kwargs.get("spatial")) for call in calls), 3 * 17)
+        cfg = OmegaConf.load(self.scene / "train.yaml")
+        self.assertEqual((cfg.ModelParams.Ntime, cfg.OptimizationParams.iterations, cfg.OptimizationParams.cam_optim_from_iter,
+                          cfg.ModelHiddenParams.distortion_optim_from_iter), (17, 4, 1, 1))
+        model = self.scene / "model"
+        model.mkdir()
+        digest = run.stage_digest(self.scene, run.PREPARED)
+        receipt = dict(scene=digest, steps=4, finite=True, peak_bytes=[512, 1024])
+        with patch.object(run.subprocess, "run"):
+            with self.assertRaisesRegex(RuntimeError, "without a dual-T4 smoke receipt"):
+                run.train_scene(self.scene, "train", smoke=True)
+            for bad in (dict(steps=3), dict(scene="other"), dict(finite=False), dict(peak_bytes=[1, 0])):
+                (model / "smoke.json").write_text(json.dumps({**receipt, **bad}))
+                with self.assertRaisesRegex(RuntimeError, "Invalid dual-T4 smoke receipt"):
+                    run.train_scene(self.scene, "train", smoke=True)
+            (model / "smoke.json").write_text(json.dumps(receipt))
+            run.train_scene(self.scene, "train", smoke=True)
+            with self.assertRaisesRegex(RuntimeError, "without the final checkpoint"):
+                run.train_scene(self.scene, "train")
+
+    def test_gpu_profile_is_part_of_recovery_and_legacy_is_single_only(self):
+        args = ["run.py", str(self.videos), "--output", str(self.scene)]
+        with (patch.object(run, "ensure_python"), patch.object(run, "prepare_runtime") as prepare,
+              patch.object(run, "train_scene"), patch.object(sys, "argv", args),
+              patch.dict(os.environ, SPARSECAM4D_GPU_PROFILE="dual-t4")):
+            run.main()
+            self.assertEqual(run.resume_scene(self.scene, {}), ("project", None))
+            args.append("--resume")
+            os.environ["SPARSECAM4D_GPU_PROFILE"] = "single"
+            with self.assertRaisesRegex(SystemExit, "saved GPU profile"):
+                run.main()
+            prepare.assert_called_once()
+            manifest = self.scene / "capture.json"
+            capture = json.loads(manifest.read_text())
+            del capture["gpu_profile"]
+            manifest.write_text(json.dumps(capture))
+            with self.assertRaisesRegex(ValueError, "corrupt scene"):
+                run.resume_scene(self.scene, {})
+            run.finish_stage(self.scene, run.EXTRACTED)
+            self.assertEqual(run.resume_scene(self.scene, {}), ("project", None))
+            os.environ["SPARSECAM4D_GPU_PROFILE"] = "dual-t4"
+            with self.assertRaisesRegex(SystemExit, "saved GPU profile"):
+                run.main()
 
     def test_check_input_never_prepares_models_and_rejects_old_sampling_options(self):
         args = ["run.py", str(self.videos), "--check-input"]
@@ -778,6 +876,99 @@ class VideoTests(unittest.TestCase):
 
 
 class ProjectionTests(unittest.TestCase):
+    @patch.dict(os.environ, SPARSECAM4D_GPU_PROFILE="dual-t4")
+    def test_t4_preflight_checks_each_card_and_preserves_single_gpu_guard(self):
+        card = SimpleNamespace(name="Tesla T4", major=7, minor=5, total_memory=14911 << 20)
+        with (patch.object(torch.cuda, "is_available", return_value=True),
+              patch.object(torch.cuda, "device_count", return_value=2) as count,
+              patch.object(torch.cuda, "get_device_properties", return_value=card) as properties,
+              patch.object(torch.cuda, "mem_get_info", return_value=(14806 << 20, card.total_memory)) as memory,
+              patch.object(torch.cuda, "is_bf16_supported", return_value=False) as bf16):
+            runtime.preflight_cuda()
+            self.assertEqual([c.args for c in memory.call_args_list], [(0,), (1,)])
+            for n in (1, 3):
+                count.return_value = n
+                with self.assertRaisesRegex(RuntimeError, "exactly two"):
+                    runtime.preflight_cuda()
+            count.return_value = 2
+            for field in (dict(major=8), dict(name="Other"), dict(total_memory=13 << 30)):
+                properties.side_effect = [card, SimpleNamespace(**{**vars(card), **field})]
+                with self.assertRaisesRegex(RuntimeError, "cuda:1"):
+                    runtime.preflight_cuda()
+            properties.side_effect = None
+            memory.side_effect = [(14806 << 20, 0), (13 << 30, 0)]
+            with self.assertRaisesRegex(RuntimeError, "cuda:1"):
+                runtime.preflight_cuda()
+            bf16.assert_not_called()
+            os.environ["SPARSECAM4D_GPU_PROFILE"] = "single"
+            with self.assertRaisesRegex(RuntimeError, "BF16"):
+                runtime.preflight_cuda()
+            bf16.return_value = True
+            with self.assertRaisesRegex(RuntimeError, "24 GB"):
+                runtime.preflight_cuda()
+
+    @patch.dict(os.environ, SPARSECAM4D_GPU_PROFILE="dual-t4")
+    def test_t4_vggt_no_autocast_and_nonfinite_predictions_fail(self):
+        model = torch.nn.Linear(1, 1)
+        rgb = np.zeros((3, 28, 56, 3), np.uint8)
+        poses, k, z, conf = geometry(None, rgb)
+        decode = SimpleNamespace(pose_encoding_to_extri_intri=lambda *_: (
+            torch.tensor(poses[None, :, :3]), torch.tensor(k[None])))
+        prediction = dict(pose_enc=torch.zeros(1), depth=torch.tensor(z[None, ..., None]),
+                          depth_conf=torch.tensor(conf[None]))
+        with (patch.dict(sys.modules, {"vggt.utils.pose_enc": decode}),
+              patch.object(torch, "autocast", side_effect=AssertionError("autocast on T4")),
+              patch.object(model, "forward", return_value=prediction) as forward):
+            views.predict_geometry(model, rgb)
+            self.assertEqual(forward.call_args.args[0].dtype, torch.float32)
+            prediction["depth_conf"][0, 2, 5, 4] = float("nan")
+            with self.assertRaisesRegex(ValueError, "Non-finite"):
+                views.predict_geometry(model, rgb)
+
+    def test_dual_shards_match_single_with_unadjusted_scale_and_depth_spikes_at_the_seam(self):
+        reads = {"cuda:0": [], "cuda:1": [], "cuda": []}
+
+        def predict(device, rgb):
+            poses, k, depth, confidence = geometry(None, rgb)
+            t = int(rgb[0, 0, 0, 1])
+            reads[device].append(t)
+            poses[:, 0, 3] *= t + 1
+            if t in (2, 3):
+                start = 8 if t == 2 else 32
+                depth[:, :, start:start + 12] *= 1.5
+            return poses, k, depth * (t + 1), confidence
+
+        with (tempfile.TemporaryDirectory() as tmp, patch.object(views, "predict_geometry", predict),
+              patch.object(views, "load_vggt", side_effect=lambda device="cuda": device),
+              patch.object(torch.cuda, "device"), patch.object(torch.cuda, "synchronize"),
+              patch.object(torch.cuda, "max_memory_allocated", return_value=1024),
+              patch.dict(os.environ, SPARSECAM4D_GPU_PROFILE="single")):
+            root = Path(tmp)
+            files = {i: [root / f"{i}_{t}.png" for t in range(5)] for i in range(3)}
+            for paths in files.values():
+                for t, path in enumerate(paths):
+                    Image.new("RGB", (56, 28), (100, t, 10)).save(path)
+            kwargs = dict(vggt_edge=56, projection="cpu", calibrate=True)
+            single, dual, real = [root / name for name in ("single", "dual", "real")]
+            for directory in (single, dual, real):
+                directory.mkdir()
+            views.project_scene(single, files, 1, virtual_supervision="wan-enhanced", **kwargs)
+            os.environ["SPARSECAM4D_GPU_PROFILE"] = "dual-t4"
+            with patch.object(views, "projection_path", wraps=views.projection_path) as writes:
+                views.project_scene(dual, files, 1, virtual_supervision="wan-enhanced", **kwargs)
+            self.assertEqual(writes.call_count, 10)
+            self.assertEqual(reads, {"cuda:0": [0, 1, 2, 3], "cuda:1": [2, 3, 4], "cuda": [0, 1, 2, 3, 4]})
+            for path in single.rglob("*"):
+                if path.is_file():
+                    self.assertEqual(path.read_bytes(), (dual / path.relative_to(single)).read_bytes(), path)
+            for t, x in ((2, 12), (3, 36)):
+                with Image.open(dual / f"preprocess/time_{t:04d}/projected/frame_00001.png") as frame:
+                    self.assertEqual(frame.getpixel((x, 20))[-1], 0)
+            views.project_scene(real, files, 0, virtual_supervision="real", **kwargs)
+            self.assertEqual((real / views.CLOUD_FILE).read_bytes(), (dual / views.CLOUD_FILE).read_bytes())
+            self.assertEqual(reads["cuda:0"][-1], 0)
+            self.assertEqual(reads["cuda:1"], [2, 3, 4])
+
     def test_refined_rig_uses_original_depth_gauge_and_only_corrects_virtual_rgb(self):
         from preprocess import calibration
 

@@ -10,11 +10,11 @@ import sys
 from tempfile import TemporaryDirectory
 
 from download_models import LORA_REPO, LORA_REVISION, VGGT_REVISION, WAN_REPO, WAN_REVISION, WEIGHTS
-from preprocess.runtime import (CAPTURE_SIZE, ROOT, RUNTIME, TRAIN_ITERATIONS, check_capture_size,
+from preprocess.runtime import (CAPTURE_SIZE, CLIP_FRAMES, ROOT, RUNTIME, SMOKE_STEPS, TRAIN_ITERATIONS, check_capture_size,
                                 ensure_python, prepare_runtime)
 from utils.checkpoints import (EXTRACTED, PREPARED, PROJECTED, SPATIAL, TEMPORAL, checkpoint_path, finish_stage,
                                latest_checkpoint, sha256, stage_digest)
-from utils.video_options import ENHANCED, VIDEO_POLICY, WAN_REFINEMENTS, geometry_options, training_options
+from utils.video_options import ENHANCED, VIDEO_POLICY, WAN_REFINEMENTS, geometry_options, gpu_profile, training_options
 
 
 VIDEO_TYPES = {".mp4", ".mov", ".mkv", ".avi", ".m4v", ".webm"}
@@ -129,6 +129,8 @@ def resume_scene(output, expected):
             raise ValueError(f"Refusing linked files in a resumed scene: {path}")
     capture = json.loads((output / "capture.json").read_text())
     check_capture_size(capture, output)
+    if capture.get("smoke"):
+        raise ValueError("Smoke outputs cannot be resumed or converted into training; choose a fresh --output")
     geometry_options(capture, preparing=not (output / PREPARED).is_file())
     if any(capture.get(k) != value for k, value in expected.items()):
         raise ValueError(f"Recordings, paths or settings changed for {output}; use a fresh --output path")
@@ -157,6 +159,12 @@ def resume_scene(output, expected):
 
 def run(args):
     directory = args.videos.resolve()
+    if args.smoke:
+        if gpu_profile() != "dual-t4" or geometry_options()["virtual_supervision"] != ENHANCED:
+            raise ValueError("--smoke requires SPARSECAM4D_GPU_PROFILE=dual-t4 and wan-enhanced")
+        args.frames = CLIP_FRAMES
+        if args.output is None:
+            args.output = ROOT / "output" / f"{directory.name}-smoke"
     for cache in (RUNTIME, WEIGHTS):
         if cache == directory or directory in cache.parents or cache in directory.parents:
             raise ValueError(f"Keep recordings separate from the runtime and models at {cache}")
@@ -190,6 +198,7 @@ def run(args):
     if args.resume and not any(output.exists() for output, _ in scenes):
         raise ValueError("No scene to resume at this output path; omit --resume to start a fresh run")
     if not args.check_input:
+        profile = gpu_profile()
         geometry = geometry_options()
         training_options()
     ensure_python(args.check_input)
@@ -225,6 +234,9 @@ def run(args):
             manifest.update(expected)
             manifest.update(geometry)
             manifest["video_policy"] = VIDEO_POLICY
+            manifest["gpu_profile"] = profile
+            if args.smoke:
+                manifest["smoke"] = True
             manifest.setdefault("views_per_gap", 0 if geometry["virtual_supervision"] == "real"
                                 else 8 if len(videos) == 4 else 1)
             if geometry["virtual_supervision"] in WAN_REFINEMENTS:
@@ -261,10 +273,13 @@ def run(args):
                 scene.rename(output)
         for i, (output, _, stage, checkpoint) in enumerate(staged, 1):
             print(f"[{i}/{len(staged)}] {output}: starting {stage}", flush=True)
-            train_scene(output, stage, checkpoint)
+            if args.smoke:
+                train_scene(output, stage, checkpoint, smoke=True)
+            else:
+                train_scene(output, stage, checkpoint)
 
 
-def train_scene(output, start="project", checkpoint=None):
+def train_scene(output, start="project", checkpoint=None, *, smoke=False):
     # Independent CUDA processes release all model allocations between stages.
     stages = ("project", "refine", "train")
     for stage in stages[stages.index(start):-1]:
@@ -276,6 +291,19 @@ def train_scene(output, start="project", checkpoint=None):
         command.extend(["--start_checkpoint", checkpoint])
     subprocess.run(command, cwd=ROOT, check=True)
     model = output / "model"
+    if smoke:
+        receipt = model / "smoke.json"
+        if not receipt.is_file():
+            raise RuntimeError(f"Trainer exited without a dual-T4 smoke receipt: {receipt}")
+        result = json.loads(receipt.read_text())
+        peaks = result.get("peak_bytes") if isinstance(result, dict) else None
+        if (not isinstance(peaks, list) or len(peaks) != 2 or not all(type(n) is int and n > 0 for n in peaks)
+                or result.get("finite") is not True or result.get("steps") != SMOKE_STEPS
+                or result.get("scene") != (output / PREPARED).read_text().strip()):
+            raise RuntimeError(f"Invalid dual-T4 smoke receipt: {receipt}")
+        print(f"Dual-T4 smoke passed ({SMOKE_STEPS} steps; peak MiB: {[n // 2**20 for n in peaks]}). "
+              f"Not a trained checkpoint: {receipt}", flush=True)
+        return
     final = checkpoint_path(model, TRAIN_ITERATIONS)
     if not final.is_file() or latest_checkpoint(model, (output / PREPARED).read_text().strip()) != final:
         raise RuntimeError(f"Training exited without the final checkpoint: {final}")
@@ -289,6 +317,7 @@ def main():
     parser.add_argument("--output", type=Path, help="New scene directory, or results parent with --batch "
                         "(default: output/<video directory> per scene)")
     parser.add_argument("--check-input", action="store_true", help="CPU-only decode and timing check; no scene or models")
+    parser.add_argument("--smoke", action="store_true", help="Fresh dual-T4 Wan Enhanced trial: 17 frames, 4 training steps")
     parser.add_argument("--resume", action="store_true", help="Reuse matching completed stages and resume the latest valid checkpoint")
     parser.add_argument("--frames", type=int, help="Use this many frames from the start (default: all)")
     parser.add_argument("--views-per-gap", type=int, help="Virtual cameras per gap (four inputs: 8, otherwise: 1; "
@@ -296,6 +325,8 @@ def main():
     args = parser.parse_args()
     if args.check_input and args.resume:
         parser.error("--check-input and --resume are mutually exclusive")
+    if args.smoke and (args.frames not in (None, CLIP_FRAMES) or args.batch or args.resume or args.check_input):
+        parser.error("--smoke requires one fresh 17-frame scene without --batch, --resume or --check-input")
     if args.frames is not None and args.frames < 2:
         parser.error("--frames must be at least 2")
     if args.views_per_gap is not None and args.views_per_gap < 1:
@@ -304,8 +335,9 @@ def main():
         run(args)
     except subprocess.CalledProcessError as error:
         if error.returncode == -9:
+            action = "retrying smoke in a fresh directory" if args.smoke else "retrying with --resume"
             sys.exit(f"SparseCam4D process killed: {error}. Check host/container memory limits and OOM logs; "
-                     "free host RAM before retrying with --resume.")
+                     f"free host RAM before {action}.")
         sys.exit(f"SparseCam4D stopped: {error}")
     except (OSError, ValueError, RuntimeError) as error:
         sys.exit(f"SparseCam4D stopped: {error}")
