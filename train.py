@@ -17,7 +17,7 @@ from pathlib import Path
 from time import perf_counter
 import torch
 from torch import nn
-from utils.loss_utils import l1_loss, ssim, PerceptualLoss, l2_loss, queue_second_target
+from utils.loss_utils import generated_rgb_losses, l1_loss, ssim, PerceptualLoss, queue_second_target
 from utils.general_utils import get_expon_lr_func
 from gaussian_renderer import differentiable_render_with_hexplane
 import sys
@@ -118,7 +118,6 @@ def initialize_gaussians(gaussians, scene, opt, hyper, target_ts_train):
 
 def backward_with_stats(loss, points, times):
     # Capture just this sample's contribution before accumulation into the shared leaf.
-    points.retain_grad()
     incoming = []
     hook = times.register_hook(lambda grad: incoming.append(grad[:, 0].detach().clone()))
     try:
@@ -186,6 +185,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
     #! set ema for logging
     ema = background.new_zeros(3)
+    zero = background.new_zeros(())
 
     #! set progress bar
     progress_bar = tqdm(total=opt.iterations, initial=first_iter - 1, desc="Training progress")
@@ -241,6 +241,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         phase = training_phase(first_iter, len(gaussians.get_xyz), opt, hyper)
         adjust_training_memory(gaussians, cache, phase, warmup=True)
         timed_from = first_iter + 9
+    # Only the standard video objective uses the one-pass RGB rasterizer.
     # Pose regularization is independent of the screen-space and time coordinates.
     reuse_backward = dataset.video_recovery and not any(
         (opt.lambda_depth, opt.lambda_flow, opt.lambda_motion, opt.lambda_lifespan))
@@ -297,9 +298,12 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 time_logger.update(f"{batch_idx} - load data")
 
                 #! Render with Distortion Fields
+                collect = grow and viewpoint_cam.is_true_image
                 render_pkg = differentiable_render_with_hexplane(
                     viewpoint_cam, differentiable_cam, gaussians, pipe, background,
                     apply_distortion=(iteration >= hyper.distortion_optim_from_iter), # apply distortion fields after warmup stage
+                    rgb_only=reuse_backward,
+                    screen_grad=not dataset.video_recovery or collect or (grow and batch_size == 1),
                     time_logger=time_logger, batch_idx=batch_idx
                 )
                 #! Get Render Results
@@ -307,11 +311,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                     render_pkg["render"], render_pkg["viewspace_points"], render_pkg["visibility_filter"], render_pkg["radii"]
                 time_logger.update(f"{batch_idx} - render")
 
-                #! Init Loss
-                loss = background.new_zeros(())
-
                 #* RGB Loss *#
-                Ll1 = Lssim = Llpips = loss.new_zeros(())
+                Ll1 = Lssim = Llpips = zero
                 if viewpoint_cam.is_true_image:
                     Ll1 = (1.0 - opt.lambda_dssim) * l1_loss(image, gt_image) # (3, h, w)
                     if opt.lambda_dssim:
@@ -319,20 +320,20 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 else:
                     if opt.lambda_lpips > 0:
                         weight = lpips_weight(iteration) if dataset.lpips_decay else opt.lambda_lpips
-                        Llpips = weight * perceptual_loss(image[None].float(), gt_image[None].float(), normalize=True,
-                                                         mask=alpha_mask, cache=cache, view=viewpoint_cam).sum()/alpha_mask.sum()
+                        rgb_l1, Llpips = generated_rgb_losses(
+                            image, gt_image, alpha_mask, perceptual_loss, weight, cache, viewpoint_cam)
                         Llpips *= 0.5
-                        Ll1 = 0.02 * (1.0 - opt.lambda_dssim) * l1_loss(image, gt_image, mask=alpha_mask)
+                        Ll1 = 0.02 * (1.0 - opt.lambda_dssim) * rgb_l1
+                        del rgb_l1
                     else:
                         Ll1 = (1.0 - opt.lambda_dssim) * l1_loss(image, gt_image, mask=alpha_mask) # (3, h, w)
                         if opt.lambda_dssim:
                             Lssim = opt.lambda_dssim * (1.0 - ssim(image, gt_image, mask=alpha_mask))
-                loss += Ll1 + Lssim + Llpips
+                loss = Ll1 + Lssim + Llpips
                 time_logger.update(f"{batch_idx} - rgb loss")
 
                 #* Distortion Field Loss *#
-                tv_loss = loss.new_zeros(())
-                Lhexplane = loss.new_zeros(())
+                tv_loss = Lhexplane = zero
                 if regularize and not viewpoint_cam.is_true_image:
                     # Grid smoothness is scene-wide; canonical penalties below are per view.
                     if frozen_tv is not None:
@@ -347,33 +348,32 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                             tv_loss = tv_loss * tv_count
                     #* Hexplane TV Loss (Canonical) *#
                     if hyper.zero_canonical_weight > 0:
-                        dx, ds, dr, do = render_pkg["distort_dx"], render_pkg["distort_ds"], render_pkg["distort_dr"], render_pkg["distort_do"]
-                        zero_tensor = loss.new_zeros(())
-                        Lhexplane += l2_loss(dx, torch.zeros_like(dx)) if dx is not None else zero_tensor
-                        Lhexplane += l1_loss(ds, torch.zeros_like(ds)) if ds is not None else zero_tensor
-                        Lhexplane += l1_loss(dr, torch.zeros_like(dr)) if dr is not None else zero_tensor
-                        Lhexplane += l1_loss(do, torch.zeros_like(do)) if do is not None else zero_tensor
+                        dx = render_pkg["distort_dx"]
+                        Lhexplane = dx.square().mean() if dx is not None else zero
+                        for name in ("distort_ds", "distort_dr", "distort_do"):
+                            if render_pkg[name] is not None:
+                                Lhexplane = Lhexplane + render_pkg[name].abs().mean()
                         Lhexplane = hyper.zero_canonical_weight * Lhexplane
-                        del dx, ds, dr, do
-                loss += Lhexplane + tv_loss
+                        del dx
+                    loss += Lhexplane + tv_loss
                 time_logger.update(f"{batch_idx} - distortion loss")
 
                 #* Pose Optimization Regularization *#
-                Lpose = loss.new_zeros(())
+                Lpose = zero
                 if opt.lambda_pose > 0:
                     if iteration > opt.cam_optim_from_iter and iteration <= opt.cam_optim_until_iter:
                         Lpose = opt.lambda_pose * (
                                     torch.abs(differentiable_cam.T - differentiable_cam.T_origin).mean() +
                                     torch.abs(differentiable_cam.q - differentiable_cam.q_origin).mean()
                                 )
-                loss += Lpose
+                        loss += Lpose
                 time_logger.update(f"{batch_idx} - pose loss")
 
                 #* depth loss
-                Ldepth = loss.new_zeros(())
+                Ldepth = zero
                 if iteration > opt.densify_from_iter and opt.lambda_depth > 0 and viewpoint_cam.depth is not None:
                     gt_depth = viewpoint_cam.depth.cuda().squeeze()
-                    depth = render_pkg["depth"].cuda().cuda().squeeze()
+                    depth = render_pkg["depth"].squeeze()
                     depth_mask = torch.logical_and(depth > 1e-10, gt_depth > 1e-10)
                     gt_depth = 1.0 / (gt_depth + 1e-6)
                     depth = 1.0 / (depth + 1e-6)
@@ -384,42 +384,36 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                     depth_norm = (depth - mean) / std
                     diff = depth_norm[depth_mask] - gt_depth_norm[depth_mask]
                     Ldepth = depth_l1_weight(iteration) * diff.abs().mean()
-                loss += Ldepth
+                    loss += Ldepth
                 time_logger.update(f"{batch_idx} - depth loss")
 
                 # flow loss - not used
-                Lflow = loss.new_zeros(())
                 if opt.lambda_flow > 0 and viewpoint_cam.flow is not None:
-                    render_flow = render_pkg["flow"].cuda() # (2,h,w)
+                    render_flow = render_pkg["flow"] # (2,h,w)
                     gt_flow = viewpoint_cam.flow.cuda()
                     large_motion_threshold = 0.2
                     large_motion_mask = torch.norm(gt_flow, p=2, dim=-1) > large_motion_threshold
                     if large_motion_mask.sum() != 0:
                         render_flow = render_flow.permute(1,2,0) # (h,w,2)
-                        Lflow = flow_l1_weight(iteration) * torch.norm((gt_flow - render_flow)[large_motion_mask], p=2, dim=-1).mean()
-                loss += Lflow
+                        loss += flow_l1_weight(iteration) * torch.norm((gt_flow - render_flow)[large_motion_mask], p=2, dim=-1).mean()
                 time_logger.update(f"{batch_idx} - flow loss")
 
                 # motion loss - not used
-                Lmotion = loss.new_zeros(())
                 if gaussians.gaussian_dim == 4 and opt.lambda_motion > 0:
                     if iteration <= opt.densify_from_iter or opt.lambda_rigid <= 0:
                         _, velocity = gaussians.get_current_covariance_and_mean_offset(1.0, gaussians.get_t + 0.1)
-                    Lmotion = opt.lambda_motion * velocity.norm(p=2, dim=1).mean()
-                loss += Lmotion
+                    loss += opt.lambda_motion * velocity.norm(p=2, dim=1).mean()
                 time_logger.update(f"{batch_idx} - motion loss")
 
                 # Gaussian LifeSpan Regularization: Longer, Better - not used
-                Llifespan = loss.new_zeros(())
                 if opt.lambda_lifespan > 0:
                     lifespan = gaussians.get_lifespan()
-                    Llifespan = opt.lambda_lifespan * l1_loss(1.0 / (lifespan+1e-6), torch.zeros_like(lifespan))
-                loss += Llifespan
+                    loss += opt.lambda_lifespan * l1_loss(1.0 / (lifespan+1e-6), torch.zeros_like(lifespan))
                 time_logger.update(f"{batch_idx} - lifespan loss")
 
                 #! Draw Grad from Real Image Only (for densification)
                 loss = loss / batch_size
-                if grow and viewpoint_cam.is_true_image and (batch_size > 1 or not dataset.video_recovery):
+                if collect and (batch_size > 1 or not dataset.video_recovery):
                     if reuse_backward:
                         point_grad, t_grad = backward_with_stats(loss, viewspace_point_tensor, gaussians._t)
                     else:

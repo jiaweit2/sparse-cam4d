@@ -28,6 +28,25 @@ def l1_loss(network_output, gt, mask=None):
 def l2_loss(network_output, gt):
     return ((network_output - gt) ** 2).mean()
 
+@lru_cache(maxsize=8)
+def _opaque_counts(pixels, device):
+    # Preserve division by FP32 device scalars, including in backward.
+    with torch.inference_mode(False):
+        return tuple(torch.full((), n, device=device, dtype=torch.float32) for n in (pixels, 3 * pixels))
+
+def generated_rgb_losses(image, target, mask, perceptual, weight, cache, view):
+    # Identity of the cache's expanded scalar is known without inspecting GPU values.
+    opaque = cache is not None and mask.is_set_to(cache.opaque.expand_as(mask))
+    distance = perceptual(image[None].float(), target[None].float(), normalize=True,
+                          mask=None if opaque else mask, cache=cache, view=view)
+    if opaque:
+        pixels, values = _opaque_counts(mask.numel(), image.device)
+        rgb = (image - target).abs().sum() / values
+    else:
+        pixels = mask.sum()
+        rgb = l1_loss(image, target, mask=mask)
+    return rgb, weight * distance.sum() / pixels
+
 def gaussian(window_size, sigma):
     gauss = torch.Tensor([exp(-(x - window_size // 2) ** 2 / float(2 * sigma ** 2)) for x in range(window_size)])
     return gauss / gauss.sum()

@@ -10,6 +10,7 @@
  */
 
 #pragma once
+#include <array>
 #include <torch/extension.h>
 #include <cstdio>
 #include <tuple>
@@ -45,7 +46,8 @@ RasterizeGaussiansCUDA(
 	const int gaussian_dim,
 	const bool force_sh_3d,
 	const bool prefiltered,
-	const bool debug);
+	const bool debug,
+	const bool rgb_only);
 
 std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
  RasterizeGaussiansBackwardCUDA(
@@ -84,7 +86,9 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
 	const int R,
 	const torch::Tensor& binningBuffer,
 	const torch::Tensor& imageBuffer,
-	const bool debug);
+	const bool debug,
+	const bool rgb_only,
+	const std::array<bool, 5>& camera_grads);
 
 torch::Tensor markVisible(
 		torch::Tensor& means3D,

@@ -113,6 +113,12 @@ class RecoveryTests(unittest.TestCase):
     def cpu_trainer(self):
         def rasterizer(raster_settings):
             def rasterize(means3D, means2D, viewmatrix, ts, shs, **kwargs):
+                auxiliary = args.lambda_depth or args.lambda_flow or args.lambda_motion or args.lambda_lifespan
+                self.assertEqual(raster_settings.rgb_only, args.video_recovery and not auxiliary)
+                self.assertEqual(kwargs["flow_2d"] is None, raster_settings.rgb_only)
+                if raster_settings.rgb_only:
+                    self.assertTrue(means2D.is_leaf)
+                    self.assertEqual(means2D.untyped_storage().nbytes(), means2D.element_size())
                 frame = round(raster_settings.timestamp * 0.3)
                 radii = (torch.arange(len(ts)) + frame).remainder(3)
                 visible = radii > 0
@@ -120,7 +126,7 @@ class RecoveryTests(unittest.TestCase):
                          + viewmatrix[0, 1] + viewmatrix[3, 1])
                 image = (value + raster_settings.timestamp).expand(3, raster_settings.image_height,
                                                                      raster_settings.image_width) / 10
-                return image, radii, None, None, None, None
+                return image, radii, None, None, image[:2] if args.lambda_flow else None, None
             return rasterize
 
         extensions = {
@@ -263,12 +269,20 @@ class RecoveryTests(unittest.TestCase):
     def test_native_resume_replays_updates_without_extra_renders_or_video(self):
         train, gaussian_renderer, args = self.cpu_trainer()
         samples = []
+        screen_grads = []
 
         def render(view, camera, model, pipe, bg, **kwargs):
             self.assertTrue(torch.is_grad_enabled(), "Unexpected render outside the optimization step")
             samples.append((view.uid, random.random(), np.random.rand(), torch.rand(()).item(),
                             camera.q.requires_grad, next(model._distortion_list.parameters()).requires_grad))
-            return gaussian_renderer.differentiable_render_with_hexplane(view, camera, model, pipe, bg, **kwargs)
+            result = gaussian_renderer.differentiable_render_with_hexplane(view, camera, model, pipe, bg, **kwargs)
+            screen_grads.append(result["viewspace_points"].requires_grad)
+            if not view.is_true_image:
+                self.assertFalse(screen_grads[-1])
+            self.assertEqual(result["visibility_filter"] is None, kwargs["rgb_only"] and not screen_grads[-1])
+            torch.testing.assert_close(camera.raster_tangents, (torch.tan(camera.FoVx / 2), torch.tan(camera.FoVy / 2)),
+                                       rtol=0, atol=0)
+            return result
 
         train.differentiable_render_with_hexplane = render
 
@@ -280,13 +294,15 @@ class RecoveryTests(unittest.TestCase):
                                True, False, 2, [], [0, 2], [0], args)
             self.assertFalse(list(self.root.rglob("*.mp4")))
 
-        # No depth priors here: enable the conservative RGB-only autograd pass for comparison.
+        # No depth priors here: force the full rasterizer and two-pass gradients for comparison.
         args.lambda_depth = 1.
         with (patch.dict(os.environ, SPARSECAM4D_PREFETCH="0"),
               patch.object(torch.autograd, "grad", wraps=torch.autograd.grad) as extra):
             run()
         self.assertGreater(extra.call_count, 0)
         self.assertEqual(len(samples), 12)
+        self.assertTrue(any(screen_grads[:8]))
+        self.assertFalse(any(screen_grads[8:]))
         self.assertFalse(list(self.model.glob("*.tmp")))
         expected_samples = samples[4:]
         original, step = torch.load(self.model / "chkpnt4.pth", weights_only=True)
@@ -308,10 +324,13 @@ class RecoveryTests(unittest.TestCase):
 
         args.lambda_depth = 0.
         samples.clear()
+        screen_grads.clear()
         with (patch.dict(os.environ, SPARSECAM4D_PREFETCH="1"),
               patch.object(torch.autograd, "grad", side_effect=AssertionError("second rasterizer backward"))):
             run(self.model / "chkpnt2.pth")
         self.assertEqual(samples, expected_samples)
+        self.assertTrue(any(screen_grads[:4]))
+        self.assertFalse(any(screen_grads[4:]))
         self.assertTrue(all(s[-2:] == (True, True) for s in samples[:4]))
         self.assertTrue(all(s[-2:] == (False, False) for s in samples[4:]))
         continued, _ = torch.load(self.model / "chkpnt4.pth", weights_only=True)
@@ -364,6 +383,58 @@ class RecoveryTests(unittest.TestCase):
                 run(latest, short_schedule=False)
                 self.assertEqual(samples, expected)
         self.assertEqual({p: p.read_bytes() for p in self.model.glob("recovery-*")}, original_files)
+
+    def test_screen_gradients_follow_point_cap_and_single_view_stats(self):
+        train, renderer, args = self.cpu_trainer()
+        args.iterations = 2
+        args.densify_until_iter = 5
+        flags = []
+
+        def render(view, *inputs, **kwargs):
+            result = renderer.differentiable_render_with_hexplane(view, *inputs, **kwargs)
+            if args.lambda_flow:
+                # The video fixtures normally have no flow supervision.
+                view.flow = torch.ones(view.image_height, view.image_width, 2)
+                self.assertIsNotNone(result["flow"])
+            flags.append(result["viewspace_points"].requires_grad)
+            return result
+
+        train.differentiable_render_with_hexplane = render
+        for batch, cap, flow in ((1, -1, 0.), (2, 3, 0.), (2, 3, 1.)):
+            args.densify_until_num_points = cap
+            args.lambda_flow = flow
+            flags.clear()
+            train.training(args, args, args, [], [], None, True, -1, 4, [0, 1], 3, 1,
+                           True, False, batch, [], [0, 2], [0], args)
+            self.assertEqual(flags, [cap < 0] * (batch * args.iterations))
+
+    def test_single_view_retains_all_screen_gradients_with_the_full_renderer(self):
+        train, renderer, args = self.cpu_trainer()
+        args.iterations, args.densify_until_iter = 8, 9
+        self.enterContext(patch("utils.general_utils.torch", train.torch))
+        samples = []
+
+        def render(view, *inputs, **kwargs):
+            result = renderer.differentiable_render_with_hexplane(view, *inputs, **kwargs)
+            if view.is_true_image:
+                points = result["viewspace_points"]
+                contributions = []
+                points.register_hook(lambda grad: contributions.append(grad.clone()))
+                samples.append((points, contributions))
+            return result
+
+        train.differentiable_render_with_hexplane = render
+        for video, motion, lifespan in ((False, 0., 0.), (True, 1., 0.), (True, 0., 1.)):
+            with self.subTest(video=video, motion=motion, lifespan=lifespan):
+                args.video_recovery, args.lambda_motion, args.lambda_lifespan = video, motion, lifespan
+                samples.clear()
+                train.training(args, args, args, [], [], None, False, -1, 4, [0, 1], 3, 1,
+                               True, False, 1, [], [0, 2], [0], args)
+                self.assertTrue(samples)
+                for points, contributions in samples:
+                    # 4090 video singletons use normal backward; legacy also takes an RGB-only grad.
+                    self.assertEqual(len(contributions), 1 if video else 2)
+                    torch.testing.assert_close(points.grad, sum(contributions), rtol=0, atol=0)
 
     def test_cold_resume_matches_warm_target_cache_updates(self):
         train, _, args = self.cpu_trainer()

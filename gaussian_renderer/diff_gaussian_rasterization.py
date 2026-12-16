@@ -130,6 +130,7 @@ class _RasterizeGaussians(torch.autograd.Function):
             raster_settings.force_sh_3d,
             raster_settings.prefiltered,
             raster_settings.debug,
+            raster_settings.rgb_only,
         )
 
         # Invoke C++/CUDA rasterizer
@@ -151,6 +152,9 @@ class _RasterizeGaussians(torch.autograd.Function):
                               colors_precomp, means3D, out_means3D, scales, rotations, cov3Ds_precomp, radii, sh,
                                 flow_2d, opacities, ts, scales_t, rotations_r,
                                 geomBuffer, binningBuffer, imgBuffer)
+        if raster_settings.rgb_only:
+            ctx.set_materialize_grads(False)
+            return color, radii, None, None, None, None
         return color, radii, depth, 1-T, flow, covs_com
 
     @staticmethod
@@ -162,6 +166,12 @@ class _RasterizeGaussians(torch.autograd.Function):
          colors_precomp, means3D, out_means3D, scales, rotations, cov3Ds_precomp, radii, sh,
          flow_2d, opacities, ts, scales_t, rotations_r,
          geomBuffer, binningBuffer, imgBuffer) = ctx.saved_tensors
+
+        if raster_settings.rgb_only:
+            # The binding takes tensors; reuse the empty flow input rather than
+            # materializing dense zero gradients for unrequested outputs.
+            grad_depth = grad_alpha = grad_flow = flow_2d
+        camera_grads = ctx.needs_input_grad[:5]
 
         # Restructure args as C++ method expects them
         args = (raster_settings.bg,
@@ -199,7 +209,9 @@ class _RasterizeGaussians(torch.autograd.Function):
                 num_rendered,
                 binningBuffer,
                 imgBuffer,
-                raster_settings.debug)
+                raster_settings.debug,
+                raster_settings.rgb_only,
+                camera_grads)
 
         # Compute gradients for relevant tensors by invoking backward method
         if raster_settings.debug:
@@ -220,17 +232,17 @@ class _RasterizeGaussians(torch.autograd.Function):
                 grad_rotations, grad_rotations_r) = _C.rasterize_gaussians_backward(*args)
 
         grads = (
-            grad_tanfovx.reshape_as(tanfovx),
-            grad_tanfovy.reshape_as(tanfovy),
-            grad_viewmatrix.reshape_as(viewmatrix),
-            grad_projmatrix.reshape_as(projmatrix),
-            grad_campos.reshape_as(campos),
+            grad_tanfovx.reshape_as(tanfovx) if camera_grads[0] else None,
+            grad_tanfovy.reshape_as(tanfovy) if camera_grads[1] else None,
+            grad_viewmatrix.reshape_as(viewmatrix) if camera_grads[2] else None,
+            grad_projmatrix.reshape_as(projmatrix) if camera_grads[3] else None,
+            grad_campos.reshape_as(campos) if camera_grads[4] else None,
 
             grad_means3D,
-            grad_means2D,
+            grad_means2D if ctx.needs_input_grad[6] else None,
             grad_sh,
             grad_colors_precomp,
-            grad_flows,
+            None if raster_settings.rgb_only else grad_flows,
             grad_opacities,
             grad_ts,
             grad_scales,
@@ -262,6 +274,7 @@ class GaussianRasterizationSettings(NamedTuple):
     force_sh_3d: bool
     prefiltered : bool
     debug : bool
+    rgb_only: bool = False
 
 class GaussianRasterizer(nn.Module):
     def __init__(self, raster_settings):
@@ -302,8 +315,10 @@ class GaussianRasterizer(nn.Module):
             shs = torch.Tensor([])
         if colors_precomp is None:
             colors_precomp = torch.Tensor([])
-        if flow_2d is None:
+        if raster_settings.rgb_only:
             flow_2d = torch.Tensor([])
+        elif flow_2d is None:
+            flow_2d = means3D.new_zeros((len(means3D), 2))
 
         if ts is None:
             ts = torch.Tensor([])

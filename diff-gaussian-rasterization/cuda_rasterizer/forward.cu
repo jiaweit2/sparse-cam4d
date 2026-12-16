@@ -496,7 +496,7 @@ __global__ void preprocessCUDA(int P, int D, int D_t, int M,
 // Main rasterization method. Collaboratively works on one tile per
 // block, each thread treats one pixel. Alternates between fetching
 // and rasterizing data.
-template <uint32_t CHANNELS>
+template <uint32_t CHANNELS, bool AUX>
 __global__ void __launch_bounds__(BLOCK_X * BLOCK_Y)
 renderCUDA(
 	const uint2* __restrict__ ranges,
@@ -597,9 +597,12 @@ renderCUDA(
 			// Eq. (3) from 3D Gaussian splatting paper.
 			for (int ch = 0; ch < CHANNELS; ch++)
 				C[ch] += features[collected_id[j] * CHANNELS + ch] * alpha * T;
-			for (int ch = 0; ch < 2; ch++)
-				Flow[ch] += flows[collected_id[j] * 2 + ch] * alpha * T;
-			D += depths[collected_id[j]] * alpha * T;
+			if constexpr (AUX)
+			{
+				for (int ch = 0; ch < 2; ch++)
+					Flow[ch] += flows[collected_id[j] * 2 + ch] * alpha * T;
+				D += depths[collected_id[j]] * alpha * T;
+			}
 
 			T = test_T;
 
@@ -617,9 +620,12 @@ renderCUDA(
 		n_contrib[pix_id] = last_contributor;
 		for (int ch = 0; ch < CHANNELS; ch++)
 			out_color[ch * H * W + pix_id] = C[ch] + T * bg_color[ch];
-		for (int ch = 0; ch < 2; ch++)
-			out_flow[ch * H * W + pix_id] = Flow[ch];
-		out_depth[pix_id] = D;
+		if constexpr (AUX)
+		{
+			for (int ch = 0; ch < 2; ch++)
+				out_flow[ch * H * W + pix_id] = Flow[ch];
+			out_depth[pix_id] = D;
+		}
 	}
 }
 
@@ -640,21 +646,14 @@ void FORWARD::render(
 	float* out_flow,
 	float* out_depth)
 {
-	renderCUDA<NUM_CHANNELS> << <grid, block >> > (
-		ranges,
-		point_list,
-		W, H,
-		means2D,
-		colors,
-		flows,
-		depths,
-		conic_opacity,
-		final_T,
-		n_contrib,
-		bg_color,
-		out_color,
-		out_flow,
-		out_depth);
+	if (out_depth)
+		renderCUDA<NUM_CHANNELS, true><<<grid, block>>>(
+			ranges, point_list, W, H, means2D, colors, flows, depths, conic_opacity,
+			final_T, n_contrib, bg_color, out_color, out_flow, out_depth);
+	else
+		renderCUDA<NUM_CHANNELS, false><<<grid, block>>>(
+			ranges, point_list, W, H, means2D, colors, nullptr, nullptr, conic_opacity,
+			final_T, n_contrib, bg_color, out_color, nullptr, nullptr);
 }
 
 void FORWARD::preprocess(int P, int D, int D_t, int M,

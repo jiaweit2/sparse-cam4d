@@ -292,11 +292,17 @@ More frames also increase training memory and disk use.
    During densification the trainer reuses real-view RGB gradients from
    normal backpropagation. It computes grid smoothness once per batch with
    the same weight per generated view and reuses it once the grids freeze.
+   Default video training skips depth, alpha and flow outputs and their
+   gradients, not depth sorting or RGB blending. Enabling depth, flow, motion
+   or lifespan losses keeps the full renderer. Training retains screen-space
+   gradients only for densification and computes camera gradients only while
+   poses are trainable. Opaque RGB targets skip all-ones mask operations;
+   actual alpha masks still weight the losses. Training covers the full scene.
    The log reports steps/s, PyTorch peak allocated and reserved VRAM,
    cache usage, budget and demand, staged uploads and RGB, SSIM and LPIPS hits and misses
    over 50-step windows after warmup and periodically during training.
    VGGT, Wan and training run in separate processes. This workflow skips
-   optional depth/flow losses, RoMa and held-out benchmark evaluation.
+   RoMa and held-out benchmark evaluation.
    Training logs and optimized poses are under `model/log/` and `model/pose/`.
 
 On failure, fix the reported error before resuming. To **start over** on just one
