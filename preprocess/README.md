@@ -39,6 +39,13 @@ use a fresh output directory for the [masked workflow](../README.md#experimental
 The [standalone downloader](../README.md#download-models-only-optional)
 prefetches the full Wan preset. Do not run the legacy stages below first.
 
+For the [native dual-T4 profile](../README.md#two-t4-gpus-pp02-smoke-and-production),
+keep both GPUs visible to `run.py`. FP32 VGGT splits timestamps with one-frame
+read-only overlaps and publishes the projection hash only after both shards
+finish. Wan uses one noise generator and separate transformer and VAE devices.
+Keep `preprocess/wan-progress/` inside the scene for verified in-pass recovery.
+Use a separate fresh directory for `--smoke`; it cannot resume into training.
+
 ## Legacy benchmark preprocessing (ViewCrafter)
 
 This directory is the `preprocess/` module of the SparseCam4D project. It takes N synchronized fixed-camera videos and produces camera parameters, pseudo views, depth maps, and a time-tagged point cloud for 4DGS training.

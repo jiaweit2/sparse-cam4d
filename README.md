@@ -144,6 +144,59 @@ weights, not the trained scenes. It stops on the first error, never edits the
 recordings and refuses existing scene outputs unless you pass `--resume`. To use
 a fresh results parent, append a second path, e.g. `bash launch.sh ~/4DGS ~/new-results`.
 
+### Two T4 GPUs: PP02 smoke and production
+
+Use a checkout containing the native dual profile on Linux with exactly two
+visible Tesla T4s (SM 7.5). Each must report at least 14 GiB total and 13.5 GiB
+free. Memory is **not pooled**. Use the four-camera `~/pp02-02-05` directory
+staged above, and put the checkout, model cache and scene outputs on disks with
+room for the [model downloads](#download-models-only-optional), build and
+intermediate images. The model cache alone takes 40.12 GB. The native entry
+point requires Python with pip, Git, GCC/G++ 9–13 and an NVIDIA driver compatible
+with CUDA 12.4. It installs a private Python environment and CUDA toolkit;
+it does not change the notebook environment.
+
+```bash
+export SPARSECAM4D_GPU_PROFILE=dual-t4
+export SPARSECAM4D_CAMERA_PATH=arc150
+export SPARSECAM4D_VIRTUAL_SUPERVISION=wan-enhanced
+python3 run.py ~/pp02-02-05 --check-input --frames 17
+python3 run.py ~/pp02-02-05 --smoke --output ~/pp02-t4-smoke
+```
+
+The first command checks decoding and timestamps on CPU. The second runs
+the **actual** 17-frame Enhanced pipeline (24 virtual poses, 408 virtual
+images, no camera downsampling), then four trainer iterations with a one-step
+warmup. It still needs the full weights and both generation passes. Check
+the calibration and virtual coverage logs, admitted static/moving counts and
+per-device peaks. Success requires a finite two-device `model/smoke.json`
+receipt tied to the prepared scene. This is **not** a quality evaluation or
+a trained checkpoint. Smoke refuses `--batch`, `--resume`, `--check-input`
+and frame limits other than 17. Repeat in a new directory, not the old one.
+
+With the same environment, start production separately; only use the second
+command to recover a production run:
+
+```bash
+python3 run.py ~/pp02-02-05 --output ~/pp02-t4
+python3 run.py ~/pp02-02-05 --output ~/pp02-t4 --resume
+```
+
+This uses every input frame and the normal 30,000 steps. The final checkpoint
+is `~/pp02-t4/model/chkpnt30000.pth`. For a matched control, set
+`SPARSECAM4D_VIRTUAL_SUPERVISION=real` or `consensus` for the production
+command and use a separate output directory. Do not change the GPU profile
+on resume. Existing captures without a profile are single-GPU captures.
+
+FP32 VGGT runs on both cards over contiguous timestamp ranges. They use one
+time-zero scale reference, one fixed calibration and one virtual color model.
+Each worker reads a neighboring frame across the split for depth checks but
+only writes its own timestamps. `real` needs only the first VGGT prediction.
+During generation one process keeps the checked FP16 Wan transformer on
+GPU 0 and the FP32 VAE on GPU 1. It streams UMT5 blocks in FP32 before loading
+those models, probes memory-efficient attention and preserves full attention
+context. Neither card needs to hold all model weights at once.
+
 ### Geometry and training options
 
 The usual command enables **automatic CUDA projection and next-batch
@@ -157,6 +210,7 @@ SPARSECAM4D_VGGT_EDGE=672 SPARSECAM4D_CONCURRENT_VIEWS=1 \
 
 | Variable | Default | Behavior |
 |---|---|---|
+| `SPARSECAM4D_GPU_PROFILE` | `single` | Use `dual-t4` only for the [two-T4 workflow](#two-t4-gpus-pp02-smoke-and-production). Both cards must remain visible throughout. |
 | `SPARSECAM4D_VIRTUAL_SUPERVISION` | `wan-enhanced` | Dual temporal + spatial generation with motion checks and graded color supervision. `wan` keeps temporal-only generation and stationary texture; `consensus` uses measured projections only; `real` skips virtual views and distortion fields. |
 | `SPARSECAM4D_CAMERA_PATH` | `linear` | `arc150` uses a calibrated, subject-centered open arc for four ordered inputs. `linear` interpolates centers and rotations between adjacent cameras. |
 | `SPARSECAM4D_PROJECTION` | `auto` | Back-project and depth-test on CUDA in bounded batches when at least 1 GiB is free after VGGT, otherwise use the CPU reference. Set `cpu` or `cuda` to force either path. VGGT and Wan still require CUDA. |
@@ -209,12 +263,18 @@ For a batch with a custom results parent, use `bash launch.sh ~/4DGS ~/new-resul
 Keep the original paths, recordings, options, and complete scene folders on persistent
 disk. The launcher checks the recording and prepared data hashes, skips completed
 scenes and finished preprocessing stages, and starts any remaining scenes in the
-batch. An interrupted pass restarts **that pass**, not an individual window.
+batch. An interrupted single-GPU pass restarts **that pass**, not an individual window.
 Enhanced mode hashes the original temporal completions separately from the
 spatial proposals' selected targets and confidence. An interrupted spatial
 pass reuses the temporal outputs; an interrupted verification needs neither
 generation pass again. Training-only resumes need no Wan or VGGT weights,
 but appearance supervision still needs AlexNet.
+
+For **dual-T4 Enhanced production** keep `preprocess/wan-progress/` with the
+scene. Within an interrupted generation pass, verified camera/window jobs
+(temporal) or complete timestamps (spatial) restore the corresponding noise
+generator state. A missing or corrupt receipt or output reruns that job.
+Changed completed-stage inputs or calibration still fail the scene hash check.
 
 The video trainer writes only **`chkpnt7000.pth`, `chkpnt15000.pth` and the
 final `chkpnt30000.pth`** under each scene's `model/`. Keep their `.sha256`
@@ -230,7 +290,7 @@ If saves exist but none validate, the launcher stops rather than silently
 restarting. Legacy runs without recovery metadata require a fresh output
 path; GPU kernels need not reproduce bit-identical results.
 
-**Host requirements.** Use x86-64 Ubuntu 22.04 or 24.04 with a working
+**Single-GPU host requirements.** Use x86-64 Ubuntu 22.04 or 24.04 with a working
 NVIDIA driver for CUDA 12.4 (550.54.15 or newer recommended), Bash, curl, HTTPS access
 and a free 24 GB GPU with BF16 support. The launcher targets hosts with about
 15 GiB of system RAM by mapping checkpoints from disk and limiting the training

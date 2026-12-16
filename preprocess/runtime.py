@@ -120,20 +120,33 @@ def cuda_toolkit():
     command(target / "bin/nvcc", "--version")
 
 
+def check_t4_pair():
+    import torch
+
+    if not torch.cuda.is_available() or torch.cuda.device_count() != 2:
+        raise RuntimeError("dual-t4 requires exactly two visible Tesla T4 GPUs. Check CUDA_VISIBLE_DEVICES.")
+
+
+def check_t4(device, role):
+    import torch
+
+    gpu = torch.cuda.get_device_properties(device)
+    free, total = torch.cuda.mem_get_info(device)
+    print(f"{role} on {device}: {gpu.name} SM {gpu.major}.{gpu.minor}, "
+          f"{free // 2**20} MiB free of {total // 2**20} MiB", flush=True)
+    if "T4" not in gpu.name.split() or (gpu.major, gpu.minor) != (7, 5) or total < 14 * 1024**3:
+        raise RuntimeError(f"dual-t4 requires a T4 (SM 7.5) with at least 14 GiB total on {device}")
+    if free < 13.5 * 1024**3:
+        raise RuntimeError(f"dual-t4 needs 13.5 GiB free per GPU; free other workloads on {device}")
+
+
 def preflight_cuda():
     import torch
 
     if gpu_profile() == "dual-t4":
-        if not torch.cuda.is_available() or torch.cuda.device_count() != 2:
-            raise RuntimeError("dual-t4 requires exactly two visible Tesla T4 GPUs")
+        check_t4_pair()
         for rank in range(2):
-            gpu = torch.cuda.get_device_properties(rank)
-            free, _ = torch.cuda.mem_get_info(rank)
-            print(f"cuda:{rank} {gpu.name} SM {gpu.major}.{gpu.minor}: {free // 2**20} MiB free "
-                  f"of {gpu.total_memory // 2**20} MiB", flush=True)
-            if ("T4" not in gpu.name.split() or (gpu.major, gpu.minor) != (7, 5)
-                    or gpu.total_memory < 14 * 1024**3 or free < 13.5 * 1024**3):
-                raise RuntimeError(f"cuda:{rank} needs an SM 7.5 T4 with at least 14 GiB total and 13.5 GiB free")
+            check_t4(torch.device("cuda", rank), "dual-t4 preflight")
         return
     if not torch.cuda.is_available() or not torch.cuda.is_bf16_supported():
         raise RuntimeError("CUDA 12.4 / BF16 unavailable. Check the NVIDIA driver and CUDA_VISIBLE_DEVICES.")

@@ -4,6 +4,8 @@ from contextlib import contextmanager
 import torch
 from torch.nn.attention import SDPBackend, sdpa_kernel
 
+from .runtime import check_t4, check_t4_pair
+
 
 GIB = 1024**3
 
@@ -15,21 +17,14 @@ def memory(device):
 
 
 def devices(primary):
-    if (primary.type != "cuda" or primary.index not in (None, 0, 1)
-            or not torch.cuda.is_available() or torch.cuda.device_count() != 2):
-        raise RuntimeError("Wan dual-t4 requires exactly two visible CUDA T4s. Check CUDA_VISIBLE_DEVICES.")
+    check_t4_pair()
+    if primary.type != "cuda" or primary.index not in (None, 0, 1):
+        raise RuntimeError("Wan dual-t4 requires cuda:0 or cuda:1 as the primary device")
     if primary.index is None:
         primary = torch.device("cuda:0")
     vae = torch.device("cuda", 1 - primary.index)
-    for device, role in ((primary, "FP16 transformer"), (vae, "FP32 VAE")):
-        gpu = torch.cuda.get_device_properties(device)
-        free, total = torch.cuda.mem_get_info(device)
-        print(f"Wan dual-t4 {role} on {device}: {gpu.name} SM {gpu.major}.{gpu.minor}, "
-              f"{free / GIB:.2f}/{total / GIB:.2f} GiB free", flush=True)
-        if "T4" not in gpu.name.split() or (gpu.major, gpu.minor) != (7, 5) or total < 14 * GIB:
-            raise RuntimeError(f"Wan dual-t4 requires a T4 (SM 7.5) with at least 14 GiB total on {device}")
-        if free < 13.5 * GIB:
-            raise RuntimeError(f"Wan dual-t4 needs 13.5 GiB free per GPU; free other workloads on {device}")
+    check_t4(primary, "Wan dual-t4 FP16 transformer")
+    check_t4(vae, "Wan dual-t4 FP32 VAE")
 
     # Probe the full 17x736x1280 clip (5x23x40 tokens) before loading any checkpoints.
     with stage("SDPA preflight", primary, vae), sdpa_kernel(SDPBackend.EFFICIENT_ATTENTION):

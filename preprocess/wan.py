@@ -2,7 +2,6 @@
 from contextlib import nullcontext
 import gc
 import json
-import os
 
 from diffusers import AutoencoderKLWan, UniPCMultistepScheduler, WanPipeline, WanTransformer3DModel
 from diffusers.models.autoencoders.autoencoder_kl_wan import unpatchify
@@ -14,6 +13,7 @@ from transformers import T5TokenizerFast, UMT5EncoderModel
 import yaml
 
 from download_models import LORA_DIR, WAN_DIR
+from utils.video_options import gpu_profile
 from . import wan_t4
 from .runtime import CLIP_FRAMES
 
@@ -171,7 +171,7 @@ class WanRefiner:
 
     @torch.inference_mode()
     def __init__(self, device="cuda", *, enhanced=False):
-        self.dual_t4 = os.environ.get("SPARSECAM4D_GPU_PROFILE") == "dual-t4"
+        self.dual_t4 = gpu_profile() == "dual-t4"
         self.device = torch.device(device)
         if self.dual_t4:
             self.device, self.vae_device = wan_t4.devices(self.device)

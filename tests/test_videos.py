@@ -1,4 +1,5 @@
 """CPU integration tests: real video I/O and scene creation, no model downloads."""
+import argparse
 import json
 import os
 from pathlib import Path
@@ -155,6 +156,26 @@ class VideoTests(unittest.TestCase):
                           cfg.ModelHiddenParams.distortion_optim_from_iter), (17, 4, 1, 1))
         model = self.scene / "model"
         model.mkdir()
+        with patch.dict(sys.modules, {"simple_knn._C": SimpleNamespace(distCUDA2=None)}):
+            from arguments import ModelParams
+            from scene import Scene
+            from utils.data_utils import generate_dataloader
+
+            parser = argparse.ArgumentParser()
+            params = ModelParams(parser)
+            args = parser.parse_args([])
+            vars(args).update(cfg.ModelParams, data_device="cpu")
+            dataset = params.extract(args)
+            self.assertEqual(dataset.camera_downsample, 1)
+            step = 1.0 / dataset.Ntime / dataset.frame_ratio
+            times = [i * step for i in cfg.target_ts_train]
+            scene = Scene(dataset, num_pts=cfg.num_pts, time_duration=[t / dataset.frame_ratio for t in cfg.time_duration],
+                          target_time_train=times, target_time_test=[0])
+            data, _, _, sampler = generate_dataloader(dataset, scene, SimpleNamespace(min_timestep=step),
+                                                      cfg.batch_size, times, [0])
+            self.assertEqual((scene.n_differentiable_cameras, len(data), len(sampler.pseudo_idxs)), (28, 476, 408))
+            self.assertEqual(len({data.viewpoint_stack[i].camera_id for i in sampler.pseudo_idxs}), 24)
+            self.assertEqual(len({data.viewpoint_stack[i].timestamp for i in sampler.pseudo_idxs}), 17)
         digest = run.stage_digest(self.scene, run.PREPARED)
         receipt = dict(scene=digest, steps=4, finite=True, peak_bytes=[512, 1024])
         with patch.object(run.subprocess, "run"):
@@ -886,20 +907,21 @@ class ProjectionTests(unittest.TestCase):
               patch.object(torch.cuda, "mem_get_info", return_value=(14806 << 20, card.total_memory)) as memory,
               patch.object(torch.cuda, "is_bf16_supported", return_value=False) as bf16):
             runtime.preflight_cuda()
-            self.assertEqual([c.args for c in memory.call_args_list], [(0,), (1,)])
+            self.assertEqual([c.args[0].index for c in memory.call_args_list], [0, 1])
             for n in (1, 3):
                 count.return_value = n
                 with self.assertRaisesRegex(RuntimeError, "exactly two"):
                     runtime.preflight_cuda()
             count.return_value = 2
-            for field in (dict(major=8), dict(name="Other"), dict(total_memory=13 << 30)):
+            for field in (dict(major=8), dict(name="Other")):
                 properties.side_effect = [card, SimpleNamespace(**{**vars(card), **field})]
                 with self.assertRaisesRegex(RuntimeError, "cuda:1"):
                     runtime.preflight_cuda()
             properties.side_effect = None
-            memory.side_effect = [(14806 << 20, 0), (13 << 30, 0)]
-            with self.assertRaisesRegex(RuntimeError, "cuda:1"):
-                runtime.preflight_cuda()
+            for insufficient in ((13 << 30, card.total_memory), (13900 << 20, 14000 << 20)):
+                memory.side_effect = [(14806 << 20, card.total_memory), insufficient]
+                with self.assertRaisesRegex(RuntimeError, "cuda:1"):
+                    runtime.preflight_cuda()
             bf16.assert_not_called()
             os.environ["SPARSECAM4D_GPU_PROFILE"] = "single"
             with self.assertRaisesRegex(RuntimeError, "BF16"):
