@@ -10,6 +10,7 @@
  */
 #include <iostream>
 #include "forward.h"
+#include <c10/cuda/CUDAStream.h>
 #include "auxiliary.h"
 #include <cooperative_groups.h>
 #include <cooperative_groups/reduce.h>
@@ -647,11 +648,11 @@ void FORWARD::render(
 	float* out_depth)
 {
 	if (out_depth)
-		renderCUDA<NUM_CHANNELS, true><<<grid, block>>>(
+		renderCUDA<NUM_CHANNELS, true><<<grid, block, 0, c10::cuda::getCurrentCUDAStream()>>>(
 			ranges, point_list, W, H, means2D, colors, flows, depths, conic_opacity,
 			final_T, n_contrib, bg_color, out_color, out_flow, out_depth);
 	else
-		renderCUDA<NUM_CHANNELS, false><<<grid, block>>>(
+		renderCUDA<NUM_CHANNELS, false><<<grid, block, 0, c10::cuda::getCurrentCUDAStream()>>>(
 			ranges, point_list, W, H, means2D, colors, nullptr, nullptr, conic_opacity,
 			final_T, n_contrib, bg_color, out_color, nullptr, nullptr);
 }
@@ -689,7 +690,7 @@ void FORWARD::preprocess(int P, int D, int D_t, int M,
 	uint32_t* tiles_touched,
 	bool prefiltered)
 {
-	preprocessCUDA<NUM_CHANNELS> << <(P + 255) / 256, 256 >> > (
+	preprocessCUDA<NUM_CHANNELS><<<(P + 255) / 256, 256, 0, c10::cuda::getCurrentCUDAStream()>>>(
 		P, D, D_t, M,
 		means3D,
 		out_means3D,

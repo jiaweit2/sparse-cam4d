@@ -164,7 +164,7 @@ __forceinline__ __device__ bool in_frustum(
 
 #define CHECK_CUDA(A, debug) \
 A; if(debug) { \
-auto ret = cudaDeviceSynchronize(); \
+auto ret = cudaStreamSynchronize(c10::cuda::getCurrentCUDAStream()); \
 if (ret != cudaSuccess) { \
 std::cerr << "\n[CUDA ERROR] in " << __FILE__ << "\nLine " << __LINE__ << ": " << cudaGetErrorString(ret); \
 throw std::runtime_error(cudaGetErrorString(ret)); \

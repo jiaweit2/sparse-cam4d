@@ -10,6 +10,7 @@
  */
 
 #include "backward.h"
+#include <c10/cuda/CUDAStream.h>
 #include "auxiliary.h"
 #include <cooperative_groups.h>
 #include <cooperative_groups/reduce.h>
@@ -1269,7 +1270,7 @@ void BACKWARD::preprocess(
 	// Somewhat long, thus it is its own kernel rather than being part of
 	// "preprocess". When done, loss gradient w.r.t. 3D means has been
 	// modified and gradient w.r.t. 3D covariance matrix has been computed.
-	computeCov2DCUDA << <(P + 255) / 256, 256 >> > (
+	computeCov2DCUDA<<<(P + 255) / 256, 256, 0, c10::cuda::getCurrentCUDAStream()>>>(
 		P,
 		means3D,
 		radii,
@@ -1291,7 +1292,7 @@ void BACKWARD::preprocess(
 	// Propagate gradients for remaining steps: finish 3D mean gradients,
 	// propagate color gradients to SH (if desireD), propagate 3D covariance
 	// matrix gradients to scale and rotation.
-	preprocessCUDA<NUM_CHANNELS> << < (P + 255) / 256, 256 >> > (
+	preprocessCUDA<NUM_CHANNELS><<<(P + 255) / 256, 256, 0, c10::cuda::getCurrentCUDAStream()>>>(
 		P, D, D_t, M,
 		(float3*)means3D,
 		radii,
@@ -1350,12 +1351,12 @@ void BACKWARD::render(
 	float* dL_dflows)
 {
 	if (dL_depths)
-		renderCUDA<NUM_CHANNELS, true><<<grid, block>>>(
+		renderCUDA<NUM_CHANNELS, true><<<grid, block, 0, c10::cuda::getCurrentCUDAStream()>>>(
 			ranges, point_list, W, H, bg_color, means2D, conic_opacity, colors, depths, flows_2d,
 			final_Ts, n_contrib, dL_dpixels, dL_depths, dL_masks, dL_dpix_flow,
 			dL_dmean2D, dL_dconic2D, dL_dopacity, dL_dcolors, dL_dflows);
 	else
-		renderCUDA<NUM_CHANNELS, false><<<grid, block>>>(
+		renderCUDA<NUM_CHANNELS, false><<<grid, block, 0, c10::cuda::getCurrentCUDAStream()>>>(
 			ranges, point_list, W, H, bg_color, means2D, conic_opacity, colors, nullptr, nullptr,
 			final_Ts, n_contrib, dL_dpixels, nullptr, nullptr, nullptr,
 			dL_dmean2D, dL_dconic2D, dL_dopacity, dL_dcolors, nullptr);

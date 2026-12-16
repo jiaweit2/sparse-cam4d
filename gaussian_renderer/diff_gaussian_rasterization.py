@@ -311,27 +311,28 @@ class GaussianRasterizer(nn.Module):
             raise Exception(
                 'Please provide exactly rotations_r and scales_t and ts if rot_4d and cov3D_precomp is None!')
 
+        empty = means3D.new_empty(0)
         if shs is None:
-            shs = torch.Tensor([])
+            shs = empty
         if colors_precomp is None:
-            colors_precomp = torch.Tensor([])
+            colors_precomp = empty
         if raster_settings.rgb_only:
-            flow_2d = torch.Tensor([])
+            flow_2d = empty
         elif flow_2d is None:
             flow_2d = means3D.new_zeros((len(means3D), 2))
 
         if ts is None:
-            ts = torch.Tensor([])
+            ts = empty
         if scales is None:
-            scales = torch.Tensor([])
+            scales = empty
         if scales_t is None:
-            scales_t = torch.Tensor([])
+            scales_t = empty
         if rotations is None:
-            rotations = torch.Tensor([])
+            rotations = empty
         if rotations_r is None:
-            rotations_r = torch.Tensor([])
+            rotations_r = empty
         if cov3D_precomp is None:
-            cov3D_precomp = torch.Tensor([])
+            cov3D_precomp = empty
 
         # Invoke C++/CUDA rasterization routine
         return rasterize_gaussians(

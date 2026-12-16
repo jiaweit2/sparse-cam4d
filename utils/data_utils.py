@@ -374,39 +374,45 @@ class SharedCameraDataset(Dataset):
         return viewpoint_image, gt_alpha_mask
 
 
-def _prefetch(dataset, batches, pool):
+def _prefetch(dataset, batches, pool, peer_cache=None):
     """Stage only the next batch's misses. Only the trainer touches either cache."""
-    cache = dataset.device_cache
+    caches = (dataset.device_cache, peer_cache) if peer_cache is not None else (dataset.device_cache,)
     pending = {}
     indices = next(batches, None)
     while indices is not None:
         batch = []
-        for i in indices:
-            if i in pending:
-                batch.append(cache.sample(dataset, dataset.viewpoint_stack[i], pending[i].result()))
+        for slot, i in enumerate(indices):
+            cache = caches[slot % len(caches)]
+            future = pending.get((cache, i))
+            view = dataset.viewpoint_stack[i]
+            if view.meta_only:
+                batch.append(cache.sample(dataset, view, future.result() if future is not None else None))
             else:
                 batch.append(dataset[i])
         pending.clear()
         indices = next(batches, None)
-        stream = None
-        for i in indices or ():
+        streams = {}
+        for slot, i in enumerate(indices or ()):
+            cache = caches[slot % len(caches)]
             view = dataset.viewpoint_stack[i]
-            if not view.meta_only or i in pending:
+            if pool is None or not view.meta_only or (cache, i) in pending:
                 continue
             key = (view.image_path, view.resolution)
             if key in cache.entries:
                 continue
-            if not pending:
-                stream = cache.staging_stream()
+            if cache not in streams:
+                streams[cache] = cache.staging_stream()
+            stream = streams[cache]
             cached = dataset.rgb_cache.get(key) if dataset.rgb_cache is not None else None
             if cached is None or stream is not None:
-                pending[i] = pool.submit(_read_ahead, dataset, view, cached, stream, cache.transfer_budget // len(indices))
+                budget = cache.transfer_budget if peer_cache is not None else cache.transfer_budget // len(indices)
+                pending[cache, i] = pool.submit(_read_ahead, dataset, view, cached, stream, budget)
         yield batch
         del batch
 
 
 @contextmanager
-def training_batches(loader, sampler, epoch, offset, steps, prefetch):
+def training_batches(loader, sampler, epoch, offset, steps, prefetch, *, peer_cache=None):
     def epochs(pool):
         current, remaining = epoch, steps
         while remaining:
@@ -414,8 +420,8 @@ def training_batches(loader, sampler, epoch, offset, steps, prefetch):
                 sampler.set_epoch(current, offset if current == epoch else 0)
             # Keep read-ahead within this epoch's private sampler iterator and step limit.
             before = remaining
-            batches = (_prefetch(loader.dataset, islice(loader.batch_sampler, remaining), pool)
-                       if prefetch else islice(loader, remaining))
+            batches = (_prefetch(loader.dataset, islice(loader.batch_sampler, remaining), pool, peer_cache)
+                       if prefetch or peer_cache is not None else islice(loader, remaining))
             for batch in batches:
                 remaining -= 1
                 yield batch
@@ -429,8 +435,10 @@ def training_batches(loader, sampler, epoch, offset, steps, prefetch):
         with workers as pool, closing(epochs(pool)) as iterator:
             yield iterator
     finally:
-        if prefetch and loader.dataset.device_cache.copy_stream is not None:
-            loader.dataset.device_cache.copy_stream.synchronize()
+        if prefetch:
+            for cache in (loader.dataset.device_cache, peer_cache):
+                if cache is not None and cache.copy_stream is not None:
+                    cache.copy_stream.synchronize()
 
 
 def reliable_area(dataset, view):

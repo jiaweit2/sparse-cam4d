@@ -11,6 +11,7 @@
 
 #include <math.h>
 #include <torch/extension.h>
+#include <c10/cuda/CUDAGuard.h>
 #include <cstdio>
 #include <sstream>
 #include <iostream>
@@ -25,6 +26,13 @@
 #include <fstream>
 #include <string>
 #include <functional>
+
+static void checkDevices(const torch::Tensor& means, at::TensorList inputs) {
+  for (const auto& input : inputs) {
+    TORCH_CHECK(input.device() == means.device(), "Rasterizer input on ", input.device(),
+                " but means3D on ", means.device());
+  }
+}
 
 std::function<char*(size_t N)> resizeFunctional(torch::Tensor& t) {
     auto lambda = [&t](size_t N) {
@@ -67,6 +75,9 @@ RasterizeGaussiansCUDA(
 	const bool debug,
 	const bool rgb_only)
 {
+  const c10::cuda::CUDAGuard guard(means3D.device());
+  checkDevices(means3D, {background, colors, flows, opacity, ts, scales, scales_t, rotations,
+                         rotations_r, cov3D_precomp, viewmatrix, projmatrix, sh, campos});
   if (means3D.ndimension() != 2 || means3D.size(1) != 3) {
     AT_ERROR("means3D must have dimensions (num_points, 3)");
   }
@@ -89,7 +100,7 @@ RasterizeGaussiansCUDA(
   torch::Tensor out_means3D = rgb_only && rot_4d && !cov3D_precomp.numel()
       ? torch::empty({P, 3}, float_opts) : means3D.clone();
 
-  torch::Device device(torch::kCUDA);
+  const auto device = means3D.device();
   torch::TensorOptions options(torch::kByte);
   torch::Tensor geomBuffer = torch::empty({0}, options.device(device));
   torch::Tensor binningBuffer = torch::empty({0}, options.device(device));
@@ -195,6 +206,11 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
 	const bool rgb_only,
 	const std::array<bool, 5>& camera_grads)
 {
+  const c10::cuda::CUDAGuard guard(means3D.device());
+  checkDevices(means3D, {background, out_means3D, radii, colors, flows_2d, opacities, ts, scales,
+                         scales_t, rotations, rotations_r, cov3D_precomp, viewmatrix, projmatrix,
+                         dL_dout_color, dL_dout_depth, dL_dout_mask, dL_dout_flow, sh, campos,
+                         geomBuffer, binningBuffer, imageBuffer});
   const int P = means3D.size(0);
   const int H = dL_dout_color.size(1);
   const int W = dL_dout_color.size(2);
@@ -296,6 +312,8 @@ torch::Tensor markVisible(
 		torch::Tensor& viewmatrix,
 		torch::Tensor& projmatrix)
 {
+  const c10::cuda::CUDAGuard guard(means3D.device());
+  checkDevices(means3D, {viewmatrix, projmatrix});
   const int P = means3D.size(0);
 
   torch::Tensor present = torch::full({P}, false, means3D.options().dtype(at::kBool));

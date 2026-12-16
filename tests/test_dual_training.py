@@ -1,0 +1,283 @@
+"""Offline paired training parity and optional real two-device CUDA checks."""
+from concurrent.futures import ThreadPoolExecutor
+import json
+import os
+import sys
+from threading import Barrier
+from types import SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from PIL import Image
+import torch
+from torch.utils.cpp_extension import CUDA_HOME
+
+from tests import test_recovery
+from utils import checkpoints
+from utils.data_utils import EpochAwareStratifiedSampler
+from utils.dual_training import DualTraining, require_dual_t4
+from utils.video_options import ENHANCED, VIDEO_POLICY, WAN_REFINEMENTS, appearance_path
+
+
+class PairedTrainingTests(unittest.TestCase):
+    def setUp(self):
+        self.fixture = test_recovery.RecoveryTests()
+        self.addCleanup(self.fixture.doCleanups)
+        self.fixture.setUp()
+        self.train, _, self.args = self.fixture.cpu_trainer()
+        self.enterContext(patch.object(self.train, "require_dual_t4", return_value=torch.device("cpu")))
+        self.enterContext(patch.object(torch.cuda, "synchronize"))
+        self.enterContext(patch.object(torch.cuda, "max_memory_allocated", side_effect=lambda rank: rank + 10))
+        self.enterContext(patch.object(torch.cuda, "max_memory_reserved", return_value=100))
+        self.enterContext(patch.dict(os.environ, SPARSECAM4D_GPU_PROFILE="dual-t4"))
+        self.enterContext(torch.random.fork_rng(devices=[]))
+        (self.fixture.root / checkpoints.CALIBRATION).write_text("{}")
+        self.capture("consensus")
+
+    def capture(self, mode, *, smoke=False):
+        manifest = {"frames": self.args.Ntime, "gpu_profile": "dual-t4", "video_policy": VIDEO_POLICY,
+                    "virtual_supervision": mode}
+        if mode in WAN_REFINEMENTS:
+            manifest["wan_refinement"] = WAN_REFINEMENTS[mode]
+        if smoke:
+            manifest["smoke"] = True
+        (self.fixture.root / "capture.json").write_text(json.dumps(manifest))
+
+    def run_scene(self, checkpoint=None):
+        torch.random.default_generator.manual_seed(42)
+        self.train.training(self.args, self.args, self.args, [], [], checkpoint, True, -1, 4, [0, 1],
+                            3, 1, True, False, 2, [], [0, self.args.Ntime - 1], [0], self.args)
+
+    def test_enhanced_and_wan_texture_remain_dc_only_and_replay(self):
+        # Exercise the actual masked losses, both backwards, reduction, Adam and resume.
+        for enhanced in (True, False):
+            with self.subTest(enhanced=enhanced), patch.object(
+                    self.fixture, "cpu_trainer", return_value=(self.train, None, self.args)):
+                self.capture(ENHANCED if enhanced else "wan")
+                self.fixture.check_wan_gradients(enhanced)
+
+    def test_real_only_uses_both_caches_with_independent_memory_pressure(self):
+        args = self.args
+        args.consensus_views = args.matched_video = True
+        args.train_distortion = False
+        self.capture("real")
+        path = self.fixture.root / args.transforms_file
+        path.write_text(json.dumps([v for v in json.loads(path.read_text()) if v["is_true_image"]]))
+        checkpoints.finish_stage(self.fixture.root, checkpoints.PREPARED)
+        caches = {}
+        plan = self.train.adjust_training_memory
+
+        def budget(model, cache, *params, **kwargs):
+            owner = model.optimizer is not None
+            caches[owner] = cache
+            self.fixture.memory.return_value = (15 << 30 if owner else 256 << 20, 15 << 30)
+            plan(model, cache, *params, **kwargs)
+
+        with patch.object(self.train, "adjust_training_memory", budget):
+            self.run_scene()
+        self.assertGreater(caches[True].used, 0)
+        self.assertEqual(caches[False].used, 0)
+        for cache in caches.values():
+            self.assertEqual(cache.hits["RGB"] + cache.misses["RGB"], args.iterations)
+        self.train.PerceptualLoss.assert_not_called()
+
+    def test_matches_serial_poses_field_topology_stats_and_adam_across_resume(self):
+        args = self.args
+        self.fixture.consensus_targets(args)
+        args.matched_video = True
+        args.lambda_hexplane = 1.
+        args.densify_until_num_points = 5
+        args.densify_from_iter, args.densification_interval, args.opacity_reset_interval = 1, 2, 4
+        args.densify_grad_threshold = 0.
+        self.enterContext(patch.object(checkpoints, "MILESTONES", (2, 4, 6)))
+
+        def pairs(sampler):
+            # Distinct timestamps are legal for the real pair, even on one pose.
+            a, b, c = sampler.real_idxs[:3]
+            v = sampler.pseudo_idxs[-1]
+            r = sampler.real_by_time[sampler.times[v]][0]
+            return iter([a, b, r, v, c, a, r, v][sampler.offset:])
+
+        self.enterContext(patch.object(EpochAwareStratifiedSampler, "__iter__", pairs))
+
+        def read(step):
+            return torch.load(self.fixture.model / f"chkpnt{step}.pth", weights_only=True)[0]
+
+        with patch.dict(os.environ, SPARSECAM4D_GPU_PROFILE="single"):
+            self.run_scene()
+            expected = [read(step) for step in (2, 4, 6)]
+        self.assertEqual(len(expected[0][1]), 5)
+        self.assertTrue(expected[0][11]["state"])
+        for start, prefetch in ((None, "1"), (self.fixture.model / "chkpnt2.pth", "0")):
+            with patch.dict(os.environ, SPARSECAM4D_PREFETCH=prefetch):
+                self.run_scene(start)
+            for step, reference in zip((2, 4, 6), expected, strict=True):
+                actual = read(step)
+                torch.testing.assert_close(actual[:11], reference[:11])
+                torch.testing.assert_close(actual[12:], reference[12:])
+                torch.testing.assert_close(actual[11]["state"], reference[11]["state"])
+                for key in ("poses", "sampling", "torch"):
+                    torch.testing.assert_close(actual[11]["sparsecam4d"][key], reference[11]["sparsecam4d"][key])
+
+    def test_tv_only_updates_reach_warmup_field_when_reused_after_freeze(self):
+        from scene.deformation import deform_network
+        args = self.args
+        self.fixture.consensus_targets(args)
+        args.matched_video, args.lambda_hexplane = True, 1.
+        setup = self.train.MixGaussianModel.setup_distortion_fields
+        forward = deform_network.forward
+        rendered = []
+
+        def pairs(sampler):
+            early, late = sorted(sampler.pseudo_idxs, key=sampler.times.__getitem__)
+            # The first field is used frozen at steps 1 and 5, never at steps 2-4.
+            return iter(i for v in (early, late, late, late)
+                        for i in (sampler.real_by_time[sampler.times[v]][0], v))
+
+        def record(field, *inputs):
+            output = forward(field, *inputs)
+            plane = field.deformation_net.grid.grids[0][0]
+            rendered.append((plane.detach().clone(), output[0].detach().clone()))
+            return output
+
+        self.enterContext(patch.object(self.train.MixGaussianModel, "setup_distortion_fields",
+                                       lambda model, ts, piece_length: setup(model, ts, 1)))
+        self.enterContext(patch.object(EpochAwareStratifiedSampler, "__iter__", pairs))
+        self.enterContext(patch.object(deform_network, "forward", record))
+        with patch.dict(os.environ, SPARSECAM4D_GPU_PROFILE="single"):
+            self.run_scene()
+            expected = rendered.copy()
+        self.assertFalse(torch.equal(expected[0][0], expected[4][0]))
+        rendered.clear()
+        self.run_scene()
+        torch.testing.assert_close(rendered, expected)
+
+    def test_smoke_forces_a_measured_pair_and_publishes_only_after_real_updates(self):
+        args = self.args
+        self.fixture.consensus_targets(args)
+        args.matched_video = args.wan_appearance = args.wan_enhanced = True
+        args.iterations, args.cam_optim_from_iter, args.Ntime = 4, 1, 17
+        args.lambda_hexplane, args.lambda_lpips = 1., .02
+        args.densify_until_iter = 15_000
+        perceptual = self.train.PerceptualLoss.return_value
+        perceptual.side_effect = lambda a, b, *, normalize, mask: (a - b).square().mean(1) * mask
+        for image in self.fixture.root.glob("preprocess/*/diffusion/frame_00002.png"):
+            path = appearance_path(image)
+            path.parent.mkdir(exist_ok=True)
+            with Image.open(image) as rgba:
+                rgba.putpixel((0, 0), (25, 40, 30, 0))
+                rgba.save(image)
+            mask = Image.new("LA", (19, 17))
+            mask.putpixel((0, 0), (0, 148))
+            mask.save(path)
+        self.capture(ENHANCED, smoke=True)
+        checkpoints.finish_stage(self.fixture.root, checkpoints.PREPARED)
+        digest = (self.fixture.root / checkpoints.PREPARED).read_text().strip()
+        self.enterContext(patch.object(EpochAwareStratifiedSampler, "__iter__",
+                                       lambda s: iter(s.real_idxs[:2] * 4)))
+        self.enterContext(patch.object(checkpoints, "MILESTONES", (2, 4)))
+        receipt = self.fixture.model / "smoke.json"
+        with patch.object(self.train, "enhanced_texture_loss", wraps=self.train.enhanced_texture_loss) as texture:
+            self.run_scene()
+            texture.assert_called_once()
+            perceptual.assert_called_once()
+            self.assertTrue(texture.call_args.args[2][0].any())
+        self.assertEqual(json.loads(receipt.read_text()),
+                         {"steps": 4, "scene": digest, "peak_bytes": [10, 11], "finite": True})
+        self.assertFalse(list(self.fixture.model.glob("*.pth")))
+        with patch.object(torch.optim.Adam, "step", return_value=None), self.assertRaisesRegex(RuntimeError, "Adam"):
+            self.run_scene()
+        self.assertFalse(receipt.exists())
+        with patch.object(self.train, "enhanced_texture_loss", side_effect=lambda image, *a: image.sum() * float("nan")):
+            with self.assertRaisesRegex(FloatingPointError, "non-finite"):
+                self.run_scene()
+        self.assertFalse(receipt.exists())
+
+
+class DeviceTests(unittest.TestCase):
+    @patch.dict(os.environ, SPARSECAM4D_GPU_PROFILE="dual-t4")
+    def test_rejects_unavailable_or_wrong_devices(self):
+        self.enterContext(patch.object(torch.cuda, "is_available", return_value=True))
+        self.enterContext(patch.object(torch.cuda, "mem_get_info", return_value=(15 << 30, 15 << 30)))
+        with patch.object(torch.cuda, "device_count", return_value=1), self.assertRaisesRegex(RuntimeError, "two"):
+            require_dual_t4()
+        wrong = SimpleNamespace(name="NVIDIA A100", total_memory=40 << 30, major=8, minor=0)
+        with (patch.object(torch.cuda, "device_count", return_value=2),
+              patch.object(torch.cuda, "get_device_properties", return_value=wrong),
+              self.assertRaisesRegex(RuntimeError, "T4")):
+            require_dual_t4()
+
+    @unittest.skipUnless(torch.cuda.device_count() >= 2 and CUDA_HOME, "requires two CUDA devices and nvcc")
+    def test_concurrent_rasterizer_on_nondefault_streams_and_guarded_devices(self):
+        from tests.test_rasterizer import binding, render
+        native = binding()
+        flags = (False, False, True, True, True)
+        reference = render(native, "cuda:0", flags, rgb_only=True)
+        barrier = Barrier(2, timeout=30)
+
+        def run(rank):
+            stream = torch.cuda.Stream(device=rank)
+            with torch.cuda.stream(stream), torch.cuda.device(1 - rank):
+                barrier.wait()
+                result = render(native, f"cuda:{rank}", flags, rgb_only=True)
+                self.assertEqual(torch.cuda.current_device(), 1 - rank)
+            stream.synchronize()
+            self.assertEqual(result[0].device.index, rank)
+            torch.testing.assert_close(result[:4], reference[:4], check_device=False, atol=1e-6, rtol=1e-4)
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(run, range(2)))
+
+    def test_full_sh_reduction_and_refresh(self):
+        self.check_reduction(torch.device("cpu"), torch.device("cpu"))
+
+    @unittest.skipUnless(torch.cuda.device_count() >= 2, "requires two CUDA devices")
+    def test_dual_cuda_adam(self):
+        self.check_reduction(torch.device("cuda:0"), torch.device("cuda:1"))
+
+    def check_reduction(self, primary, secondary):
+        if "simple_knn._C" not in sys.modules:
+            sys.modules["simple_knn._C"] = SimpleNamespace(distCUDA2=lambda pts: pts.new_ones(len(pts)))
+            self.addCleanup(sys.modules.pop, "simple_knn._C")
+        from scene.mix_gaussian_model import MixGaussianModel
+        model = MixGaussianModel(3, gaussian_dim=4, sh_degree_t=2, video_training=True)
+        model.active_sh_degree, model.active_sh_degree_t = 3, 2
+        colors = torch.ones(4, 48, 3, device=primary)
+        model._set_features(colors)
+        model._xyz = torch.nn.Parameter(colors.new_ones(4, 3))
+        model.optimizer = torch.optim.Adam([model._xyz, model._features_dc, model._features_rest], lr=.01)
+        camera = SimpleNamespace(q=colors.new_zeros(4, requires_grad=True), T=colors.new_zeros(3, requires_grad=True))
+        class Cameras:
+            def get_camera(self, cid):
+                return self.cameras[cid]
+
+        cameras = Cameras()
+        cameras.cameras = {0: camera}
+        dual = DualTraining(model, cameras, colors.new_zeros(3), secondary)
+        self.assertIsNone(dual.peer.optimizer)
+        view = SimpleNamespace(camera_id=0, is_true_image=True)
+        barrier = Barrier(2, timeout=10)
+
+        def backward(rank, sample, replica, cams, bg):
+            barrier.wait()
+            sh = replica.get_features
+            self.assertTrue(sh.is_contiguous())
+            self.assertEqual(sh.device, bg.device)
+            self.assertEqual(cams.get_camera(0).q.device, bg.device)
+            radii = sh.new_tensor([1, rank, 0, 1 - rank])
+            loss = ((sh.sum((1, 2)) + replica._xyz.sum(1)) * radii).sum() * (rank + 1) / 2
+            loss.backward()
+            return SimpleNamespace(loss=loss.detach(), radii=radii)
+
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            for _ in range(2):
+                dual.backward(pool, backward, [(None, view)] * 2)
+                expected = colors.new_tensor([1.5, 1., 0., .5])[:, None]
+                for p in (model._xyz, model._features_dc, model._features_rest):
+                    torch.testing.assert_close(p.grad, expected.reshape(4, *([1] * (p.ndim - 1))).expand_as(p))
+                model.optimizer.step()
+                dual.after_step()
+                model.optimizer.zero_grad(set_to_none=True)
+                torch.testing.assert_close(dual.peer.get_features.to(primary), model.get_features)
+                self.assertIsNone(dual.peer._features_dc.grad)
+                self.assertIsNone(dual.peer._features_rest.grad)

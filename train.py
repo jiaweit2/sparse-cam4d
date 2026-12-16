@@ -12,11 +12,20 @@
 import os
 import random
 import shutil
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from copy import deepcopy
 from pathlib import Path
 from time import perf_counter
 import torch
 from torch import nn
+from utils.dual_training import (DualTraining, ViewResult, check_smoke_gradients, check_smoke_update,
+                                 real_view_stats, require_dual_t4, smoke_pair, write_smoke_receipt)
+from utils.video_options import ENHANCED, geometry_options, gpu_profile, training_options
+
+# Reject unsupported hardware before the CLI imports and builds the rasterizer.
+_cli_peer = require_dual_t4() if __name__ == "__main__" and gpu_profile() == "dual-t4" else None
+
 from utils.loss_utils import (enhanced_texture_loss, generated_rgb_losses, l1_loss, ssim, PerceptualLoss,
                               queue_second_target, wan_texture_loss)
 from utils.general_utils import get_expon_lr_func
@@ -35,7 +44,6 @@ from omegaconf import OmegaConf
 from omegaconf.dictconfig import DictConfig
 from utils.data_utils import DeviceImageCache, generate_dataloader, training_batches
 from utils import checkpoints
-from utils.video_options import training_options
 from utils.video_training import (adjust_training_memory, densifying, restore_training_state, retire_video_state,
                                   set_trainable, training_phase, training_state)
 from utils.log_utils import TimeLogger
@@ -141,6 +149,26 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     first_iter = 1
     continuation = None
     scene_id = None
+    peer_device = None
+    smoke = False
+    if gpu_profile() == "dual-t4":
+        peer_device = _cli_peer or require_dual_t4()
+        if (not dataset.video_recovery or not dataset.matched_video or not dataset.dataloader
+                or not rot_4d or pipe.convert_SHs_python or pipe.compute_cov3D_python
+                or any((opt.lambda_depth, opt.lambda_flow, opt.lambda_motion, opt.lambda_lifespan))):
+            raise ValueError("dual-t4 requires the matched video native 4D RGB configuration")
+        capture = json.loads((Path(dataset.source_path) / "capture.json").read_text())
+        supervision = geometry_options(capture)["virtual_supervision"]
+        smoke = capture.get("smoke") is True
+        if smoke:
+            from preprocess.runtime import CLIP_FRAMES, SMOKE_STEPS
+
+            if (checkpoint or supervision != ENHANCED or not dataset.wan_enhanced
+                    or capture.get("frames") != CLIP_FRAMES or dataset.Ntime != CLIP_FRAMES or opt.iterations != SMOKE_STEPS
+                    or opt.cam_optim_from_iter != 1 or hyper.distortion_optim_from_iter != 1):
+                raise ValueError("Smoke training requires fresh 17-frame Wan Enhanced, four steps and one warmup step")
+            (Path(dataset.model_path) / "smoke.json").unlink(missing_ok=True)
+            smoke_updates = 0
     options = training_options() if dataset.video_recovery else {}
     if dataset.video_recovery:
         if gaussian_dim != 4 or not dataset.weighted_sample or dataset.loader_workers or pipe.env_map_res:
@@ -193,7 +221,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     iter_end = torch.cuda.Event(enable_timing = True)
 
     #! set ema for logging
-    ema = background.new_zeros(3)
+    ema = torch.zeros(3, device=peer_device) if peer_device is not None else background.new_zeros(3)
     zero = background.new_zeros(())
 
     #! set progress bar
@@ -218,7 +246,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     if not consensus or appearance:
         logger.info(f"Init Perceptual Loss with {dataset.lpips_net}")
         with torch.random.fork_rng(enabled=appearance):
-            perceptual_loss = PerceptualLoss(dataset.lpips_net, device=f'cuda:0', spatial=dataset.lpips_spatial,
+            perceptual_loss = PerceptualLoss(dataset.lpips_net, device=peer_device or 'cuda:0', spatial=dataset.lpips_spatial,
                                              compile_head=options.get("compile", False) and not appearance)
         if dataset.video_recovery:
             # Neither the AlexNet trunk nor the linear scoring heads are optimized.
@@ -244,17 +272,31 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                                                training_dataloader, sampler)
         del continuation
 
-    cache = None
+    cache = peer_cache = dual = None
     if dataset.video_recovery:
         logger.info(f"Video training options: {options}")
-        cache = training_dataset.device_cache = DeviceImageCache(
-            gaussians.get_xyz.device, training_dataset.viewpoint_stack, ssim=bool(opt.lambda_dssim),
-            consensus=consensus, wan_appearance=appearance, wan_enhanced=dataset.wan_enhanced,
-            lpips=opt.lambda_lpips > 0 and dataset.lpips_net == "alex" and dataset.lpips_spatial,
-            concurrent=options["concurrent_views"], prefetch=options["prefetch"])
         retire_video_state(gaussians, first_iter, opt)
+        views = training_dataset.viewpoint_stack
+        cache_options = dict(ssim=bool(opt.lambda_dssim), consensus=consensus, wan_appearance=appearance,
+                             wan_enhanced=dataset.wan_enhanced, prefetch=options["prefetch"],
+                             lpips=opt.lambda_lpips > 0 and dataset.lpips_net == "alex" and dataset.lpips_spatial)
+        if peer_device is not None:
+            logger.info("dual-t4: one real anchor on cuda:0, one real or virtual partner on cuda:1; Adam on cuda:0")
+            dual = DualTraining(gaussians, training_differentiable_cams, background, peer_device)
+            peer_zero = dual.background.new_zeros(())
+            peer_cache = DeviceImageCache(peer_device, views, **cache_options)
+            views = [v for v in views if v.is_true_image]
+        cache = training_dataset.device_cache = DeviceImageCache(
+            gaussians.get_xyz.device, views, concurrent=not dual and options["concurrent_views"], **cache_options)
+
+        def plan_memory(phase, warmup):
+            if dual:
+                dual.record_peaks()
+                adjust_training_memory(dual.peer, peer_cache, phase, warmup=warmup)
+            adjust_training_memory(gaussians, cache, phase, warmup=warmup)
+
         phase = training_phase(first_iter, len(gaussians.get_xyz), opt, hyper)
-        adjust_training_memory(gaussians, cache, phase, warmup=True)
+        plan_memory(phase, warmup=True)
         timed_from = first_iter + 9
     # Only the standard video objective uses the one-pass RGB rasterizer.
     # Pose regularization is independent of the screen-space and time coordinates.
@@ -267,9 +309,12 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 hyper.distortion_optim_from_iter + 1, opt.densify_until_iter}
     iteration = first_iter
     #! Training Loop
-    with training_batches(training_dataloader, sampler, epoch, offset, max(0, opt.iterations + 1 - first_iter),
-                          options.get("prefetch", False)) as batches:
+    worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="camera-1") if dual else nullcontext()
+    with worker as pool, training_batches(training_dataloader, sampler, epoch, offset, max(0, opt.iterations + 1 - first_iter),
+                                          options.get("prefetch", False), peer_cache=peer_cache) as batches:
         for batch_data in batches:
+            if smoke and iteration == 2 and batch_data[1][1].is_true_image:
+                batch_data[:] = smoke_pair(sampler, training_dataset, (cache, peer_cache))
             if iteration in switches:
                 set_trainable(iteration, gaussians, training_differentiable_cams, opt, hyper)
 
@@ -291,27 +336,29 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
             grow = densifying(iteration, len(gaussians.get_xyz), opt, video=dataset.video_recovery)
             single_stats = batch_size == 1 and (not bounded_video or batch_data[0][1].is_true_image)
-            if grow:
-                batch_point_grad = []
-                batch_visibility_filter = []
-                batch_radii = []
-                batch_t_grad = []
-
             time_logger.update('before_batch_iter')
             regularize = (opt.lambda_hexplane > 0 and len(gaussians._distortion_list) > 0
                           and iteration > hyper.distortion_optim_from_iter)
             tv_count = sum(not view.is_true_image for _, view, _ in batch_data) if regularize and dataset.video_recovery else 0
             shared_tv = None
-            queue_second_target(batch_data, cache, None if consensus else perceptual_loss)
-            for batch_idx in range(batch_size):
+
+            def backward_sample(batch_idx, sample, gaussians, cameras, background):
+                nonlocal shared_tv, frozen_tv
+                device_cache = peer_cache if dual and batch_idx else cache
+                local_zero = peer_zero if dual and batch_idx else zero
                 #! Load Data
-                gt_image, viewpoint_cam, alpha_mask = batch_data[batch_idx]
-                if not dataset.video_recovery or not gt_image.is_cuda:
+                gt_image, viewpoint_cam, alpha_mask = sample
+                if dual:
+                    if not viewpoint_cam.meta_only or gt_image.device != background.device or alpha_mask.device != background.device:
+                        raise RuntimeError("Expected a video target on its assigned rendering device")
+                    if smoke and iteration == 2 and batch_idx == 1 and (viewpoint_cam.is_true_image or not alpha_mask[0].any()):
+                        raise RuntimeError("Smoke training requires a measured virtual partner at step two")
+                elif not dataset.video_recovery or not gt_image.is_cuda:
                     gt_image = gt_image.cuda(non_blocking=True)
                     alpha_mask = alpha_mask.cuda(non_blocking=True)
                 if not dataset.video_recovery or not viewpoint_cam.meta_only:
                     viewpoint_cam = viewpoint_cam.cuda()
-                differentiable_cam = training_differentiable_cams.get_camera(viewpoint_cam.camera_id)
+                differentiable_cam = cameras.get_camera(viewpoint_cam.camera_id)
                 time_logger.update(f"{batch_idx} - load data")
 
                 #! Render with Distortion Fields
@@ -329,11 +376,11 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 time_logger.update(f"{batch_idx} - render")
 
                 #* RGB Loss *#
-                Ll1 = Lssim = Llpips = zero
+                Ll1 = Lssim = Llpips = local_zero
                 if viewpoint_cam.is_true_image:
                     Ll1 = (1.0 - opt.lambda_dssim) * l1_loss(image, gt_image) # (3, h, w)
                     if opt.lambda_dssim:
-                        Lssim = opt.lambda_dssim * (1.0 - ssim(image, gt_image, cache=cache, view=viewpoint_cam))
+                        Lssim = opt.lambda_dssim * (1.0 - ssim(image, gt_image, cache=device_cache, view=viewpoint_cam))
                 elif consensus:
                     # Full-frame normalization keeps sparse support weak and empty masks at zero.
                     Ll1 = 0.02 * (1.0 - opt.lambda_dssim) * ((image - gt_image).abs() * alpha_mask[:1]).mean()
@@ -347,13 +394,16 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                         # Use the STDF render, but never let generated RGB update
                         # motion, view-dependent SH, cameras, opacity or the field.
                         (texture / batch_size).backward(inputs=(gaussians._features_dc,), retain_graph=True)
+                        if smoke and iteration == 2 and (
+                                gaussians._features_dc.grad is None or not gaussians._features_dc.grad.any()):
+                            raise RuntimeError("Smoke training: no Enhanced texture gradient on the virtual view")
                         Llpips = texture.detach()
                         del texture
                 else:
                     if opt.lambda_lpips > 0:
                         weight = lpips_weight(iteration) if dataset.lpips_decay else opt.lambda_lpips
                         rgb_l1, Llpips = generated_rgb_losses(
-                            image, gt_image, alpha_mask, perceptual_loss, weight, cache, viewpoint_cam)
+                            image, gt_image, alpha_mask, perceptual_loss, weight, device_cache, viewpoint_cam)
                         Llpips *= 0.5
                         Ll1 = 0.02 * (1.0 - opt.lambda_dssim) * rgb_l1
                         del rgb_l1
@@ -365,9 +415,11 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 time_logger.update(f"{batch_idx} - rgb loss")
 
                 #* Distortion Field Loss *#
-                tv_loss = Lhexplane = zero
-                if regularize and not viewpoint_cam.is_true_image:
-                    # Grid smoothness is scene-wide; canonical penalties below are per view.
+                tv_loss = Lhexplane = local_zero
+                # Evaluate scene-wide TV on the owner, concurrently with the partner's
+                # STDF. Only the selected field's view gradients need to cross devices.
+                grid_penalty = (batch_idx == 0 and tv_count > 0) if dual else not viewpoint_cam.is_true_image
+                if regularize and grid_penalty:
                     if frozen_tv is not None:
                         tv_loss = frozen_tv
                     elif shared_tv is None:
@@ -378,20 +430,25 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                         elif tv_count > 1:
                             shared_tv = tv_loss.detach()
                             tv_loss = tv_loss * tv_count
+                    if dual:
+                        shared_tv = tv_loss.detach()
+                if regularize and not viewpoint_cam.is_true_image:
                     #* Hexplane TV Loss (Canonical) *#
                     if hyper.zero_canonical_weight > 0:
                         dx = render_pkg["distort_dx"]
-                        Lhexplane = dx.square().mean() if dx is not None else zero
+                        Lhexplane = dx.square().mean() if dx is not None else local_zero
                         for name in ("distort_ds", "distort_dr", "distort_do"):
                             if render_pkg[name] is not None:
                                 Lhexplane = Lhexplane + render_pkg[name].abs().mean()
                         Lhexplane = hyper.zero_canonical_weight * Lhexplane
                         del dx
                     loss += Lhexplane + tv_loss
+                elif dual and grid_penalty:
+                    loss += tv_loss
                 time_logger.update(f"{batch_idx} - distortion loss")
 
                 #* Pose Optimization Regularization *#
-                Lpose = zero
+                Lpose = local_zero
                 if opt.lambda_pose > 0:
                     if iteration > opt.cam_optim_from_iter and iteration <= opt.cam_optim_until_iter:
                         Lpose = opt.lambda_pose * (
@@ -402,7 +459,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 time_logger.update(f"{batch_idx} - pose loss")
 
                 #* depth loss
-                Ldepth = zero
+                Ldepth = local_zero
                 if iteration > opt.densify_from_iter and opt.lambda_depth > 0 and viewpoint_cam.depth is not None:
                     gt_depth = viewpoint_cam.depth.cuda().squeeze()
                     depth = render_pkg["depth"].squeeze()
@@ -445,6 +502,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
                 #! Draw Grad from Real Image Only (for densification)
                 loss = loss / batch_size
+                point_grad = t_grad = None
                 if collect and (batch_size > 1 or not dataset.video_recovery):
                     if reuse_backward:
                         point_grad, t_grad = backward_with_stats(loss, viewspace_point_tensor, gaussians._t)
@@ -455,32 +513,28 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                         t_grad = t_grad[:, 0].detach() if gaussians.gaussian_dim == 4 else None
                         loss.backward()
                         del grad, loss_real
-                    batch_point_grad.append(point_grad)
-                    batch_radii.append(radii)
-                    batch_visibility_filter.append(visibility_filter)
-                    if t_grad is not None:
-                        batch_t_grad.append(t_grad)
-                    del point_grad, t_grad
                 else:
                     loss.backward()
 
-                del render_pkg
                 time_logger.update(f"{batch_idx} - loss backward")
+                losses = {"Ll1": Ll1.detach(), "Lssim": Lssim.detach(), "Llpips": Llpips.detach(),
+                          "Lhexplane": Lhexplane.detach(), "Ltv": tv_loss.detach(),
+                          "Lpose": Lpose.detach(), "Ldepth": Ldepth.detach()}
+                return ViewResult(loss.detach(), losses, image.detach(), gt_image, visibility_filter, radii,
+                                  viewspace_point_tensor, point_grad, t_grad)
 
-            #! Batched Grad Calculation
-            if grow and batch_size > 1 and batch_visibility_filter:
-                visibility_count = torch.stack(batch_visibility_filter,1).sum(1)
-                visibility_filter = visibility_count > 0
-                radii = torch.stack(batch_radii,1).amax(1)
-
-                count = visibility_count.clamp_min(1)
-                batch_viewspace_point_grad = (torch.stack(batch_point_grad,1).sum(1) * batch_size / count).unsqueeze(1)
-
-                if gaussians.gaussian_dim == 4:
-                    batch_t_grad = (torch.stack(batch_t_grad, 1).sum(1) * batch_size / count).unsqueeze(1)
-                del count, visibility_count
-            elif grow and single_stats and gaussians.gaussian_dim == 4:
-                batch_t_grad = gaussians._t.grad
+            if dual:
+                results = dual.backward(pool, backward_sample, batch_data, smoke_step=iteration if smoke else None)
+                if smoke:
+                    previous = check_smoke_gradients(gaussians)
+            else:
+                queue_second_target(batch_data, cache, None if consensus else perceptual_loss)
+                results = [backward_sample(i, batch_data[i], gaussians, training_differentiable_cams, background)
+                           for i in range(batch_size)]
+            stats = real_view_stats(results, background.device) if grow and batch_size > 1 else None
+            last = results[-1]
+            loss, loss_dict = last.loss, last.losses
+            viewpoint_cam = batch_data[-1][1]
             time_logger.update(f"Batch Grad")
 
             if report:
@@ -488,28 +542,17 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
             if shared_tv is not None and not viewpoint_cam.is_true_image:
                 # Report the last sample's original penalty, not its batch weighting.
-                loss = loss.detach() + shared_tv / batch_size
-                tv_loss = shared_tv
-
-            #! Setup loss dictionary
-            loss_dict = {
-                "Ll1": Ll1,
-                "Lssim": Lssim,
-                "Llpips": Llpips,
-                "Lhexplane": Lhexplane,
-                "Ltv": tv_loss,
-                "Lpose": Lpose,
-                "Ldepth": Ldepth,
-            }
+                loss_dict["Ltv"] = shared_tv.to(loss.device, non_blocking=True)
+                loss = loss + loss_dict["Ltv"] / batch_size
 
             with torch.no_grad():
                 #! Calculate EMA Losses
-                ema.mul_(0.6).add_(torch.stack((loss, Ll1, Llpips)), alpha=0.4)
+                ema.mul_(0.6).add_(torch.stack((loss, loss_dict["Ll1"], loss_dict["Llpips"])), alpha=0.4)
 
                 if iteration % 10 == 0:
                     metrics = ema
                     if not consensus or viewpoint_cam.is_true_image:
-                        metrics = torch.cat((ema, psnr(image, gt_image).mean().reshape(1)))
+                        metrics = torch.cat((ema, psnr(last.image, last.gt).mean().reshape(1)))
                     ema_loss_for_log, ema_l1loss_for_log, ema_lpipsloss_for_log, *quality = metrics.tolist()
                     postfix = {
                         "Loss": f"{ema_loss_for_log:.{7}f}",
@@ -543,26 +586,20 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 if dataset.video_recovery:
                     # The suspended loader also holds this list until the next iteration.
                     batch_data.clear()
-                    del image, gt_image, alpha_mask
-                    del loss, loss_dict, Ll1, Lssim, Llpips, Lhexplane, tv_loss, Lpose, Ldepth
+                    del loss, loss_dict
                 #! Densification
                 if grow:
                     # Keep track of max radii in image-space for pruning
-                    if single_stats or batch_visibility_filter or not dataset.video_recovery:
+                    if single_stats or stats is not None or not dataset.video_recovery:
+                        visibility_filter, radii = stats[:2] if stats is not None else (last.visible, last.radii)
                         maxima = gaussians.max_radii2D
                         maxima.copy_(torch.where(visibility_filter, torch.maximum(maxima, radii), maxima))
-                        del maxima
+                        del maxima, visibility_filter, radii
                     if single_stats:
-                        gaussians.add_densification_stats(viewspace_point_tensor, visibility_filter, batch_t_grad if gaussians.gaussian_dim == 4 else None)
-                    else:
-                        #! Draw Grad from Real Image Only
-                        if len(batch_visibility_filter):
-                            gaussians.add_densification_stats_grad(batch_viewspace_point_grad, visibility_filter, batch_t_grad if gaussians.gaussian_dim == 4 else None, denom=len(batch_visibility_filter))
-                            del batch_viewspace_point_grad
-                    del batch_point_grad, batch_visibility_filter, batch_radii, batch_t_grad
-
-                if dataset.video_recovery:
-                    del viewspace_point_tensor, visibility_filter, radii
+                        gaussians.add_densification_stats(last.points, last.visible, gaussians._t.grad if gaussians.gaussian_dim == 4 else None)
+                    elif stats is not None:
+                        gaussians.add_densification_stats_grad(stats[2], stats[0], stats[3], denom=stats[4])
+                del stats, results, last
                 if grow:
                     if iteration > opt.densify_from_iter and iteration % opt.densification_interval == 0:
                         size_threshold = 20 if iteration > opt.opacity_reset_interval else None
@@ -576,6 +613,11 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             #! Optimizer step
             if iteration < opt.iterations:
                 gaussians.optimizer.step()
+                if smoke:
+                    check_smoke_update(gaussians, previous)
+                    smoke_updates += 1
+                if dual:
+                    dual.after_step()
                 gaussians.optimizer.zero_grad(set_to_none = True)
                 if pipe.env_map_res and iteration < pipe.env_optimize_until:
                     env_map_optimizer.step()
@@ -589,7 +631,9 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 if phase != cache.phase:
                     retire_video_state(gaussians, iteration + 1, opt)
 
-            if dataset.video_recovery and iteration in checkpoints.MILESTONES:
+            if dataset.video_recovery and not smoke and iteration in checkpoints.MILESTONES:
+                if dual:
+                    dual.synchronize()
                 if iteration == opt.cam_optim_until_iter:
                     save_pose(os.path.join(pose_path, f'pose_{iteration}_final.json'), training_differentiable_cams,
                               os.path.join(dataset.source_path, dataset.transforms_file))
@@ -600,6 +644,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             #! Efficiency Analysis
             if dataset.video_recovery:
                 end_window = iteration == timed_from + 50
+                if dual and (iteration in (first_iter, opt.iterations) or end_window):
+                    dual.report(iteration, (cache, peer_cache))
                 if end_window:
                     torch.cuda.synchronize()
                     rate = 50 / (perf_counter() - start)
@@ -610,9 +656,12 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                                 f"{cache.report(hits, misses)}")
                 if (iteration == timed_from or end_window or iteration % 100 == 0 or phase != cache.phase
                         or len(gaussians.get_xyz) != cache.points):
-                    adjust_training_memory(gaussians, cache, phase, warmup=iteration < first_iter + 9)
+                    plan_memory(phase, warmup=iteration < first_iter + 9)
                 if iteration == timed_from:
-                    torch.cuda.synchronize()
+                    if dual:
+                        dual.synchronize()
+                    else:
+                        torch.cuda.synchronize()
                     hits, misses = cache.hits.copy(), cache.misses.copy()
                     start = perf_counter()
                 elif end_window:
@@ -628,6 +677,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         scene.save(gaussians, opt.iterations)
     if tb_writer:
         tb_writer.close()
+    if smoke:
+        write_smoke_receipt(dataset.model_path, scene_id, dual, smoke_updates)
 
 def prepare_output_and_logger(args):
     if not args.model_path:

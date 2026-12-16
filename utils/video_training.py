@@ -126,7 +126,8 @@ def adjust_training_memory(model, cache, phase, *, warmup=False):
     active = max(stats["active_bytes.all.current"], allocated)
     idle = max(0, stats["reserved_bytes.all.current"] - active - stats["inactive_split_bytes.all.current"])
     available = min(free + idle, total - active) + min(allocated, cache.used)
-    available = max(0, available - pending_adam_bytes(model.optimizer, phase))
+    if model.optimizer is not None:
+        available = max(0, available - pending_adam_bytes(model.optimizer, phase))
     peak = max(stats["active_bytes.all.peak"], stats["allocated_bytes.all.peak"])
     points = len(model.get_xyz)
     # Shrink immediately on pressure; decay the high-water mark over several windows.

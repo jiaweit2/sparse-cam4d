@@ -15,6 +15,8 @@
 #include <algorithm>
 #include <numeric>
 #include <cuda.h>
+#include <c10/cuda/CUDAException.h>
+#include <c10/cuda/CUDAStream.h>
 #include "cuda_runtime.h"
 #include "device_launch_parameters.h"
 #include <cub/cub.cuh>
@@ -146,7 +148,7 @@ void CudaRasterizer::Rasterizer::markVisible(
 	float* projmatrix,
 	bool* present)
 {
-	checkFrustum << <(P + 255) / 256, 256 >> > (
+	checkFrustum<<<(P + 255) / 256, 256, 0, c10::cuda::getCurrentCUDAStream()>>>(
 		P,
 		means3D,
 		viewmatrix, projmatrix,
@@ -164,7 +166,8 @@ CudaRasterizer::GeometryState CudaRasterizer::GeometryState::fromChunk(char*& ch
 	obtain(chunk, geom.conic_opacity, P, 128);
 	obtain(chunk, geom.rgb, P * 3, 128);
 	obtain(chunk, geom.tiles_touched, P, 128);
-	cub::DeviceScan::InclusiveSum(nullptr, geom.scan_size, geom.tiles_touched, geom.tiles_touched, P);
+	C10_CUDA_CHECK(cub::DeviceScan::InclusiveSum(nullptr, geom.scan_size, geom.tiles_touched,
+		geom.tiles_touched, P, c10::cuda::getCurrentCUDAStream()));
 	obtain(chunk, geom.scanning_space, geom.scan_size, 128);
 	obtain(chunk, geom.point_offsets, P, 128);
 	return geom;
@@ -186,10 +189,10 @@ CudaRasterizer::BinningState CudaRasterizer::BinningState::fromChunk(char*& chun
 	obtain(chunk, binning.point_list_unsorted, P, 128);
 	obtain(chunk, binning.point_list_keys, P, 128);
 	obtain(chunk, binning.point_list_keys_unsorted, P, 128);
-	cub::DeviceRadixSort::SortPairs(
+	C10_CUDA_CHECK(cub::DeviceRadixSort::SortPairs(
 		nullptr, binning.sorting_size,
 		binning.point_list_keys_unsorted, binning.point_list_keys,
-		binning.point_list_unsorted, binning.point_list, P, 0, end_bit);
+		binning.point_list_unsorted, binning.point_list, P, 0, end_bit, c10::cuda::getCurrentCUDAStream()));
 	obtain(chunk, binning.list_sorting_space, binning.sorting_size, 128);
 	return binning;
 }
@@ -294,11 +297,14 @@ int CudaRasterizer::Rasterizer::forward(
 
 	// Compute prefix sum over full list of touched tile counts by Gaussians
 	// E.g., [2, 3, 0, 2, 1] -> [2, 5, 5, 7, 8]
-	CHECK_CUDA(cub::DeviceScan::InclusiveSum(geomState.scanning_space, geomState.scan_size, geomState.tiles_touched, geomState.point_offsets, P), debug)
+	const cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
+	C10_CUDA_CHECK(cub::DeviceScan::InclusiveSum(geomState.scanning_space, geomState.scan_size,
+		geomState.tiles_touched, geomState.point_offsets, P, stream));
 
 	// Retrieve total number of Gaussian instances to launch and resize aux buffers
 	int num_rendered;
-	CHECK_CUDA(cudaMemcpy(&num_rendered, geomState.point_offsets + P - 1, sizeof(int), cudaMemcpyDeviceToHost), debug);
+	C10_CUDA_CHECK(cudaMemcpyAsync(&num_rendered, geomState.point_offsets + P - 1, sizeof(int), cudaMemcpyDeviceToHost, stream));
+	C10_CUDA_CHECK(cudaStreamSynchronize(stream));
 
 	// Keep all 32 depth bits and every possible tile ID. Higher key bits are always zero.
 	const int end_bit = 32 + getHigherMsb(tiles);
@@ -308,7 +314,7 @@ int CudaRasterizer::Rasterizer::forward(
 
 	// For each instance to be rendered, produce adequate [ tile | depth ] key
 	// and corresponding dublicated Gaussian indices to be sorted
-	duplicateWithKeys << <(P + 255) / 256, 256 >> > (
+	duplicateWithKeys<<<(P + 255) / 256, 256, 0, stream>>>(
 		P,
 		geomState.means2D,
 		geomState.depths,
@@ -320,18 +326,18 @@ int CudaRasterizer::Rasterizer::forward(
 	CHECK_CUDA(, debug)
 
 	// Sort complete list of (duplicated) Gaussian indices by keys
-	CHECK_CUDA(cub::DeviceRadixSort::SortPairs(
+	C10_CUDA_CHECK(cub::DeviceRadixSort::SortPairs(
 		binningState.list_sorting_space,
 		binningState.sorting_size,
 		binningState.point_list_keys_unsorted, binningState.point_list_keys,
 		binningState.point_list_unsorted, binningState.point_list,
-		num_rendered, 0, end_bit), debug)
+		num_rendered, 0, end_bit, stream));
 
-	CHECK_CUDA(cudaMemset(imgState.ranges, 0, tile_grid.x * tile_grid.y * sizeof(uint2)), debug);
+	C10_CUDA_CHECK(cudaMemsetAsync(imgState.ranges, 0, tile_grid.x * tile_grid.y * sizeof(uint2), stream));
 
 	// Identify start and end of per-tile workloads in sorted list
 	if (num_rendered > 0)
-		identifyTileRanges << <(num_rendered + 255) / 256, 256 >> > (
+		identifyTileRanges<<<(num_rendered + 255) / 256, 256, 0, stream>>>(
 			num_rendered,
 			binningState.point_list_keys,
 			imgState.ranges);
@@ -359,7 +365,7 @@ int CudaRasterizer::Rasterizer::forward(
 
 	if (out_T)
 	{
-		CHECK_CUDA(cudaMemcpy(out_T, imgState.accum_alpha, width * height * sizeof(float), cudaMemcpyDeviceToDevice), debug);
+		C10_CUDA_CHECK(cudaMemcpyAsync(out_T, imgState.accum_alpha, width * height * sizeof(float), cudaMemcpyDeviceToDevice, stream));
 	}
 	return num_rendered;
 }

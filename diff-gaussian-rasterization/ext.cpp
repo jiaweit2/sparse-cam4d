@@ -14,7 +14,9 @@
 #include "rasterize_points.h"
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
-  m.def("rasterize_gaussians", &RasterizeGaussiansCUDA);
-  m.def("rasterize_gaussians_backward", &RasterizeGaussiansBackwardCUDA);
-  m.def("mark_visible", &markVisible);
+  // The tile-count readback blocks the host. Let the other GPU launch work meanwhile.
+  using ReleaseGIL = pybind11::call_guard<pybind11::gil_scoped_release>;
+  m.def("rasterize_gaussians", &RasterizeGaussiansCUDA, ReleaseGIL());
+  m.def("rasterize_gaussians_backward", &RasterizeGaussiansBackwardCUDA, ReleaseGIL());
+  m.def("mark_visible", &markVisible, ReleaseGIL());
 }
