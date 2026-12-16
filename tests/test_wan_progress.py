@@ -49,8 +49,9 @@ class WanProgressTests(unittest.TestCase):
         self.files = {i: [self.scene / f"images/cam{i:02d}_{t:04d}.png" for t in range(frames)] for i in range(3)}
         (self.scene / "capture.json").write_text(json.dumps({
             "virtual_supervision": ENHANCED, "video_policy": VIDEO_POLICY, "wan_refinement": WAN_REFINEMENTS[ENHANCED],
-            "frames": frames, "videos": list(self.files), "capture_size": list(run.CAPTURE_SIZE),
+            "frames": frames, "videos": list(self.files), "capture_size": list(run.CAPTURE_SIZE), "gpu_profile": "dual-t4",
         }))
+        (self.scene / views.CALIBRATION).write_text('{"accepted": false}')
         (self.scene / "images").mkdir()
         (self.scene / "vggt.ply").write_text("test cloud")
         for t in range(frames):
@@ -131,6 +132,9 @@ class WanProgressTests(unittest.TestCase):
         self.assertEqual(repair.calls, 9)
         self.assertEqual(self.spatial(Refiner(interrupt=1)), expected)
         self.assertTrue(torch.equal(repair.generator.get_state(), full.generator.get_state()))
+        (self.scene / views.CALIBRATION).write_text('{"accepted": true}')
+        with self.assertRaisesRegex(ValueError, "corrupt Wan input stage"):
+            self.spatial(Refiner(interrupt=1))
 
     def test_receipt_publication_and_input_identity_fail_closed(self):
         self.prepare(3)

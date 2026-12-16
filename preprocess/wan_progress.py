@@ -1,7 +1,6 @@
 """In-place recovery within the two enhanced Wan stages on dual T4."""
 import hashlib
 import json
-import os
 from pathlib import Path
 import struct
 import sys
@@ -9,11 +8,11 @@ import sys
 import torch
 
 from utils.checkpoints import PROJECTED, atomic_output, sha256, stage_digest
-from utils.video_options import ENHANCED, geometry_options
+from utils.video_options import ENHANCED, geometry_options, gpu_profile
 
 
 def generation_progress(scene, stage, cameras, frames, refine):
-    if os.getenv("SPARSECAM4D_GPU_PROFILE") != "dual-t4":
+    if gpu_profile() != "dual-t4":
         return None
     marker = scene / stage
     if not marker.exists():

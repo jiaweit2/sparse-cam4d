@@ -144,6 +144,7 @@ class VideoTests(unittest.TestCase):
                 views.main()
         with (patch.object(wan, "WanRefiner") as factory,
               patch.object(sys, "argv", ["views", "refine", str(self.scene)])):
+            factory.return_value.generator = torch.Generator().manual_seed(42)
             factory.return_value.side_effect = lambda video, mask, **kw: video
             views.main()
             calls = factory.return_value.call_args_list
