@@ -434,6 +434,16 @@ must lie within 2% of the nearest depth. If their spread exceeds 24 levels
 in any 8-bit color channel, the pixel is rejected. Otherwise the target is
 their mean RGB. Agreement cannot rule out shared depth or calibration errors.
 
+When exactly one real camera lands on a pixel, `matched-v2` also checks for
+gaps caused by rounding the other cameras' projected samples. It maps the
+target center back into each missing camera and interpolates inverse depth
+only across a continuous surface. The anchor and each additional vote need
+trusted source pixels and must project back within half a target pixel per
+axis, with the same depth and color limits. A closer occluder blocks recovery.
+No hit, a rejected hit or competing projected surfaces cannot be repaired
+this way. Reverse samples never create single-camera hints. Earlier policies
+and already completed projection stages keep their original results.
+
 Alpha in `preprocess/time_*/projected/*.png` is a training mask. Real views
 keep full-frame L1 and SSIM. The geometry-bearing virtual objective uses
 2% of the real L1 coefficient on measured pixels only, averaged over the

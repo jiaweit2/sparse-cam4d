@@ -283,7 +283,7 @@ def project_tensor(camera, points, colors, trusted, chunk=262144):
     return rgba.view(height, width, 4).cpu().numpy()
 
 
-def _surface_color(source, pose, cloud, origin, rays, depth):
+def _surface_color(source, pose, cloud, origin, rays, depth, *, recover):
     """Back-warp a target pixel center onto its source's visible surface."""
     points, colors, trusted = cloud
     width, height = source["width"], source["height"]
@@ -299,6 +299,11 @@ def _surface_color(source, pose, cloud, origin, rays, depth):
     left, top = u.long(), v.long()
     dx, dy = u - left, v - top
     rgb = torch.zeros_like(xyz)
+    if recover:
+        inside = valid.clone()
+        inverse = torch.zeros_like(z)
+        near = torch.full_like(z, torch.inf)
+        far = torch.zeros_like(z)
     for row, wy in ((top, 1 - dy), ((top + 1).clamp_max_(height - 1), dy)):
         for col, wx in ((left, 1 - dx), ((left + 1).clamp_max_(width - 1), dx)):
             tap = row * width + col
@@ -307,11 +312,38 @@ def _surface_color(source, pose, cloud, origin, rays, depth):
             same_surface = (sample_z - z).abs() <= DEPTH_TOLERANCE * z
             valid &= (weight == 0) | (trusted[tap] & same_surface)
             rgb.addcmul_(colors[tap].float(), weight[:, None])
-    return rgb, valid
+            if recover:
+                # Inverse Z interpolates exactly on a plane. A zero-weight
+                # neighbor (possibly NaN) is not part of this footprint.
+                active = weight > 0
+                inverse += torch.where(active, weight / sample_z, 0)
+                near = torch.where(active, torch.minimum(near, sample_z), near)
+                far = torch.where(active, torch.maximum(far, sample_z), far)
+    scale = None
+    if recover:
+        continuous = inside & (near > 0) & (far <= near * (1 + DEPTH_TOLERANCE))
+        scale = (inverse * z).reciprocal().masked_fill_(~continuous, torch.nan)
+    return rgb, valid, scale
+
+
+def _roundtrip(camera, pose, source_pose, u, v, z, scale):
+    """Check the independently sampled source surface in target pixel and depth coordinates."""
+    # In target coordinates the measured point is B + scale * (z * ray - B),
+    # where B is the source center. At wide baselines its Z alone can agree
+    # while its image moves many pixels, so also require the same pixel cell.
+    baseline = source_pose[:3, 3] - pose[:3, 3]
+    bx, by, bz = (baseline[:, None] * pose[:3, :3]).sum(0)
+    delta = scale - 1
+    dz = delta * (z - bz)
+    depth = z + dz
+    same_pixel = torch.isfinite(depth) & (depth > 1e-6)
+    same_pixel &= (delta * (u * bz - bx) * camera["fx"]).abs() <= .5 * depth
+    same_pixel &= (delta * (v * bz - by) * camera["fy"]).abs() <= .5 * depth
+    return same_pixel, dz
 
 
 @torch.no_grad()
-def project_consensus(camera, clouds, chunk=262144, *, sources=None, return_hints=False):
+def project_consensus(camera, clouds, chunk=262144, *, sources=None, return_hints=False, recover_missing=True):
     """Give each source camera at most one vote at the visible surface."""
     width, height = camera["width"], camera["height"]
     fronts = [_front(camera, points, trusted, chunk) for points, _, trusted in clouds]
@@ -342,10 +374,34 @@ def project_consensus(camera, clouds, chunk=262144, *, sources=None, return_hint
             v = (pixels // width - camera["cy"]) / camera["fy"]
             rays = rotate(torch.stack((u, v, torch.ones_like(u)), 1), pose[:3, :3].T)
             samples = []
+            if recover_missing:
+                missing = keys == torch.iinfo(torch.int64).max
+                # Never replace a rejected hit or rescue competing surfaces.
+                lone = ((~missing).sum(0) == 1) & votes.any(0)
+                recovered = torch.zeros_like(votes)
+                blocked = torch.zeros_like(lone)
+                closest = furthest = z
             for i, (src, src_pose, cloud) in enumerate(zip(sources, source_poses, clouds, strict=True)):
-                color, valid = _surface_color(src, src_pose, cloud, pose[:3, 3], rays, depth[i])
+                query = torch.where(missing[i], z, depth[i]) if recover_missing else depth[i]
+                color, valid, scale = _surface_color(src, src_pose, cloud, pose[:3, 3], rays, query,
+                                                     recover=recover_missing)
                 votes[i] &= valid
                 samples.append(color)
+                if recover_missing:
+                    same_pixel, dz = _roundtrip(camera, pose, src_pose, u, v, z, scale)
+                    verified = same_pixel & valid & (dz.abs() <= DEPTH_TOLERANCE * z)
+                    recovered[i] = missing[i] & verified
+                    blocked |= missing[i] & same_pixel & ~verified & (dz < 0)
+                    lone &= missing[i] | verified
+                    measured_z = torch.where(verified, z + dz, z)
+                    closest = torch.minimum(closest, measured_z)
+                    furthest = torch.maximum(furthest, measured_z)
+            if recover_missing:
+                # A real, trusted forward hit must survive its own footprint
+                # check. Reverse samples can corroborate it, never seed a hint.
+                blocked |= furthest > closest * (1 + DEPTH_TOLERANCE)
+                votes &= ~(lone & blocked)
+                votes |= recovered & lone & ~blocked
             rgb = torch.stack(samples)
         count = votes.sum(0)
         low = rgb.masked_fill(~votes[..., None], 255).amin(0)
@@ -484,7 +540,7 @@ def project_scene(scene, files, views_per_gap, *, vggt_edge=518, projection="aut
             print(f"{label} grid {prediction_size}, "
                   f"frames {owned.start}-{owned.stop - 1}, projection: {device} ({projection})", flush=True)
             coverage = _project_frames(scene, cameras, read, owned, count, size, device, color_model,
-                                       wan=wan, matched_video=matched_video)
+                                       wan=wan, matched_video=matched_video, recover_missing=calibrate)
             if dual:
                 torch.cuda.synchronize(rank)
                 peak = torch.cuda.max_memory_allocated(rank)
@@ -507,7 +563,8 @@ def project_scene(scene, files, views_per_gap, *, vggt_edge=518, projection="aut
         print(f"Mean corroborated area by virtual camera (%): {(100 * coverage_sum / count).round(2)}", flush=True)
 
 
-def _project_frames(scene, cameras, read, owned, count, size, device, color_model, *, wan, matched_video):
+def _project_frames(scene, cameras, read, owned, count, size, device, color_model, *, wan, matched_video,
+                    recover_missing=True):
     anchors = [c for c in cameras if c["is_true_image"]]
     targets = [c for c in cameras if not c["is_true_image"]]
     # Only the core is written. The two boundary reads are neighboring shards'
@@ -550,7 +607,7 @@ def _project_frames(scene, cameras, read, owned, count, size, device, color_mode
                 shutil.copyfile(path, workspace / cam["file_path"])
         for j, target in enumerate(targets):
             result = project_consensus(target, clouds, sources=anchors if matched_video else None,
-                                       return_hints=guidance)
+                                       return_hints=guidance, recover_missing=recover_missing)
             if guidance:
                 rgba, hints, support = result
                 path = workspace / "guidance" / Path(target["file_path"]).name
