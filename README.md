@@ -167,7 +167,12 @@ python3 run.py ~/pp02-02-05 --smoke --output ~/pp02-t4-smoke
 The first command checks decoding and timestamps on CPU. The second runs
 the **actual** 17-frame Enhanced pipeline (24 virtual poses, 408 virtual
 images, no camera downsampling), then four trainer iterations with a one-step
-warmup. It still needs the full weights and both generation passes. Check
+warmup. Step two requires a real frame and a same-time virtual partner with
+measured coverage. The trainer checks the Enhanced base-color gradient, a
+distortion-field gradient, finite losses and gradients, and three actual Adam
+updates. This can pass on measured texture alone, so it does **not** establish
+that any generated detail was useful. It still needs the full weights and both
+generation passes. Check
 the calibration and virtual coverage logs, admitted static/moving counts and
 per-device peaks. Success requires a finite two-device `model/smoke.json`
 receipt tied to the prepared scene. This is **not** a quality evaluation or
@@ -197,6 +202,50 @@ GPU 0 and the FP32 VAE on GPU 1. It streams UMT5 blocks in FP32 before loading
 those models, probes memory-efficient attention and preserves full attention
 context. Neither card needs to hold all model weights at once.
 
+During training, GPU 0 renders a real anchor while GPU 1 renders its real or
+same-time virtual partner. Both views contribute to **one** optimizer on GPU 0;
+only real views supply densification statistics. The batch size and step count
+do not double. Each GPU budgets its own image cache and transient workspace.
+Check the per-device view counts, peak allocations and cache reports in the log.
+
+### PP02 camera-03 holdout (no training)
+
+Use [the bounded diagnostic](scripts/pp02_holdout.py) to screen the projections
+and optional Wan output **before** a training run. It reads the bundled
+recordings directly. From the checkout on a two-T4 host, use the native Python
+3.11 environment with `preprocess/video.lock` installed (Torch 2.6.0 / CUDA
+12.4). For a standalone check with `uv`, without building the training
+extensions:
+
+```bash
+git submodule update --init --checkout -- preprocess/submodules/VGGT
+uv venv --python 3.11.13 .sparsecam4d/holdout
+uv pip install --python .sparsecam4d/holdout/bin/python -r preprocess/video.lock
+export PYTHONPATH="$PWD/preprocess/submodules/VGGT"
+export SPARSECAM4D_GPU_PROFILE=dual-t4 SPARSECAM4D_CAMERA_PATH=arc150
+export SPARSECAM4D_VIRTUAL_SUPERVISION=wan-enhanced
+export SPARSECAM4D_VGGT_EDGE=518 SPARSECAM4D_PROJECTION=auto
+export HF_ENABLE_PARALLEL_LOADING=0 DIFFUSERS_ATTN_BACKEND=native
+.sparsecam4d/holdout/bin/python -m scripts.pp02_holdout \
+  ~/pp02-holdout-work ~/pp02-holdout-report --download --wan
+```
+
+Use two new, separate directories on each invocation. Omit `--wan` for geometry
+only, or `--download` to require cached weights. The diagnostic first checks
+all 24 virtual poses at frames 0, 21 and 42. Earlier frames from all four
+cameras establish the rig. At frames **45–53**, only 02, 04 and 05 supply
+evidence for the actual camera-03 pose and two neighboring poses. It requires
+20% corroborated coverage at every checked pose/time and enough potentially
+verifiable subject hints before downloading or running Wan (at most 21 calls).
+
+Read `report.json` and the support sheets, not just the exit status. With
+`--wan`, the evaluator compares accepted texture and its projected reference
+on the same pixels against camera 03. It checks RGB, edges and temporal drift
+on the moving subject and quiet background, plus one-frame timing offsets on
+the subject. `NO-GO` includes insufficient evidence and geometry-only runs;
+inspect `reason` and the rejected poses. Even `REVIEW ONLY` is a short
+generation check, not a rendered 4DGS quality comparison or training approval.
+
 ### Geometry and training options
 
 The usual command enables **automatic CUDA projection and next-batch
@@ -216,12 +265,13 @@ SPARSECAM4D_VGGT_EDGE=672 SPARSECAM4D_CONCURRENT_VIEWS=1 \
 | `SPARSECAM4D_PROJECTION` | `auto` | Back-project and depth-test on CUDA in bounded batches when at least 1 GiB is free after VGGT, otherwise use the CPU reference. Set `cpu` or `cuda` to force either path. VGGT and Wan still require CUDA. |
 | `SPARSECAM4D_VGGT_EDGE` | `518` | For 16:9 footage, `672` changes VGGT's grid from 518×294 to 672×378. It costs more memory and may improve depth detail; Wan and training still use 1280×720. |
 | `SPARSECAM4D_PREFETCH` | `1` | Decode misses in CPU threads and, when memory permits, upload the next batch from pinned RAM on a separate CUDA stream. Set `0` to load on demand. |
-| `SPARSECAM4D_CONCURRENT_VIEWS` | `0` | Set `1` to overlap the second view's uncached, frozen SSIM or (legacy Wan resumes only) AlexNet targets with the first view on a separate CUDA stream when memory permits. Native rendering, gradients and optimizer updates stay serial. |
+| `SPARSECAM4D_CONCURRENT_VIEWS` | `0` | Single GPU only: set `1` to overlap the second view's uncached, frozen SSIM or (legacy Wan resumes only) AlexNet targets with the first view on a separate CUDA stream when memory permits. Dual T4 already renders the pair concurrently. |
 | `SPARSECAM4D_COMPILE` | `0` | Legacy Wan resumes only: set `1` to compile the spatial AlexNet LPIPS loss head. The first use checks outputs and gradients against eager execution and logs a fallback if compilation or parity fails. |
 
-`capture.json` records `virtual_supervision`, `trajectory`, `views_per_gap`,
+`capture.json` records `gpu_profile`, `virtual_supervision`, `trajectory`, `views_per_gap`,
 `vggt_edge`, `projection` and the new `video_policy: matched-v2`.
-Leave these overrides unset on `--resume` to reuse each scene's settings.
+Keep the same GPU profile and leave geometry and supervision overrides unset
+on `--resume` to reuse each scene's settings.
 Conflicting overrides stop the launcher. You can change the three training
 switches on resume. Compilation adds startup cost; compare the logged steps/s
 and peak memory on your own hardware.

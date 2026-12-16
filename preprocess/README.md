@@ -45,6 +45,9 @@ read-only overlaps and publishes the projection hash only after both shards
 finish. Wan uses one noise generator and separate transformer and VAE devices.
 Keep `preprocess/wan-progress/` inside the scene for verified in-pass recovery.
 Use a separate fresh directory for `--smoke`; it cannot resume into training.
+The [PP02 camera-03 holdout](../README.md#pp02-camera-03-holdout-no-training)
+checks projection support and optionally scores generated detail against
+unseen action frames, without preparing or training a scene.
 
 ## Legacy benchmark preprocessing (ViewCrafter)
 
