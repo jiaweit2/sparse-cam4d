@@ -178,11 +178,22 @@ class VideoTests(unittest.TestCase):
             self.assertEqual(len({data.viewpoint_stack[i].timestamp for i in sampler.pseudo_idxs}), 17)
         digest = run.stage_digest(self.scene, run.PREPARED)
         receipt = dict(scene=digest, steps=4, finite=True, peak_bytes=[512, 1024])
+        proof = dict(measured_pixels=80, static_pixels=3, moving_pixels=0, generated_dc_nonzero=9)
         with patch.object(run.subprocess, "run"):
             with self.assertRaisesRegex(RuntimeError, "without a dual-T4 smoke receipt"):
                 run.train_scene(self.scene, "train", smoke=True)
+            (model / "smoke.json").write_text(json.dumps(receipt))
+            with self.assertRaisesRegex(RuntimeError, "Invalid dual-T4 smoke receipt"):
+                run.train_scene(self.scene, "train", smoke=True)
+            receipt["wan"] = proof
             for bad in (dict(steps=3), dict(scene="other"), dict(finite=False), dict(peak_bytes=[1, 0])):
                 (model / "smoke.json").write_text(json.dumps({**receipt, **bad}))
+                with self.assertRaisesRegex(RuntimeError, "Invalid dual-T4 smoke receipt"):
+                    run.train_scene(self.scene, "train", smoke=True)
+            for bad in (None, {}, dict(proof, measured_pixels=0), dict(proof, static_pixels=0),
+                        dict(proof, moving_pixels=-1), dict(proof, measured_pixels=1280 * 720),
+                        dict(proof, generated_dc_nonzero=0), dict(proof, generated_dc_nonzero=True)):
+                (model / "smoke.json").write_text(json.dumps(dict(receipt, wan=bad)))
                 with self.assertRaisesRegex(RuntimeError, "Invalid dual-T4 smoke receipt"):
                     run.train_scene(self.scene, "train", smoke=True)
             (model / "smoke.json").write_text(json.dumps(receipt))

@@ -167,16 +167,20 @@ python3 run.py ~/pp02-02-05 --smoke --output ~/pp02-t4-smoke
 The first command checks decoding and timestamps on CPU. The second runs
 the **actual** 17-frame Enhanced pipeline (24 virtual poses, 408 virtual
 images, no camera downsampling), then four trainer iterations with a one-step
-warmup. Step two requires a real frame and a same-time virtual partner with
-measured coverage. The trainer checks the Enhanced base-color gradient, a
-distortion-field gradient, finite losses and gradients, and three actual Adam
-updates. This can pass on measured texture alone, so it does **not** establish
-that any generated detail was useful. It still needs the full weights and both
-generation passes. Check
-the calibration and virtual coverage logs, admitted static/moving counts and
-per-device peaks. Success requires a finite two-device `model/smoke.json`
-receipt tied to the prepared scene. This is **not** a quality evaluation or
-a trained checkpoint. Smoke refuses `--batch`, `--resume`, `--check-input`
+warmup. Step two pairs a real frame with a same-time virtual view containing
+**both measured pixels and admitted Wan texture**. It prefers moving texture,
+falling back to static texture. If none qualifies, smoke fails rather than
+reporting success on measured pixels alone. The trainer isolates the generated
+pixels' contribution to the Gaussian base-color (DC) gradient and requires it
+to be finite and nonzero. It also checks a distortion-field gradient, finite
+losses and gradients, and three actual Adam updates.
+
+The launcher checks `model/smoke.json` for the prepared scene digest, step
+count, finite results, both GPUs' peak allocations and the step-two `wan`
+counts (`measured_pixels`, `static_pixels`, `moving_pixels`,
+`generated_dc_nonzero`). Receipts without this proof do not pass. This
+exercises both generation passes and the training path; it is **not** a
+quality evaluation or a trained checkpoint. Smoke refuses `--batch`, `--resume`, `--check-input`
 and frame limits other than 17. Repeat in a new directory, not the old one.
 
 With the same environment, start production separately; only use the second

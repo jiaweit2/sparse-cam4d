@@ -298,10 +298,21 @@ def train_scene(output, start="project", checkpoint=None, *, smoke=False):
         result = json.loads(receipt.read_text())
         peaks = result.get("peak_bytes") if isinstance(result, dict) else None
         if (not isinstance(peaks, list) or len(peaks) != 2 or not all(type(n) is int and n > 0 for n in peaks)
-                or result.get("finite") is not True or result.get("steps") != SMOKE_STEPS
+                or result.get("finite") is not True
+                or type(result.get("steps")) is not int or result["steps"] != SMOKE_STEPS
                 or result.get("scene") != (output / PREPARED).read_text().strip()):
             raise RuntimeError(f"Invalid dual-T4 smoke receipt: {receipt}")
-        print(f"Dual-T4 smoke passed ({SMOKE_STEPS} steps; peak MiB: {[n // 2**20 for n in peaks]}). "
+        wan = result.get("wan")
+        pixels = ("measured_pixels", "static_pixels", "moving_pixels")
+        if (not isinstance(wan, dict)
+                or not all(type(wan.get(k)) is int and wan[k] >= 0 for k in (*pixels, "generated_dc_nonzero"))
+                or not wan["measured_pixels"] or not (wan["static_pixels"] or wan["moving_pixels"])
+                or sum(wan[k] for k in pixels) > CAPTURE_SIZE[0] * CAPTURE_SIZE[1]
+                or not wan["generated_dc_nonzero"]):
+            raise RuntimeError(f"Invalid dual-T4 smoke receipt: missing or invalid generated Wan proof in {receipt}")
+        print(f"Dual-T4 smoke passed ({SMOKE_STEPS} steps; peak MiB: {[n // 2**20 for n in peaks]}; "
+              f"step 2: {wan['measured_pixels']} measured, {wan['static_pixels']} static, "
+              f"{wan['moving_pixels']} moving pixels, {wan['generated_dc_nonzero']} nonzero generated DC entries). "
               f"Not a trained checkpoint: {receipt}", flush=True)
         return
     final = checkpoint_path(model, TRAIN_ITERATIONS)
