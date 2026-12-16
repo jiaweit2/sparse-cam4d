@@ -71,13 +71,13 @@ class DeviceImageCache:
     """One device's immutable RGB and loss targets, populated by normal training."""
 
     def __init__(self, device, views, *, ssim=False, lpips=False, consensus=False, wan_appearance=False,
-                 concurrent=False, prefetch=False):
+                 wan_enhanced=False, concurrent=False, prefetch=False):
         unique = {(v.image_path, v.resolution): v.is_true_image for v in views if v.meta_only}
         self.rgb_demand = 0
         self.target_sizes = {}
         for (path, resolution), real in unique.items():
             w, h = resolution
-            channels = 3 if real or not consensus else 4 + int(wan_appearance)
+            channels = 3 if real or not consensus else 4 + int(wan_appearance) + int(wan_enhanced)
             self.rgb_demand += channels * w * h
             if real and ssim:
                 self.target_sizes["SSIM", path, resolution] = 2 * 3 * w * h * 4
@@ -229,9 +229,12 @@ class DeviceImageCache:
 
 class SharedCameraDataset(Dataset):
     def __init__(self, viewpoint_stack, white_background, shared_cache, cache_lock, target_time=[-1], cache_activate=True,
-                 rgb_cache_mib=0, consensus=False, wan_appearance=False):
+                 rgb_cache_mib=0, consensus=False, wan_appearance=False, wan_enhanced=False):
         self.consensus = consensus
         self.wan_appearance = wan_appearance
+        self.wan_enhanced = wan_enhanced
+        if wan_enhanced and not wan_appearance:
+            raise ValueError("Enhanced Wan requires graded appearance masks")
         if wan_appearance and not consensus:
             raise ValueError("Wan appearance requires separate observed and generated masks")
         self.cache_activate = cache_activate and not rgb_cache_mib
@@ -334,10 +337,14 @@ class SharedCameraDataset(Dataset):
                 if self.wan_appearance:
                     path = appearance_path(viewpoint_cam.image_path)
                     with Image.open(path) as image:
-                        if image.mode != "L" or image.size != image_load.size:
+                        if image.mode != ("LA" if self.wan_enhanced else "L") or image.size != image_load.size:
                             raise ValueError(f"Invalid appearance mask: {path}")
                         texture = np.asarray(image)
-                    if np.any((texture != 0) & ((texture != 255) | (rgba[..., 3] != 0))):
+                    if self.wan_enhanced:
+                        static, moving = texture[..., 0], texture[..., 1]
+                        if np.any((static > 0) & (moving > 0)) or np.any(((static | moving) > 0) & (rgba[..., 3] != 0)):
+                            raise ValueError(f"Expected disjoint observed, static and moving confidence: {path}")
+                    elif np.any((texture != 0) & ((texture != 255) | (rgba[..., 3] != 0))):
                         raise ValueError(f"Expected disjoint binary appearance mask: {path}")
                     rgba = np.dstack((rgba, texture))
                 return torch.from_numpy(rgba).permute(2, 0, 1), None

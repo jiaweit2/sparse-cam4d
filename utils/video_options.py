@@ -4,8 +4,10 @@ from pathlib import Path
 
 
 WAN_REFINEMENT = "appearance-v1"
+ENHANCED = "wan-enhanced"
+WAN_REFINEMENTS = {"wan": WAN_REFINEMENT, ENHANCED: "spatiotemporal-v1"}
 VIDEO_POLICY = "matched-v1"
-SUPERVISION_MODES = ("consensus", "wan", "real")
+SUPERVISION_MODES = (*WAN_REFINEMENTS, "consensus", "real")
 
 
 def appearance_path(image):
@@ -19,7 +21,7 @@ def geometry_options(capture=None, *, preparing=False):
         raise ValueError("SPARSECAM4D_CAMERA_PATH must be linear or arc150")
     supervision = os.getenv("SPARSECAM4D_VIRTUAL_SUPERVISION")
     if supervision is not None and supervision not in SUPERVISION_MODES:
-        raise ValueError("SPARSECAM4D_VIRTUAL_SUPERVISION must be consensus, wan or real")
+        raise ValueError("SPARSECAM4D_VIRTUAL_SUPERVISION must be wan-enhanced, wan, consensus or real")
     edge = os.getenv("SPARSECAM4D_VGGT_EDGE")
     projection = os.getenv("SPARSECAM4D_PROJECTION")
     if edge is not None and edge not in ("518", "672"):
@@ -27,7 +29,7 @@ def geometry_options(capture=None, *, preparing=False):
     if projection is not None and projection not in ("auto", "cpu", "cuda"):
         raise ValueError("SPARSECAM4D_PROJECTION must be auto, cpu or cuda")
     if capture is None:
-        return {"virtual_supervision": supervision or "consensus", "trajectory": trajectory or "linear",
+        return {"virtual_supervision": supervision or ENHANCED, "trajectory": trajectory or "linear",
                 "vggt_edge": int(edge or 518), "projection": projection or "auto"}
 
     # Never rewrite an older scene's hashed manifest or change its training targets.
@@ -38,14 +40,14 @@ def geometry_options(capture=None, *, preparing=False):
         raise ValueError("SPARSECAM4D_CAMERA_PATH conflicts with the saved trajectory or camera count")
     if saved_supervision not in SUPERVISION_MODES:
         raise ValueError(f"Invalid virtual_supervision in capture.json: {saved_supervision!r}")
-    if ("video_policy" in capture or saved_supervision == "real") and capture.get("video_policy") != VIDEO_POLICY:
+    if ("video_policy" in capture or saved_supervision in ("real", ENHANCED)) and capture.get("video_policy") != VIDEO_POLICY:
         raise ValueError(f"Invalid video_policy in capture.json: {capture.get('video_policy')!r}")
     if supervision is not None and supervision != saved_supervision:
         raise ValueError(f"SPARSECAM4D_VIRTUAL_SUPERVISION conflicts with saved mode {saved_supervision}; "
                          "unset it to resume or use a fresh --output path")
-    if "wan_refinement" in capture or ("video_policy" in capture and saved_supervision == "wan"):
-        expected = WAN_REFINEMENT if "video_policy" in capture else "consensus-v1"
-        if saved_supervision != "wan" or capture.get("wan_refinement") != expected:
+    if "wan_refinement" in capture or ("video_policy" in capture and saved_supervision in WAN_REFINEMENTS):
+        expected = WAN_REFINEMENTS.get(saved_supervision) if "video_policy" in capture else "consensus-v1"
+        if saved_supervision not in WAN_REFINEMENTS or capture.get("wan_refinement") != expected:
             raise ValueError(f"Invalid wan_refinement in capture.json: {capture.get('wan_refinement')!r}")
     elif preparing and saved_supervision == "wan":
         raise ValueError("Legacy Wan preprocessing cannot certify multi-camera masks; keep the old scene "

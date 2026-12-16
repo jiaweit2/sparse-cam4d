@@ -159,7 +159,7 @@ class VideoTests(unittest.TestCase):
                 (output / "model").mkdir()
                 (output / "train.yaml").write_text("fixture")
                 (output / "vggt.ply").write_text("fixture")
-                (output / "sfm_transforms_extend.json").write_text('[{"file_path":"images/cam00_0000.png"}]')
+                (output / "sfm_transforms_extend.json").write_text('[{"file_path":"images/cam00_0000.png","is_true_image":1}]')
                 run.finish_stage(output, run.PREPARED)
                 digest = (output / run.PREPARED).read_text().strip()
                 final = output / "model/chkpnt30000.pth"
@@ -173,14 +173,14 @@ class VideoTests(unittest.TestCase):
               patch.object(run, "prepare_runtime") as prepare, patch.object(run.subprocess, "run", launch)):
             with patch.object(run, "train_scene", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
                 run.main()
-            prepare.assert_called_once_with(training_only=False, wan=False, lpips=False)
+            prepare.assert_called_once_with(training_only=False, wan=True, lpips=True)
             prepare.reset_mock()
             with patch.object(run, "decode") as decode:
                 args.append("--resume")
                 run.main()
                 run.main()
                 decode.assert_not_called()
-        prepare.assert_called_once_with(training_only=False, wan=False, lpips=False)
+        prepare.assert_called_once_with(training_only=False, wan=True, lpips=True)
         self.assertEqual(stages, [(self.scene / f.name, stage) for f in folders
                                   for stage in ("project", "refine", "train")])
         for folder in folders:
@@ -193,14 +193,16 @@ class VideoTests(unittest.TestCase):
             with Image.open(output / "images/cam00_0000.png") as portrait:
                 self.assertEqual(portrait.size, (405, 720))
             self.assertEqual((capture["frames"], capture["views_per_gap"]), (3, 1))
-            self.assertEqual(capture["virtual_supervision"], "consensus")
+            self.assertEqual(capture["virtual_supervision"], "wan-enhanced")
+            self.assertEqual(capture["wan_refinement"], "spatiotemporal-v1")
             self.assertEqual(capture["model"], models.WAN_REPO)
             self.assertEqual(capture["revision"], models.WAN_REVISION)
             self.assertEqual(capture["lora"], models.LORA_REPO)
             self.assertEqual(capture["lora_revision"], models.LORA_REVISION)
             self.assertEqual(len(list((output / "images").glob("*.png"))), 15)
 
-    def test_default_consensus_uses_verified_rgba_targets_without_wan(self):
+    @patch.dict(os.environ, SPARSECAM4D_VIRTUAL_SUPERVISION="consensus")
+    def test_explicit_consensus_uses_verified_rgba_targets_without_wan(self):
         for path in self.videos.iterdir():
             record(path, 0, size=(1280, 720))
         args = ["run.py", str(self.videos), "--output", str(self.scene), "--frames", "2"]
@@ -305,11 +307,12 @@ class VideoTests(unittest.TestCase):
         with (patch.object(sys, "argv", args), patch.object(run, "ensure_python"),
               patch.object(run, "prepare_runtime") as runtime, patch.object(run, "train_scene") as train):
             record(self.videos / "view 3.mp4", 3)
-            with patch.dict(os.environ, SPARSECAM4D_VIRTUAL_SUPERVISION="wan", SPARSECAM4D_CAMERA_PATH="arc150"):
+            with patch.dict(os.environ, SPARSECAM4D_CAMERA_PATH="arc150"):
                 run.main()
             manifest = self.scene / "capture.json"
             capture = json.loads(manifest.read_text())
             self.assertEqual((capture["trajectory"], capture["views_per_gap"]), ("arc150", 8))
+            self.assertEqual(capture["virtual_supervision"], "wan-enhanced")
             args.append("--resume")
             run.main()
             train.assert_called_with(self.scene, "project", None)
@@ -317,7 +320,7 @@ class VideoTests(unittest.TestCase):
                   self.assertRaisesRegex(SystemExit, "CAMERA_PATH conflicts")):
                 run.main()
             del capture["trajectory"], capture["video_policy"]
-            capture.update(views_per_gap=1, wan_refinement="consensus-v1")
+            capture.update(views_per_gap=1, virtual_supervision="wan", wan_refinement="consensus-v1")
             manifest.write_text(json.dumps(capture))
             run.finish_stage(self.scene, run.EXTRACTED)
             run.main()
@@ -356,6 +359,84 @@ class VideoTests(unittest.TestCase):
         poses[-1, :3, 3] = -3 * poses[-1, :3, 2]
         with self.assertRaises(ValueError):
             views.camera_path(poses, k, (64, 32), (128, 64), 8, subject_arc=True)
+
+    def test_enhanced_recovery_keeps_temporal_outputs_and_checks_each_pass(self):
+        from preprocess import spatial
+
+        args = ["run.py", str(self.videos), "--output", str(self.scene), "--frames", "2"]
+        for path in self.videos.iterdir():
+            record(path, 0)
+
+        def stage(name):
+            with patch.object(sys, "argv", ["views", name, str(self.scene)]):
+                views.main()
+
+        def sweep(refine, cameras, t, load):
+            for i, cam in enumerate(c for c in cameras if c["is_true_image"]):
+                rgb, observed, hints = load(t, cam)
+                self.assertTrue(observed.all() and not hints.any())
+                with Image.open(self.scene / f"images/cam{i:02d}_{t:04d}.png") as original:
+                    np.testing.assert_array_equal(rgb, np.asarray(original))
+            for cam in cameras:
+                if not cam["is_true_image"]:
+                    rgb, _, _ = load(t, cam)
+                    yield cam, (rgb + 4,)
+
+        def corrupt(path):
+            original = path.read_bytes()
+            path.write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "corrupt scene"):
+                run.resume_scene(self.scene, {})
+            path.write_bytes(original)
+
+        with (patch.object(sys, "argv", args), patch.object(run, "ensure_python"),
+              patch.object(run, "prepare_runtime") as runtime, patch.object(run, "train_scene") as train,
+              patch.object(views, "load_vggt"), patch.object(views, "predict_geometry", side_effect=geometry),
+              patch.object(wan, "WanRefiner") as factory, patch.dict(os.environ, SPARSECAM4D_PROJECTION="cpu")):
+            run.main()
+            runtime.assert_called_once_with(training_only=False, wan=True, lpips=True)
+            args.append("--resume")
+            capture = json.loads((self.scene / "capture.json").read_text())
+            for version in (None, "appearance-v1", "consensus-v1"):
+                with self.assertRaisesRegex(ValueError, "Invalid wan_refinement"):
+                    views.geometry_options(dict(capture, wan_refinement=version))
+            with self.assertRaisesRegex(ValueError, "Invalid wan_refinement"):
+                views.geometry_options(dict(capture, virtual_supervision="wan"))
+            stage("project")
+            factory.return_value.side_effect = lambda video, mask, **kw: video + 5
+            with patch.object(spatial, "spatial_candidates", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                stage("refine")
+            factory.assert_called_once_with(enhanced=True)
+            folder = self.scene / "preprocess/time_0000"
+            temporal = folder / "temporal/frame_00001.png"
+            self.assertTrue((self.scene / run.TEMPORAL).is_file())
+            self.assertFalse((self.scene / run.SPATIAL).exists())
+            corrupt(temporal)
+            temporal_digest = run.sha256(temporal)
+            (folder / "diffusion/frame_00000.png").write_bytes(b"not a source")
+            self.assertEqual(run.resume_scene(self.scene, {}), ("refine", None))
+            factory.return_value.side_effect = AssertionError("temporal inference ran twice")
+            with (patch.object(spatial, "spatial_candidates", sweep),
+                  patch.object(views, "verify_appearance", side_effect=KeyboardInterrupt),
+                  self.assertRaises(KeyboardInterrupt)):
+                stage("refine")
+            self.assertEqual(run.sha256(temporal), temporal_digest)
+            self.assertTrue((self.scene / run.SPATIAL).is_file())
+            corrupt(folder / "spatial/frame_00001.png")
+            corrupt(folder / "diffusion/frame_00001.png")
+            run.main()
+            runtime.assert_called_with(training_only=False, wan=False, lpips=True)
+            train.assert_called_with(self.scene, "refine", None)
+            factory.reset_mock()
+            stage("refine")
+            factory.assert_not_called()
+            cfg = OmegaConf.load(self.scene / "train.yaml")
+            self.assertTrue(cfg.ModelParams.wan_enhanced and cfg.ModelParams.wan_appearance)
+            self.assertEqual(cfg.OptimizationParams.lambda_lpips, .02)
+            corrupt(folder / "appearance/frame_00001.png")
+            run.main()
+            runtime.assert_called_with(training_only=True, wan=False, lpips=True)
+            train.assert_called_with(self.scene, "train", None)
 
     def test_720p_wrapper_to_native_trainer(self):
         self.check_720p_scene(518)
@@ -420,7 +501,7 @@ class VideoTests(unittest.TestCase):
                 run.main()
 
         capture = json.loads((self.scene / "capture.json").read_text())
-        self.assertEqual(capture["wan_refinement"], run.WAN_REFINEMENT)
+        self.assertEqual(capture["wan_refinement"], run.WAN_REFINEMENTS["wan"])
         self.assertEqual(capture["vggt_edge"], edge)
         self.assertEqual(capture["projection"], "cuda" if edge == 672 else "auto")
         self.assertEqual(stages, ["project", "refine", "train"])
@@ -575,7 +656,7 @@ class VideoTests(unittest.TestCase):
             run.main()
             train.assert_called_with(self.scene, "project", None)
             self.assertEqual(views.geometry_options(json.loads(original)),
-                             {"virtual_supervision": "consensus", "projection": "cpu", "vggt_edge": 672,
+                             {"virtual_supervision": "wan-enhanced", "projection": "cpu", "vggt_edge": 672,
                               "trajectory": "linear"})
             prepare.reset_mock()
             with (patch.dict(os.environ, SPARSECAM4D_VIRTUAL_SUPERVISION="wan"),
@@ -596,7 +677,7 @@ class VideoTests(unittest.TestCase):
             # A pre-options 720p scene must keep its exact original checkpoint digest.
             manifest = self.scene / "capture.json"
             capture = json.loads(manifest.read_text())
-            for key in ("projection", "vggt_edge", "virtual_supervision", "video_policy", "trajectory"):
+            for key in ("projection", "vggt_edge", "virtual_supervision", "video_policy", "trajectory", "wan_refinement"):
                 del capture[key]
             manifest.write_text(json.dumps(capture))
             original = manifest.read_bytes()
@@ -977,17 +1058,29 @@ class ProjectionTests(unittest.TestCase):
                 for t, path in enumerate(paths):
                     Image.new("RGB", (width, height), (100 + t, 110, 120)).save(path)
             views.project_scene(scene, files, 8, vggt_edge=112, projection="cpu",
-                                virtual_supervision="wan", trajectory="arc150")
+                                virtual_supervision="wan-enhanced", trajectory="arc150")
             cameras = json.loads((scene / views.ANCHOR_FILE).read_text())
+            spatial_times = []
 
-            def complete(video, observed, *, hints):
+            def complete(video, observed, *, hints, spatial=False):
+                if spatial:
+                    t = len(spatial_times) // 4
+                    spatial_times.append(t)
+                    self.assertTrue((video[..., 0][observed | hints] == 100 + t).all())
+                    self.assertTrue(observed[[0, 9], :height, :width].all())
+                    self.assertFalse(observed[10:].any() or hints[10:].any())
+                    return video + 8
                 for t in range(3):
                     self.assertTrue((video[t, ..., 0][observed[t] | hints[t]] == 100 + t).all())
                 self.assertFalse(observed[3:].any() or hints[3:].any())
-                return video + 8
+                return video + 5
 
-            views.refine_views(complete, scene, cameras, 3, guidance=True)
-            views.finish_scene(scene, files, 3, len(cameras), wan=True)
+            complete.generator = torch.Generator()
+            views.refine_views(complete, scene, cameras, 3, guidance=True, enhanced=True)
+            views.spatial_views(complete, scene, cameras, files, 3)
+            self.assertEqual(len(spatial_times), 12)  # Three gaps + reverse sweep of the 76-degree gap per time.
+            views.verify_appearance(scene, [c for c in cameras if not c["is_true_image"]], 3, enhanced=True)
+            views.finish_scene(scene, files, 3, len(cameras), wan=True, enhanced=True)
             records = json.loads((scene / views.TRANSFORMS_FILE).read_text())
             self.assertEqual(len(records), 28 * 3)
             for t in range(3):
@@ -998,10 +1091,96 @@ class ProjectionTests(unittest.TestCase):
                 for record in group[4:]:
                     path = scene / record["file_path"]
                     with Image.open(path) as image, Image.open(appearance_path(path)) as mask:
-                        accepted = np.asarray(mask) > 0
+                        accepted = np.asarray(mask)[..., 0] > 0
+                        self.assertFalse(np.asarray(mask)[..., 1].any())
                         admitted += accepted.sum()
                         self.assertTrue((np.asarray(image)[accepted] == [108 + t, 118, 128, 0]).all())
                 self.assertEqual(admitted > 0, t == 1)
+
+    def test_enhanced_dual_pass_tracks_moving_texture_and_rejects_frozen_motion(self):
+        from scipy.ndimage import gaussian_filter
+        from utils.loss_utils import enhanced_texture_loss
+
+        # Three rectified cameras, 120 pixels apart. Only the top half moves.
+        width, height = 336, 168
+        poses = np.tile(np.eye(4), (3, 1, 1))
+        poses[:, 0, 3] = np.arange(3)
+        k = np.tile([[360., 0, width / 2], [0, 360., height / 2], [0, 0, 1]], (3, 1, 1))
+        depth = np.full((3, height, width), 3.)
+        depth[:, -8:] = 4.
+        texture = np.random.default_rng(91).normal(125., 80., (height, width + 240))
+        texture = gaussian_filter(texture, .8).clip(20, 225).round().astype(np.uint8)
+        calls = []
+
+        def predict(video, observed, *, hints, **kwargs):
+            calls.append(video.shape)
+            # Add a spatially varying detail that moves with the surface.
+            residual = 4 + (video[..., :1] // 32) % 5
+            return np.clip(video.astype(np.int16) + residual, 0, 255).astype(np.uint8)
+
+        predict.generator = torch.Generator()
+        with (tempfile.TemporaryDirectory() as tmp, patch.object(views, "load_vggt"),
+              patch.object(views, "predict_geometry", return_value=(poses, k, depth, np.ones_like(depth)))):
+            scene = Path(tmp).resolve()
+            files = {i: [scene / f"{i}_{t}.png" for t in range(3)] for i in range(3)}
+            for t in range(3):
+                atlas = texture.copy()
+                atlas[:84] = np.roll(texture[:84], 3 * t, axis=1)
+                for i, paths in files.items():
+                    Image.fromarray(atlas[:, 120 * i:120 * i + width]).convert("RGB").save(paths[t])
+            views.project_scene(scene, files, 3, vggt_edge=width, projection="cpu", virtual_supervision="wan-enhanced")
+            cameras = json.loads((scene / views.ANCHOR_FILE).read_text())
+            targets = [c for c in cameras if not c["is_true_image"]]
+            views.refine_views(predict, scene, cameras, 3, guidance=True, enhanced=True)
+            self.assertEqual(len(calls), len(targets))
+            views.spatial_views(predict, scene, cameras, files, 3)
+            self.assertGreater(len(calls), len(targets))
+            views.verify_appearance(scene, targets, 3, enhanced=True)
+            path = scene / "preprocess/time_0001" / targets[0]["file_path"]
+            source, measured, hints = views.read_projection(scene, 1, targets[0], guidance=True)
+            view = SimpleNamespace(image_path=path, meta_only=True, is_true_image=False, resolution=(width, height))
+            dataset = SharedCameraDataset([view], False, None, None, cache_activate=False, consensus=True,
+                                          wan_appearance=True, wan_enhanced=True)
+            target, _, masks = dataset[0]
+            np.testing.assert_array_equal(masks[0].numpy(), measured)
+            static, moving = (masks[1:] > 0).numpy()
+            self.assertFalse((static & moving).any() or ((static | moving) & ~hints).any())
+            self.assertGreater(static[100:140].sum(), 100)
+            self.assertGreater(moving[20:65, :65].sum(), 100)
+            self.assertFalse(static[20:65].any() or moving[100:140].any())
+            self.assertTrue(((masks[1:] > 0) & (masks[1:] < 1)).any())
+            prediction = (torch.tensor(source).permute(2, 0, 1) / 255.).requires_grad_()
+            torch.testing.assert_close(target[:, measured], prediction[:, measured])
+            for accepted in (static, moving):
+                delta = ((target - prediction)[:, accepted] * 255).round()
+                self.assertGreater(delta.min(), 0)
+                self.assertGreater(delta.unique().numel(), 1)
+            loss = enhanced_texture_loss(prediction, target, masks, lambda a, b, **kw: kw["mask"] * (a-b).abs(),
+                                         .02, .8)
+            grad, = torch.autograd.grad(loss, prediction)
+            self.assertTrue(grad[:, static].any() and grad[:, moving].any())
+            self.assertFalse(grad[:, ~(static | moving)].any())
+            self.assertGreater(grad[:, static].abs().mean(), grad[:, moving].abs().mean())
+            # Freeze the moving strip in the two neighboring outputs without
+            # touching either source geometry or the center-frame proposal.
+            with Image.open(path) as image:
+                center = np.asarray(image)
+            for t in (0, 2):
+                neighbor = scene / f"preprocess/time_{t:04d}" / targets[0]["file_path"]
+                with Image.open(neighbor) as image:
+                    rgba = np.array(image)
+                rgba[:84, :85, :3] = center[:84, :85, :3]
+                Image.fromarray(rgba).save(neighbor)
+            views.verify_appearance(scene, targets, 3, enhanced=True)
+            _, _, rejected = dataset[0]
+            self.assertFalse(rejected[1:, 20:65, :65].any())
+            torch.testing.assert_close(rejected[1, 100:140], masks[1, 100:140], rtol=0, atol=0)
+            with Image.open(path) as image:
+                rgba = np.array(image)
+            rgba[hints, :3] = 255
+            Image.fromarray(rgba).save(path)
+            views.verify_appearance(scene, targets, 3, enhanced=True)
+            self.assertFalse(dataset[0][2][1:].any())
 
     def test_final_wan_appearance_needs_stable_real_geometry_time_and_neighbor_pose(self):
         def predict(model, rgb):

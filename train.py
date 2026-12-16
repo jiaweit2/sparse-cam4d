@@ -17,7 +17,8 @@ from pathlib import Path
 from time import perf_counter
 import torch
 from torch import nn
-from utils.loss_utils import generated_rgb_losses, l1_loss, ssim, PerceptualLoss, queue_second_target, wan_texture_loss
+from utils.loss_utils import (enhanced_texture_loss, generated_rgb_losses, l1_loss, ssim, PerceptualLoss,
+                              queue_second_target, wan_texture_loss)
 from utils.general_utils import get_expon_lr_func
 from gaussian_renderer import differentiable_render_with_hexplane
 import sys
@@ -148,6 +149,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             raise ValueError("Matched video requires masked supervision and pairs of two training images")
         if dataset.wan_appearance and not (dataset.matched_video and hyper.train_distortion and dataset.lpips_spatial):
             raise ValueError("Wan appearance requires matched video, distortion fields and spatial LPIPS")
+        if dataset.wan_enhanced and not dataset.wan_appearance:
+            raise ValueError("Enhanced Wan requires graded appearance supervision")
         scene_id = (Path(dataset.source_path) / checkpoints.PREPARED).read_text().strip()
     tb_writer = prepare_output_and_logger(dataset)
     #! Backup Config File
@@ -246,7 +249,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         logger.info(f"Video training options: {options}")
         cache = training_dataset.device_cache = DeviceImageCache(
             gaussians.get_xyz.device, training_dataset.viewpoint_stack, ssim=bool(opt.lambda_dssim),
-            consensus=consensus, wan_appearance=appearance,
+            consensus=consensus, wan_appearance=appearance, wan_enhanced=dataset.wan_enhanced,
             lpips=opt.lambda_lpips > 0 and dataset.lpips_net == "alex" and dataset.lpips_spatial,
             concurrent=options["concurrent_views"], prefetch=options["prefetch"])
         retire_video_state(gaussians, first_iter, opt)
@@ -334,8 +337,13 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 elif consensus:
                     # Full-frame normalization keeps sparse support weak and empty masks at zero.
                     Ll1 = 0.02 * (1.0 - opt.lambda_dssim) * ((image - gt_image).abs() * alpha_mask[:1]).mean()
-                    if appearance and iteration > hyper.distortion_optim_from_iter and alpha_mask[1:].any():
-                        texture = wan_texture_loss(image, gt_image, alpha_mask[1:], perceptual_loss, opt.lambda_lpips)
+                    if appearance and iteration > hyper.distortion_optim_from_iter and (
+                            dataset.wan_enhanced or alpha_mask[1:].any()):
+                        if dataset.wan_enhanced:
+                            texture = enhanced_texture_loss(image, gt_image, alpha_mask, perceptual_loss,
+                                                            opt.lambda_lpips, 1.0 - opt.lambda_dssim)
+                        else:
+                            texture = wan_texture_loss(image, gt_image, alpha_mask[1:], perceptual_loss, opt.lambda_lpips)
                         # Use the STDF render, but never let generated RGB update
                         # motion, view-dependent SH, cameras, opacity or the field.
                         (texture / batch_size).backward(inputs=(gaussians._features_dc,), retain_graph=True)

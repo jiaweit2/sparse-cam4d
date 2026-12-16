@@ -110,6 +110,7 @@ class Scene:
             target_time=self.target_time_train, cache_activate=self.cached_dataset,
             rgb_cache_mib=rgb_cache_mib, consensus=args.video_recovery and args.consensus_views,
             wan_appearance=args.video_recovery and args.wan_appearance,
+            wan_enhanced=args.video_recovery and args.wan_enhanced,
         )
         self.test_camera_dataset = SharedCameraDataset(
             self.test_cameras[1.0].copy(), self.white_background,
@@ -138,6 +139,7 @@ class Scene:
             shared_cache=self.shared_cache, cache_lock=self.cache_lock,
             target_time=target_time, cache_activate=self.cached_dataset,
             consensus=self.train_camera_dataset.consensus, wan_appearance=self.train_camera_dataset.wan_appearance,
+            wan_enhanced=self.train_camera_dataset.wan_enhanced,
         )
 
     def getTestCameras(self, scale=1.0, target_time=None):

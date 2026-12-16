@@ -487,10 +487,17 @@ class RecoveryTests(unittest.TestCase):
         train.PerceptualLoss.assert_not_called()
 
     def test_accepted_wan_texture_only_changes_dc_gradients_and_replays(self):
+        self.check_wan_gradients(enhanced=False)
+
+    def test_graded_wan_texture_only_changes_dc_gradients_and_replays(self):
+        self.check_wan_gradients(enhanced=True)
+
+    def check_wan_gradients(self, enhanced):
         train, _, args = self.cpu_trainer()
         args.consensus_views = args.matched_video = args.wan_appearance = True
+        args.wan_enhanced = enhanced
         args.iterations, args.densify_until_num_points = 6, 3
-        args.lambda_lpips = .002
+        args.lambda_lpips = .02 if enhanced else .002
         gradients = []
         model = train.MixGaussianModel
         setup = model.training_setup
@@ -498,7 +505,7 @@ class RecoveryTests(unittest.TestCase):
 
         def perceptual(prediction, reference, *, normalize, mask):
             self.assertTrue(normalize)
-            self.assertEqual(mask.count_nonzero(), 1)
+            self.assertEqual(mask.count_nonzero(), 2 if enhanced else 1)
             for value in (prediction, reference):
                 self.assertTrue((value[..., ~mask[0].bool()] == .5).all())
             # A spatial feature that would otherwise mix in rejected neighbors.
@@ -519,10 +526,16 @@ class RecoveryTests(unittest.TestCase):
                 path = self.root / f"preprocess/time_{t:04d}/diffusion/frame_00002.png"
                 rgba = np.full((17, 19, 4), (50, 50, 50, 255), np.uint8)
                 rgba[6, 5:7] = [(58, 58, 58, 0), (rejected, rejected, rejected, 0)]
+                accepted = Image.new("LA" if enhanced else "L", (19, 17))
+                if enhanced:
+                    rgba[6, 7] = (42, 42, 42, 0)
                 Image.fromarray(rgba).save(path)
-                accepted = Image.new("L", (19, 17))
                 if t == 1 and admit:
-                    accepted.putpixel((5, 6), 255)
+                    if enhanced:
+                        accepted.putpixel((5, 6), (185, 0))
+                        accepted.putpixel((7, 6), (0, 133))
+                    else:
+                        accepted.putpixel((5, 6), 255)
                 appearance_path(path).parent.mkdir(exist_ok=True)
                 accepted.save(appearance_path(path))
             saves.finish_stage(self.root, saves.PREPARED)

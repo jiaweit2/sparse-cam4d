@@ -14,8 +14,8 @@ from scipy.spatial.transform import Rotation, Slerp
 from tqdm import tqdm
 
 from download_models import LORA_REPO, LORA_REVISION, VGGT_DIR, WAN_REPO, WAN_REVISION
-from utils.checkpoints import PROJECTED, PREPARED, finish_stage
-from utils.video_options import appearance_path, geometry_options
+from utils.checkpoints import PREPARED, PROJECTED, SPATIAL, TEMPORAL, finish_stage
+from utils.video_options import ENHANCED, WAN_REFINEMENTS, appearance_path, geometry_options
 from .runtime import CLIP_FRAMES, TRAIN_ITERATIONS, check_capture_size
 from .utils.sfm_utils import store_ply_with_time
 from .utils.transforms_utils import extend_anchor_to_all_timestamps
@@ -416,7 +416,7 @@ def _aligned_frames(model, files, size, prediction_size, views_per_gap, subject_
 
 def project_scene(scene, files, views_per_gap, *, vggt_edge=518, projection="auto", virtual_supervision="consensus",
                   matched_video=True, trajectory="linear"):
-    wan = virtual_supervision == "wan"
+    wan = virtual_supervision in WAN_REFINEMENTS
     real_only = virtual_supervision == "real"
     model = load_vggt()
     with Image.open(next(iter(files.values()))[0]) as first:
@@ -520,7 +520,7 @@ def read_projection(scene, t, camera, *, guidance=False):
     return rgb[nearest[0], nearest[1]], observed
 
 
-def refine_views(refine, scene, cameras, frames, *, guidance=False):
+def refine_views(refine, scene, cameras, frames, *, guidance=False, enhanced=False):
     if frames < 2:
         raise ValueError("Wan refinement requires at least two synchronized frames")
     targets = [cam for cam in cameras if not cam["is_true_image"]]
@@ -546,12 +546,69 @@ def refine_views(refine, scene, cameras, frames, *, guidance=False):
                 completed = np.where(observed[i, ..., None], rgb[i], result[i, :height, :width])
                 rgba = np.dstack((completed, observed[i].astype(np.uint8) * 255))
                 workspace = scene / "preprocess" / f"time_{t:04d}"
-                Image.fromarray(rgba).save(workspace / cam["file_path"])
+                path = workspace / cam["file_path"]
+                if enhanced:
+                    path = workspace / "temporal" / path.name
+                    path.parent.mkdir(exist_ok=True)
+                Image.fromarray(rgba).save(path)
         if stop == frames:
             break
         start, write_from = stop - CLIP_OVERLAP, write_until
-    if guidance:
+    if guidance and not enhanced:
         verify_appearance(scene, targets, frames)
+
+
+def _check_score(score, shape, source):
+    if (not isinstance(score, np.ndarray) or score.shape != shape or score.dtype != np.float32
+            or not np.all((score >= 0) & (score <= 1))):
+        raise ValueError(f"Expected aligned {source} confidence in [0, 1]")
+
+
+def spatial_views(refine, scene, cameras, files, frames):
+    from .spatial import select_candidate, spatial_candidates
+
+    anchors = [cam for cam in cameras if cam["is_true_image"]]
+    inputs = {cam["id"]: paths for cam, paths in zip(anchors, files.values(), strict=True)}
+    targets = [cam for cam in cameras if not cam["is_true_image"]]
+
+    def load(t, cam):
+        if not cam["is_true_image"]:
+            return read_projection(scene, t, cam, guidance=True)
+        path = inputs[cam["id"]][t]
+        with Image.open(path) as image:
+            if image.mode != "RGB" or image.size != (cam["width"], cam["height"]):
+                raise ValueError(f"Invalid spatial anchor: {path}")
+            rgb = np.asarray(image)
+        observed = np.ones(rgb.shape[:2], dtype=bool)
+        return rgb, observed, ~observed
+
+    # The spatial pass must start identically after a temporal-stage restart.
+    refine.generator.manual_seed(43)
+    proposals = supported = 0
+    for t in tqdm(range(frames), desc="Wan spatial views"):
+        folder = scene / "preprocess" / f"time_{t:04d}"
+        (folder / "spatial").mkdir(exist_ok=True)
+        sweep = spatial_candidates(refine, cameras, t, load)
+        for expected, (cam, candidates) in zip(targets, sweep, strict=True):
+            if cam["id"] != expected["id"]:
+                raise ValueError(f"Out-of-order spatial candidate at time {t}, expected camera {expected['id']}")
+            rgb, observed, hints = load(t, expected)
+            path = folder / expected["file_path"]
+            temporal, mask = _read_rgba(folder / "temporal" / path.name, expected)
+            if not np.array_equal(mask, observed) or not np.array_equal(temporal[mask], rgb[mask]):
+                raise ValueError(f"Temporal observations differ from projection: {path}")
+            chosen, score = select_candidate(temporal, rgb, observed, hints, candidates)
+            _check_score(score, observed.shape, "spatial")
+            if chosen.shape != rgb.shape or chosen.dtype != np.uint8 or np.any(score[~hints]):
+                raise ValueError(f"Invalid spatial result or unsupported confidence: {path}")
+            selected = np.where(observed[..., None], rgb, chosen)
+            Image.fromarray(np.dstack((selected, observed.astype(np.uint8) * 255))).save(path)
+            confidence = np.rint(score * 255).astype(np.uint8)
+            Image.fromarray(confidence).save(folder / "spatial" / path.name)
+            proposals += len(candidates)
+            supported += np.count_nonzero(confidence)
+    print(f"Wan spatial: {proposals:,} proposals, {supported:,} supported pixels before motion and pose checks",
+          flush=True)
 
 
 @dataclass
@@ -563,22 +620,44 @@ class TextureCandidates:
     valid: np.ndarray
     matched: np.ndarray
     conflict: np.ndarray
+    confidence: np.ndarray
+    moving: np.ndarray
 
 
-def _texture_candidates(scene, t, cam):
+def _texture_candidates(scene, t, cam, frames, enhanced):
     """Check final (post-seam) RGB against the real trajectory at this pose."""
     folder = scene / "preprocess" / f"time_{t:04d}"
     name = Path(cam["file_path"]).name
     matches = Path("guidance", name).with_suffix(".npy")
     pixels, keys, stationary = np.load(folder / matches, allow_pickle=False)
-    pixels, keys = pixels[stationary == 1], keys[stationary == 1]
+    stationary = stationary == 1
+    if t == 0 or t == frames - 1:
+        pixels, keys, stationary = pixels[:0], keys[:0], stationary[:0]
+    elif not enhanced:
+        pixels, keys = pixels[stationary], keys[stationary]
+        stationary = np.ones(len(keys), dtype=bool)
     if len(np.unique(keys)) != len(keys):
         raise ValueError(f"Ambiguous source correspondences: {folder / matches}")
     valid = np.ones(len(keys), dtype=bool)
+    confidence = np.ones(len(keys), dtype=np.float32)
+    moving = np.zeros_like(valid)
     colors = np.empty((len(keys), 3), dtype=np.int16)
     reference = np.empty_like(colors)
     if len(keys):
+        shape = (cam["height"], cam["width"])
         nearby = np.empty(cam["width"] * cam["height"], dtype=np.int32)
+        track = False
+        if enhanced:
+            with Image.open(folder / "spatial" / name) as image:
+                if image.mode != "L" or image.size != shape[::-1]:
+                    raise ValueError(f"Invalid spatial confidence for {folder / name}")
+                confidence = np.asarray(image).ravel()[pixels].astype(np.float32) / 255
+            track = np.any(~stationary & (confidence > 0))
+            if track:
+                refs = np.empty((3, *shape, 3), dtype=np.uint8)
+                outputs = np.empty_like(refs)
+                supported_frames = np.empty((3, *shape), dtype=bool)
+                source_ids = np.full((3, *shape), -1, dtype=np.int32)
         for dt in (0, -1, 1):
             workspace = folder.parent / f"time_{t + dt:04d}"
             generated, observed = _read_rgba(workspace / cam["file_path"], cam)
@@ -590,6 +669,11 @@ def _texture_candidates(scene, t, cam):
             if dt == 0:
                 colors = rgb
                 reference = anchor
+                if enhanced:
+                    locations, sources = pixels, keys
+                    difference = np.abs(rgb - anchor).max(axis=1)
+                    confidence *= np.maximum(0, 1 - difference / (COLOR_TOLERANCE + 1))
+                    confidence *= supported.ravel()[pixels] & ~observed.ravel()[pixels]
             else:
                 # Similar RGB is not enough when an occlusion changes the source.
                 locations, sources, _ = np.load(workspace / matches, allow_pickle=False)
@@ -598,48 +682,80 @@ def _texture_candidates(scene, t, cam):
                 valid &= nearby[pixels] == keys
                 valid &= (np.abs(rgb - colors) <= STATIC_COLOR_TOLERANCE).all(1)
                 valid &= (np.abs(anchor - reference) <= STATIC_COLOR_TOLERANCE).all(1)
-    return TextureCandidates(pixels, keys, colors, reference, valid, np.zeros_like(valid), np.zeros_like(valid))
+            if track:
+                # Measured pixels have already been restored exactly; no generated
+                # hole may supply the reference flow or a source camera identity.
+                refs[dt + 1] = np.where(observed[..., None], generated, hint)
+                supported_frames[dt + 1] = observed | supported
+                outputs[dt + 1] = generated
+                source_ids[dt + 1].ravel()[locations] = sources // observed.size
+        valid &= stationary
+        if track:
+            from .motion import motion_confidence
+
+            score = motion_confidence(refs, supported_frames, outputs, source_ids)
+            _check_score(score, shape, "motion")
+            motion = score.ravel()[pixels]
+            moving = ~stationary & (motion > 0)
+            confidence[moving] *= motion[moving]
+            valid |= moving
+        valid &= confidence > 0
+    return TextureCandidates(pixels, keys, colors, reference, valid, np.zeros_like(valid), np.zeros_like(valid),
+                             confidence, moving)
 
 
-def verify_appearance(scene, targets, frames):
+def verify_appearance(scene, targets, frames, *, enhanced=False):
     """Stream neighboring poses; compare only z-tested matches of the same real point."""
-    candidates = accepted = 0
+    candidates = accepted = moving = 0
     for t in tqdm(range(frames), desc="Checking Wan texture"):
         folder = scene / "preprocess" / f"time_{t:04d}"
         previous = None
         for i, cam in enumerate(targets):
-            current = _texture_candidates(scene, t, cam)
+            current = _texture_candidates(scene, t, cam, frames, enhanced)
             candidates += len(current.pixels)
             if previous is not None:
                 _, left, right = np.intersect1d(previous.keys, current.keys, assume_unique=True, return_indices=True)
                 agree = (np.abs(previous.colors[left] - current.colors[right]) <= STATIC_COLOR_TOLERANCE).all(1)
                 agree &= (np.abs(previous.anchors[left] - current.anchors[right]) <= COLOR_TOLERANCE).all(1)
+                agree &= previous.moving[left] == current.moving[right]
                 agree &= previous.valid[left] & current.valid[right]
                 previous.matched[left] |= agree
                 current.matched[right] |= agree
                 previous.conflict[left] |= ~agree
                 current.conflict[right] |= ~agree
-                accepted += _save_appearance(previous, folder, targets[i - 1])
+                count, dynamic = _save_appearance(previous, folder, targets[i - 1], enhanced)
+                accepted += count
+                moving += dynamic
             previous = current
-        accepted += _save_appearance(previous, folder, targets[-1])
+        count, dynamic = _save_appearance(previous, folder, targets[-1], enhanced)
+        accepted += count
+        moving += dynamic
     total = sum(cam["height"] * cam["width"] for cam in targets) * frames
-    print(f"Wan appearance: {accepted:,} of {candidates:,} stable candidates admitted "
-          f"({accepted / total:.4%} of virtual pixels); remainder has no generated loss", flush=True)
+    print(f"Wan appearance: {accepted - moving:,} static + {moving:,} moving admitted "
+          f"({accepted / total:.4%} of virtual pixels), {candidates - accepted:,} candidates rejected; "
+          "remainder has no generated loss", flush=True)
     if not accepted:
         print("No Wan texture passed verification. Training will use only real and corroborated pixels.", flush=True)
 
 
-def _save_appearance(candidates, folder, cam):
+def _save_appearance(candidates, folder, cam, enhanced):
     path = appearance_path(folder / cam["file_path"])
-    mask = np.zeros((cam["height"], cam["width"]), dtype=np.uint8)
     keep = candidates.valid & candidates.matched & ~candidates.conflict
-    mask.ravel()[candidates.pixels[keep]] = 255
+    mask = np.zeros((cam["height"], cam["width"]), dtype=np.uint8)
+    if enhanced:
+        # Two lossless channels: stationary and moving confidence, never image opacity.
+        mask = np.stack((mask, mask), axis=-1)
+        score = np.rint(candidates.confidence * 255).astype(np.uint8)
+        keep &= score > 0
+        mask.reshape(-1, 2)[candidates.pixels[keep], candidates.moving[keep].astype(int)] = score[keep]
+    else:
+        mask.ravel()[candidates.pixels[keep]] = 255
     path.parent.mkdir(exist_ok=True)
     Image.fromarray(mask).save(path)
-    return np.count_nonzero(keep)
+    return np.count_nonzero(keep), np.count_nonzero(keep & candidates.moving)
 
 
-def finish_scene(scene, files, frames, num_views, *, wan=False, real_only=False, matched_video=True):
+def finish_scene(scene, files, frames, num_views, *, wan=False, real_only=False, matched_video=True, enhanced=False):
     warmup = 3000 if matched_video else 1000
     extend_anchor_to_all_timestamps(
         scene / ANCHOR_FILE, scene / TRANSFORMS_FILE, files, depth_folder=None,
@@ -652,18 +768,19 @@ def finish_scene(scene, files, frames, num_views, *, wan=False, real_only=False,
         "ModelParams": {
             "source_path": str(scene), "model_path": str(scene / "model"),
             "transforms_file": TRANSFORMS_FILE, "ply_file": CLOUD_FILE,
-            "experiment_name": "real" if real_only else "wan22_5b" if wan else "consensus",
+            "experiment_name": ENHANCED if enhanced else "real" if real_only else "wan22_5b" if wan else "consensus",
             "Ntime": frames, "frame_ratio": 0.1,
             "resolution": 1, "camera_downsample": 1, "eval": True, "dataloader": True,
             "loader_workers": 0, "rgb_cache_mib": 2304, "video_recovery": True,
             "consensus_views": True,
             "matched_video": matched_video,
             "wan_appearance": wan and matched_video,
+            "wan_enhanced": enhanced,
         },
         "PipelineParams": {"eval_shfs_4d": True},
         "OptimizationParams": {
             "iterations": TRAIN_ITERATIONS, "densify_until_num_points": 600_000,
-            "lambda_lpips": 0.002 if wan and matched_video else 0.0, "lambda_depth": 0.0,
+            "lambda_lpips": 0.02 if enhanced else 0.002 if wan and matched_video else 0.0, "lambda_depth": 0.0,
             "lambda_pose": 1.0, "cam_optim_from_iter": warmup,
         },
         "ModelHiddenParams": {
@@ -688,7 +805,8 @@ def main():
     capture = json.loads((scene / "capture.json").read_text())
     check_capture_size(capture, scene)
     geometry = geometry_options(capture, preparing=True)
-    wan = geometry["virtual_supervision"] == "wan"
+    wan = geometry["virtual_supervision"] in WAN_REFINEMENTS
+    enhanced = geometry["virtual_supervision"] == ENHANCED
     real_only = geometry["virtual_supervision"] == "real"
     matched_video = "video_policy" in capture
     views_per_gap = 0 if real_only else capture["views_per_gap"]
@@ -706,11 +824,24 @@ def main():
         if (sum(c["is_true_image"] for c in cameras) != len(files)
                 or len(cameras) != (len(files) - 1) * (views_per_gap + 1) + 1):
             raise ValueError("Camera path does not match the input views")
-        if wan:
+        if enhanced:
+            if not (scene / SPATIAL).is_file():
+                from .wan import WanRefiner
+
+                refine = WanRefiner(enhanced=True)
+                if not (scene / TEMPORAL).is_file():
+                    refine_views(refine, scene, cameras, frames, guidance=True, enhanced=True)
+                    finish_stage(scene, TEMPORAL)
+                spatial_views(refine, scene, cameras, files, frames)
+                finish_stage(scene, SPATIAL)
+                del refine
+            verify_appearance(scene, [c for c in cameras if not c["is_true_image"]], frames, enhanced=True)
+        elif wan:
             from .wan import WanRefiner
 
             refine_views(WanRefiner(), scene, cameras, frames, guidance=matched_video)
-        finish_scene(scene, files, frames, len(cameras), wan=wan, real_only=real_only, matched_video=matched_video)
+        finish_scene(scene, files, frames, len(cameras), wan=wan, real_only=real_only, matched_video=matched_video,
+                     enhanced=enhanced)
         finish_stage(scene, PREPARED)
 
 

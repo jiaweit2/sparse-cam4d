@@ -19,7 +19,9 @@ import torch
 from arguments import ModelHiddenParams, ModelParams, OptimizationParams, PipelineParams
 from utils import data_utils
 from utils.data_utils import DeviceImageCache, SharedCameraDataset, storage_bytes, training_batches
-from utils.loss_utils import PerceptualLoss, generated_rgb_losses, l1_loss, queue_second_target, ssim, wan_texture_loss
+from utils.loss_utils import (PerceptualLoss, enhanced_texture_loss, generated_rgb_losses, l1_loss,
+                              queue_second_target, ssim, wan_texture_loss)
+from utils.video_options import appearance_path
 from utils.video_training import (TrainingPhase, adjust_training_memory, pending_adam_bytes, restore_video_optimizer,
                                   retire_video_state, training_memory_plan, training_phase)
 
@@ -91,6 +93,41 @@ class TrainingTests(unittest.TestCase):
             np.testing.assert_array_equal(times[virtual], times[anchors])
             sampler.set_epoch(7, 148)
             np.testing.assert_array_equal(list(sampler), order[148:])
+
+    def test_enhanced_confidence_never_counts_as_coverage_or_legacy_opacity(self):
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "diffusion/view.png"
+            path.parent.mkdir()
+            confidence = appearance_path(path)
+            confidence.parent.mkdir()
+            rgba = Image.new("RGBA", (4, 1), (71, 95, 122, 0))
+            rgba.putpixel((0, 0), (45, 67, 89, 255))
+            rgba.save(path)
+            channels = Image.new("LA", rgba.size)
+            channels.putpixel((1, 0), (186, 0))
+            channels.putpixel((2, 0), (0, 105))
+            channels.save(confidence)
+            view = SimpleNamespace(image_path=path, meta_only=True, is_true_image=False, resolution=rgba.size)
+            data = SharedCameraDataset([view], False, None, None, cache_activate=False, consensus=True,
+                                       wan_appearance=True, wan_enhanced=True)
+            self.assertEqual(data_utils.reliable_area(data, view), .25)
+            cache = DeviceImageCache("cpu", [view], consensus=True, wan_appearance=True, wan_enhanced=True)
+            cache.resize(cache.demand)
+            for _, _, masks in (data[0], cache.sample(data, view), cache.sample(data, view)):
+                torch.testing.assert_close(masks[:, 0], torch.diag(torch.tensor([255, 186, 105, 0]))[:3] / 255.)
+            legacy = SharedCameraDataset([view], False, None, None, cache_activate=False, consensus=True,
+                                         wan_appearance=True)
+            with self.assertRaisesRegex(ValueError, "Invalid appearance mask"):
+                legacy[0]
+            for x, invalid in ((0, (0, 32)), (1, (55, 65))):
+                bad = channels.copy()
+                bad.putpixel((x, 0), invalid)
+                bad.save(confidence)
+                with self.assertRaisesRegex(ValueError, "disjoint"):
+                    data[0]
+            Image.new("L", rgba.size).save(confidence)
+            with self.assertRaisesRegex(ValueError, "Invalid appearance mask"):
+                data[0]
 
     def test_full_and_recomputed_distortion_match_original_encodings_and_gradients(self):
         with patch.dict(sys.modules, {"simple_knn._C": Mock()}):
@@ -497,6 +534,38 @@ class TrainingTests(unittest.TestCase):
             self.assertTrue(grad[:, mask[0] == 1].any())
             results.append((loss, grad))
         torch.testing.assert_close(*results, atol=0, rtol=0)
+
+    def test_enhanced_appearance_grades_both_kinds_of_texture_without_renormalizing(self):
+        masks = torch.zeros(3, 1, 6)
+        masks[0, :, 0] = 1.
+        masks[1, :, 1:3] = torch.tensor([.25, 1.])
+        masks[2, :, 3:5] = torch.tensor([.25, 1.])
+        image = torch.full((3, 1, 6), .4, requires_grad=True)
+        target = torch.full_like(image, .43)
+        scores = []
+
+        def perception(pred, ref, *, mask, normalize):
+            self.assertTrue(normalize)
+            for tensor in (pred, ref):
+                self.assertTrue((tensor[..., [0, 5]] == .5).all())
+            scores.append(mask)
+            return mask * (pred - ref).abs().mean(1)
+
+        def gradient(weight):
+            loss = enhanced_texture_loss(image, target, masks, perception, weight, .8)
+            return torch.autograd.grad(loss, image)[0]
+
+        rgb = gradient(0.)
+        expected = torch.tensor([.08 + .10 / 6, .0625, .10, .0275, .05, 0.])
+        torch.testing.assert_close(-rgb[0, 0] * image.numel() / .8, expected)
+        torch.testing.assert_close(scores[0].flatten(), expected * torch.tensor([0, 1, 1, 1, 1, 0]))
+        full = gradient(.02)
+        self.assertTrue((full[..., 1:5].abs() > rgb[..., 1:5].abs()).all())
+        target[..., -1] = 1.
+        torch.testing.assert_close(gradient(.02), full, rtol=0, atol=0)
+        masks[1:] = 0.
+        self.assertFalse(gradient(.02)[..., 1:].any())
+        self.assertEqual(len(scores), 3)
 
     def test_lpips_skips_only_frozen_target_trunk_and_preserves_mask_and_gradients(self):
         # Real 0.1.4 spatial LPIPS with an offline, randomly initialized AlexNet trunk.

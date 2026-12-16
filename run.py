@@ -12,9 +12,9 @@ from tempfile import TemporaryDirectory
 from download_models import LORA_REPO, LORA_REVISION, VGGT_REVISION, WAN_REPO, WAN_REVISION, WEIGHTS
 from preprocess.runtime import (CAPTURE_SIZE, ROOT, RUNTIME, TRAIN_ITERATIONS, check_capture_size,
                                 ensure_python, prepare_runtime)
-from utils.checkpoints import (EXTRACTED, PREPARED, PROJECTED, checkpoint_path, finish_stage,
+from utils.checkpoints import (EXTRACTED, PREPARED, PROJECTED, SPATIAL, TEMPORAL, checkpoint_path, finish_stage,
                                latest_checkpoint, sha256, stage_digest)
-from utils.video_options import VIDEO_POLICY, WAN_REFINEMENT, geometry_options, training_options
+from utils.video_options import ENHANCED, VIDEO_POLICY, WAN_REFINEMENTS, geometry_options, training_options
 
 
 VIDEO_TYPES = {".mp4", ".mov", ".mkv", ".avi", ".m4v", ".webm"}
@@ -133,7 +133,11 @@ def resume_scene(output, expected):
     if any(capture.get(k) != value for k, value in expected.items()):
         raise ValueError(f"Recordings, paths or settings changed for {output}; use a fresh --output path")
     model = output / "model"
-    for marker, next_stage in ((PREPARED, "train"), (PROJECTED, "refine"), (EXTRACTED, "project")):
+    stages = [(PREPARED, "train")]
+    if capture.get("virtual_supervision") == ENHANCED:
+        stages.extend([(SPATIAL, "refine"), (TEMPORAL, "refine")])
+    stages.extend([(PROJECTED, "refine"), (EXTRACTED, "project")])
+    for marker, next_stage in stages:
         if not (output / marker).is_file():
             continue
         if marker != PREPARED and model.exists():
@@ -223,8 +227,8 @@ def run(args):
             manifest["video_policy"] = VIDEO_POLICY
             manifest.setdefault("views_per_gap", 0 if geometry["virtual_supervision"] == "real"
                                 else 8 if len(videos) == 4 else 1)
-            if geometry["virtual_supervision"] == "wan":
-                manifest["wan_refinement"] = WAN_REFINEMENT
+            if geometry["virtual_supervision"] in WAN_REFINEMENTS:
+                manifest["wan_refinement"] = WAN_REFINEMENTS[geometry["virtual_supervision"]]
             (scene / "capture.json").write_text(json.dumps(manifest, indent=2))
             finish_stage(scene, EXTRACTED)
             lock_scene(stack, scene)
@@ -238,11 +242,12 @@ def run(args):
             capture = json.loads(((scene or output) / "capture.json").read_text())
             policy = geometry_options(capture)
             print(f"{output}: virtual supervision = {policy['virtual_supervision']}", flush=True)
-            if policy["virtual_supervision"] != "wan":
+            mode = policy["virtual_supervision"]
+            if mode not in WAN_REFINEMENTS:
                 continue
-            if capture.get("wan_refinement") == WAN_REFINEMENT:
+            if capture.get("wan_refinement") in WAN_REFINEMENTS.values():
                 need_lpips = True
-            if stage != "train":
+            if stage != "train" and not (mode == ENHANCED and (output / SPATIAL).is_file()):
                 need_wan = True
             elif "wan_refinement" not in capture:
                 need_lpips = True

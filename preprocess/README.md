@@ -8,21 +8,26 @@ interpolations per gap. `SPARSECAM4D_CAMERA_PATH=arc150` requests a calibrated
 open arc bounded by 150°. `SPARSECAM4D_VIRTUAL_SUPERVISION=real` calibrates
 and initializes from the first real batch, without virtual views.
 
-Default scenes use per-timestamp VGGT projections in `views.py`. Static
+Fresh video runs default to **`wan-enhanced`**. Virtual modes use
+per-timestamp VGGT projections in `views.py`. Static
 depth spikes lose confidence after scale alignment. Subpixel color footprints
 must pass visibility and depth checks. Alpha in `projected/` selects pixels
 supported by at least two real cameras. Training pairs each sampled virtual
 view with a simultaneous real one and scales sampling by observed area.
-The launcher downloads only VGGT weights for this mode. Set
-`SPARSECAM4D_VIRTUAL_SUPERVISION=wan` for experimental completion with Wan2.2
-5B and the four-step LoRA. All virtual cameras use the same 17-frame windows
+Set `SPARSECAM4D_VIRTUAL_SUPERVISION=consensus` for VGGT alone, or `wan`
+for temporal-only completion with Wan2.2 5B and the four-step LoRA.
+Both Wan modes use the same 17-frame windows
 with five frames of overlap, reusing only real projections as context.
 `guidance/` contains single-camera RGB hints and sparse source-pixel matches
 with stationarity flags. Completed `diffusion/` targets keep the projection mask in alpha.
-Only generated texture passing temporal, geometric and cross-pose checks in
-`appearance/` contributes weak masked RGB and LPIPS gradients to base color.
-All other generated pixels remain inspection-only. The projection digest
-covers guidance and matches; the prepared digest covers targets and appearance masks.
+Enhanced mode preserves `temporal/` results, then sweeps the virtual poses
+between real anchors at a fixed timestamp. `spatial/` scores reflect proposal
+agreement. Only generated texture passing temporal or motion, source and
+cross-pose checks contributes masked RGB and LPIPS gradients to base color.
+Enhanced `appearance/` PNGs hold disjoint static and moving confidence channels;
+explicit `wan` uses a binary stationary-only mask. All other generated pixels
+remain inspection-only. Projection, temporal and spatial stage hashes protect
+restart inputs; the prepared digest covers training targets and appearance masks.
 Already prepared legacy Wan scenes keep their original training objective;
 use a fresh output directory for the [masked workflow](../README.md#experimental-novel-views).
 The [standalone downloader](../README.md#download-models-only-optional)

@@ -7,12 +7,14 @@ from pathlib import Path
 import sys
 from tempfile import NamedTemporaryFile
 
-from utils.video_options import WAN_REFINEMENT, appearance_path
+from utils.video_options import WAN_REFINEMENTS, appearance_path
 
 
 MILESTONES = (7_000, 15_000, 30_000)
 EXTRACTED = "extracted.sha256"
 PROJECTED = "projected.sha256"
+TEMPORAL = "temporal.sha256"
+SPATIAL = "spatial.sha256"
 PREPARED = "prepared.sha256"
 
 
@@ -46,6 +48,7 @@ def stage_digest(scene, stage):
     """Hash just the files needed by the next stage, including the input manifest."""
     capture = scene / "capture.json"
     manifest = json.loads(capture.read_text())
+    appearance = manifest.get("wan_refinement") in WAN_REFINEMENTS.values()
     paths = [capture]
     if stage == PREPARED:
         transforms = scene / "sfm_transforms_extend.json"
@@ -54,16 +57,17 @@ def stage_digest(scene, stage):
         if not isinstance(records, list) or not records:
             raise ValueError(f"No prepared views in {transforms}")
         for record in records:
-            if not isinstance(record, dict) or not isinstance(record.get("file_path"), str):
+            if (not isinstance(record, dict) or not isinstance(record.get("file_path"), str)
+                    or (appearance and record.get("is_true_image") not in (0, 1))):
                 raise ValueError(f"Invalid prepared view in {transforms}")
             paths.append(scene / record["file_path"])
-            if manifest.get("wan_refinement") == WAN_REFINEMENT and not record["is_true_image"]:
+            if appearance and not record["is_true_image"]:
                 paths.append(appearance_path(scene / record["file_path"]))
     else:
         frames = range(manifest["frames"])
         paths.extend(scene / f"images/cam{i:02d}_{t:04d}.png"
                      for i in range(len(manifest["videos"])) for t in frames)
-        if stage == PROJECTED:
+        if stage in (PROJECTED, TEMPORAL, SPATIAL):
             anchor = scene / "preprocess/time_0000/sfm_transforms.json"
             paths.extend([scene / "vggt.ply", anchor])
             try:
@@ -74,9 +78,13 @@ def stage_digest(scene, stage):
                     for t in frames:
                         folder = scene / f"preprocess/time_{t:04d}"
                         paths.append(folder / "projected" / name)
-                        if manifest.get("wan_refinement") == WAN_REFINEMENT:
+                        if appearance:
                             guidance = folder / "guidance" / name
                             paths.extend([guidance, guidance.with_suffix(".npy")])
+                        if stage in (TEMPORAL, SPATIAL):
+                            paths.append(folder / "temporal" / name)
+                        if stage == SPATIAL:
+                            paths.extend([folder / "diffusion" / name, folder / "spatial" / name])
             except (KeyError, TypeError) as error:
                 raise ValueError(f"Invalid camera path in {anchor}") from error
     digest = hashlib.sha256()

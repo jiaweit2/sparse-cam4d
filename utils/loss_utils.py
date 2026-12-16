@@ -55,6 +55,21 @@ def wan_texture_loss(image, target, mask, perceptual, weight):
     distance = perceptual(prediction[None], reference[None], normalize=True, mask=mask)
     return .002 * (prediction - reference).abs().mean() + weight * distance.mean()
 
+
+def enhanced_texture_loss(image, target, masks, perceptual, weight, real_l1):
+    """DC-only increment over the unchanged 2% measured geometry objective."""
+    observed, static, moving = masks.split(1)
+    measured = (.08 + .10 * observed.mean()) * observed
+    generated = (.05 + .05 * static) * (static > 0) + (.02 + .03 * moving) * (moving > 0)
+    loss = real_l1 * ((image - target).abs() * (measured + generated)).mean()
+    if generated.any():
+        prediction = torch.where(generated > 0, image, .5)
+        reference = torch.where(generated > 0, target, .5)
+        distance = perceptual(prediction[None], reference[None], normalize=True, mask=generated)
+        loss = loss + weight * distance.mean()
+    return loss
+
+
 def gaussian(window_size, sigma):
     gauss = torch.Tensor([exp(-(x - window_size // 2) ** 2 / float(2 * sigma ** 2)) for x in range(window_size)])
     return gauss / gauss.sum()

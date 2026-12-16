@@ -65,6 +65,7 @@ class ModelParams(ParamGroup):
         self.consensus_views = False
         self.matched_video = False
         self.wan_appearance = False
+        self.wan_enhanced = False
 
         self.lpips_spatial = True
         self.lpips_net = "alex"
