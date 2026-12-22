@@ -324,9 +324,11 @@ scenes and finished preprocessing stages, and starts any remaining scenes in the
 batch. An interrupted single-GPU pass restarts **that pass**, not an individual window.
 Enhanced mode hashes the original temporal completions separately from the
 spatial proposals' selected targets and confidence. An interrupted spatial
-pass reuses the temporal outputs; an interrupted verification needs neither
-generation pass again. Training-only resumes need no Wan or VGGT weights,
-but appearance supervision still needs AlexNet.
+pass reuses the temporal outputs. Once `spatial.sha256` validates, resuming
+verification or rechecking masks needs no VGGT checkout, VGGT weights or Wan
+weights. The launcher still runs `refine` to verify masks and finalize the
+scene, then trains. As on a training-only resume, appearance supervision
+still needs AlexNet. A mixed batch also loads any models its other scenes need.
 
 For `wan-enhanced`, `prepared.sha256` distinguishes the combined verifier from
 both original and motion-only masks, even when the PNGs are identical. Neither

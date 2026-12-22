@@ -559,6 +559,8 @@ class VideoTests(unittest.TestCase):
             temporal_digest = run.sha256(temporal)
             (folder / "diffusion/frame_00000.png").write_bytes(b"not a source")
             self.assertEqual(run.resume_scene(self.scene, {}), ("refine", None))
+            run.main()
+            runtime.assert_called_with(training_only=False, wan=True, lpips=True)
             factory.return_value.side_effect = AssertionError("temporal inference ran twice")
             with (patch.object(spatial, "spatial_candidates", sweep),
                   patch.object(views, "verify_appearance", side_effect=KeyboardInterrupt),
@@ -570,7 +572,7 @@ class VideoTests(unittest.TestCase):
             corrupt(self.scene / views.CALIBRATION)
             corrupt(folder / "diffusion/frame_00001.png")
             run.main()
-            runtime.assert_called_with(training_only=False, wan=False, lpips=True)
+            runtime.assert_called_with(training_only=True, wan=False, lpips=True)
             train.assert_called_with(self.scene, "refine", None)
             factory.reset_mock()
             stage("refine")
@@ -601,7 +603,7 @@ class VideoTests(unittest.TestCase):
                 with patch.object(sys, "stdout", StringIO()) as log:
                     run.main()
                     self.assertIn(f"rechecking legacy Wan appearance masks ({verifier})", log.getvalue())
-                runtime.assert_called_with(training_only=False, wan=False, lpips=True)
+                runtime.assert_called_with(training_only=True, wan=False, lpips=True)
                 train.assert_called_with(self.scene, "refine", None)
                 self.assertEqual(prepared.read_text().strip(), legacy)
                 with (patch.object(views, "verify_appearance", side_effect=KeyboardInterrupt),
@@ -832,6 +834,33 @@ class VideoTests(unittest.TestCase):
                     self.assertEqual(before, {p: run.sha256(p) for p in self.scene.rglob("*") if p.is_file()})
             prepare.assert_not_called()
             train.assert_not_called()
+
+    @patch.dict(os.environ, SPARSECAM4D_GPU_PROFILE="dual-t4")
+    def test_batch_combines_spatial_recheck_and_other_scene_requirements(self):
+        root = self.videos.parent / "batch"
+        args = ["run.py", str(root), "--batch", "--output", str(self.scene), "--resume"]
+        root.mkdir()
+        self.videos.rename(root / "other")
+        (root / "verify").mkdir()
+        for i in range(3):
+            record(root / "verify" / f"{i}.mp4", i)
+        for name in ("other", "verify"):
+            (self.scene / name).mkdir(parents=True)
+        enhanced = dict(virtual_supervision="wan-enhanced", video_policy="matched-v2",
+                        gpu_profile="dual-t4", wan_refinement="spatiotemporal-v1")
+        (self.scene / "verify/capture.json").write_text(json.dumps(enhanced))
+        (self.scene / "verify" / run.SPATIAL).write_text("verified")
+        real = dict(virtual_supervision="real", video_policy="matched-v2", gpu_profile="dual-t4")
+        with (patch.object(sys, "argv", args), patch.object(run, "ensure_python"),
+              patch.object(run, "prepare_runtime") as prepare, patch.object(run, "train_scene") as train):
+            for capture, stage, training_only, wan_needed in (
+                    (real, "train", True, False), (real, "project", False, False),
+                    (enhanced, "refine", False, True)):
+                (self.scene / "other/capture.json").write_text(json.dumps(capture))
+                with patch.object(run, "resume_scene", side_effect=[(stage, None), ("refine", None)]):
+                    run.main()
+                prepare.assert_called_with(training_only=training_only, wan=wan_needed, lpips=True)
+                train.assert_called_with(self.scene / "verify", "refine", None)
 
     def test_geometry_resume_reuses_recorded_choices_and_rejects_conflicts_before_gpu_setup(self):
         args = ["run.py", str(self.videos), "--output", str(self.scene)]

@@ -263,25 +263,26 @@ def run(args):
 
         if not staged:
             return
-        # A batch can mix new scenes with older Wan training-only resumes.
-        need_wan = need_lpips = False
+        need_vggt = need_wan = need_lpips = False
         for output, scene, stage, _ in staged:
             capture = json.loads(((scene or output) / "capture.json").read_text())
             policy = geometry_options(capture)
             print(f"{output}: virtual supervision = {policy['virtual_supervision']}", flush=True)
             mode = policy["virtual_supervision"]
+            # After resume_scene validates SPATIAL, refine only verifies masks and writes training inputs.
+            verify_only = stage == "refine" and mode == ENHANCED and (output / SPATIAL).is_file()
+            if stage != "train" and not verify_only:
+                need_vggt = True
+                need_wan |= mode in WAN_REFINEMENTS
             if mode not in WAN_REFINEMENTS:
                 continue
             if capture.get("wan_refinement") in WAN_REFINEMENTS.values():
                 need_lpips = True
-            if stage != "train" and not (mode == ENHANCED and (output / SPATIAL).is_file()):
-                need_wan = True
             elif "wan_refinement" not in capture:
                 need_lpips = True
                 print(f"{output}: resuming legacy Wan RGB targets including generated regions and LPIPS. "
                       "Use a fresh results directory for masked supervision.", flush=True)
-        prepare_runtime(training_only=all(stage == "train" for _, _, stage, _ in staged),
-                        wan=need_wan, lpips=need_lpips)
+        prepare_runtime(training_only=not need_vggt, wan=need_wan, lpips=need_lpips)
         # Publish all validated extractions before the first long-running scene.
         for output, scene, _, _ in staged:
             if scene is not None:
