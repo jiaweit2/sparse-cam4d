@@ -935,6 +935,8 @@ def main():
                 or len(cameras) != (len(files) - 1) * (views_per_gap + 1) + 1):
             raise ValueError("Camera path does not match the input views")
         if enhanced:
+            if (scene / "model").exists():
+                raise ValueError(f"Refusing to replace Wan masks for an existing model in {scene}")
             if not (scene / SPATIAL).is_file():
                 from .wan import WanRefiner
 
@@ -950,6 +952,8 @@ def main():
                 spatial_views(refine, scene, cameras, files, frames, color_model=colors)
                 finish_stage(scene, SPATIAL)
                 del refine
+            # An interrupted legacy recheck must restart from SPATIAL, not partially rewritten masks.
+            (scene / PREPARED).unlink(missing_ok=True)
             verify_appearance(scene, [c for c in cameras if not c["is_true_image"]], frames, enhanced=True)
         elif wan:
             from .wan import WanRefiner

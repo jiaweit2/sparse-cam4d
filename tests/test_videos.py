@@ -1,5 +1,6 @@
 """CPU integration tests: real video I/O and scene creation, no model downloads."""
 import argparse
+from io import StringIO
 import json
 import os
 from pathlib import Path
@@ -21,6 +22,7 @@ import torch
 import download_models as models
 import run
 from preprocess import runtime, views, wan
+from utils.checkpoints import stage_digests
 from utils.data_utils import DeviceImageCache, SharedCameraDataset
 from utils.video_options import appearance_path
 
@@ -176,7 +178,7 @@ class VideoTests(unittest.TestCase):
             self.assertEqual((scene.n_differentiable_cameras, len(data), len(sampler.pseudo_idxs)), (28, 476, 408))
             self.assertEqual(len({data.viewpoint_stack[i].camera_id for i in sampler.pseudo_idxs}), 24)
             self.assertEqual(len({data.viewpoint_stack[i].timestamp for i in sampler.pseudo_idxs}), 17)
-        digest = run.stage_digest(self.scene, run.PREPARED)
+        digest, _ = stage_digests(self.scene, run.PREPARED)
         receipt = dict(scene=digest, steps=4, finite=True, peak_bytes=[512, 1024])
         proof = dict(measured_pixels=80, static_pixels=3, moving_pixels=0, generated_dc_nonzero=9)
         with patch.object(run.subprocess, "run"):
@@ -581,6 +583,42 @@ class VideoTests(unittest.TestCase):
             run.main()
             runtime.assert_called_with(training_only=True, wan=False, lpips=True)
             train.assert_called_with(self.scene, "train", None)
+
+            # Even byte-identical masks must distinguish the original verifier from the corrected one.
+            prepared = self.scene / run.PREPARED
+            current, legacy = stage_digests(self.scene, run.PREPARED)
+            self.assertEqual(prepared.read_text().strip(), current)
+            self.assertNotEqual(current, legacy)
+            prepared.write_text(legacy + "\n")
+            corrupt(folder / "appearance/frame_00001.png")
+            corrupt(folder / "spatial/frame_00001.png")
+            run.main()
+            runtime.assert_called_with(training_only=False, wan=False, lpips=True)
+            train.assert_called_with(self.scene, "refine", None)
+            self.assertEqual(prepared.read_text().strip(), legacy)
+            with patch.object(views, "verify_appearance", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+                stage("refine")
+            self.assertFalse(prepared.exists())
+            self.assertEqual(run.resume_scene(self.scene, {}), ("refine", None))
+            stage("refine")
+            factory.assert_not_called()
+            self.assertEqual(prepared.read_text().strip(), current)
+
+            prepared.write_text(legacy + "\n")
+            model = self.scene / "model"
+            model.mkdir()
+            checkpoint = model / "chkpnt7000.pth"
+            checkpoint.write_bytes(b"legacy")
+            checkpoint.with_suffix(".sha256").write_text(f"{legacy} 7000 {run.sha256(checkpoint)}\n")
+            with patch.object(sys, "stderr", StringIO()) as log:
+                self.assertEqual(run.resume_scene(self.scene, {}), ("train", checkpoint))
+                self.assertIn("retaining legacy Wan motion masks", log.getvalue())
+            with self.assertRaisesRegex(ValueError, "existing model"):
+                stage("refine")
+            self.assertEqual(prepared.read_text().strip(), legacy)
+            prepared.write_text(current + "\n")
+            with self.assertRaisesRegex(ValueError, "No valid recovery checkpoint"):
+                run.resume_scene(self.scene, {})
 
     def test_720p_wrapper_to_native_trainer(self):
         self.check_720p_scene(518)

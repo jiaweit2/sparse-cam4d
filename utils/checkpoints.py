@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 from tempfile import NamedTemporaryFile
 
-from utils.video_options import VIDEO_POLICY, WAN_REFINEMENTS, appearance_path
+from utils.video_options import ENHANCED, VIDEO_POLICY, WAN_REFINEMENTS, appearance_path
 
 
 MILESTONES = (7_000, 15_000, 30_000)
@@ -46,7 +46,11 @@ def sha256(path):
 
 
 def stage_digest(scene, stage):
-    """Hash just the files needed by the next stage, including the input manifest."""
+    return stage_digests(scene, stage)[0]
+
+
+def stage_digests(scene, stage):
+    """Return the current and any legacy scene ID in a single pass over the files."""
     capture = scene / "capture.json"
     manifest = json.loads(capture.read_text())
     appearance = manifest.get("wan_refinement") in WAN_REFINEMENTS.values()
@@ -95,7 +99,12 @@ def stage_digest(scene, stage):
         if path.resolve() != path or not path.is_relative_to(scene) or not path.is_file() or not path.stat().st_size:
             raise ValueError(f"Missing or unsafe prepared scene file: {path}")
         digest.update(bytes.fromhex(sha256(path)))
-    return digest.hexdigest()
+    legacy = None
+    if stage == PREPARED and manifest.get("virtual_supervision") == ENHANCED:
+        # Motion verification runs after both Wan passes, not during generation.
+        legacy = digest.hexdigest()
+        digest.update(b"wan-enhanced:masked-motion-v1")
+    return digest.hexdigest(), legacy
 
 
 def finish_stage(scene, stage):

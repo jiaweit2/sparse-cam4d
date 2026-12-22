@@ -328,6 +328,13 @@ pass reuses the temporal outputs; an interrupted verification needs neither
 generation pass again. Training-only resumes need no Wan or VGGT weights,
 but appearance supervision still needs AlexNet.
 
+For `wan-enhanced`, `prepared.sha256` distinguishes motion checks that mask
+generated holes from older checks, even when the resulting masks are identical.
+With no `model/` directory, `--resume` rechecks old masks from the verified
+spatial stage without rerunning either Wan pass. Keep `spatial.sha256` and its
+inputs. With an existing `model/`, the launcher warns and retains the original
+masks and checkpoint identity. Use a fresh output to apply the fix to such runs.
+
 For **dual-T4 Enhanced production** keep `preprocess/wan-progress/` with the
 scene. Within an interrupted generation pass, verified camera/window jobs
 (temporal) or complete timestamps (spatial) restore the corresponding noise

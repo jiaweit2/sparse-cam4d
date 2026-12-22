@@ -13,7 +13,7 @@ from download_models import LORA_REPO, LORA_REVISION, VGGT_REVISION, WAN_REPO, W
 from preprocess.runtime import (CAPTURE_SIZE, CLIP_FRAMES, ROOT, RUNTIME, SMOKE_STEPS, TRAIN_ITERATIONS, check_capture_size,
                                 ensure_python, prepare_runtime)
 from utils.checkpoints import (EXTRACTED, PREPARED, PROJECTED, SPATIAL, TEMPORAL, checkpoint_path, finish_stage,
-                               latest_checkpoint, sha256, stage_digest)
+                               latest_checkpoint, sha256, stage_digests)
 from utils.video_options import ENHANCED, VIDEO_POLICY, WAN_REFINEMENTS, geometry_options, gpu_profile, training_options
 
 
@@ -144,8 +144,19 @@ def resume_scene(output, expected):
             continue
         if marker != PREPARED and model.exists():
             raise ValueError(f"Missing prepared scene record in {output}; will not overwrite training data")
-        digest = stage_digest(output, marker)
-        if (output / marker).read_text().strip() != digest:
+        digest, legacy = stage_digests(output, marker)
+        saved = (output / marker).read_text().strip()
+        if saved == legacy:
+            if not model.exists():
+                if not (output / SPATIAL).is_file():
+                    raise ValueError(f"Cannot recheck legacy Wan motion masks without {output / SPATIAL}; "
+                                     "keep the scene and use a fresh --output path")
+                print(f"{output}: rechecking legacy Wan motion masks from the spatial stage", flush=True)
+                continue
+            print(f"{output}: retaining legacy Wan motion masks for the existing model; generated holes "
+                  "could affect motion scores. Use a fresh --output for corrected masks.", file=sys.stderr)
+            digest = saved
+        elif saved != digest:
             raise ValueError(f"Changed or corrupt scene files in {output} ({marker}); use a fresh --output path")
         if marker != PREPARED:
             return next_stage, None
