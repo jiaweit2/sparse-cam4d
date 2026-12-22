@@ -108,12 +108,13 @@ class VideoTests(unittest.TestCase):
                 with patch.object(sys, "argv", args + extra), self.assertRaises(SystemExit) as error:
                     run.main()
                 self.assertEqual(error.exception.code, 2)
-            with (patch.dict(os.environ, SPARSECAM4D_VIRTUAL_SUPERVISION="real"),
-                  self.assertRaisesRegex(SystemExit, "wan-enhanced")):
+            os.environ.pop("SPARSECAM4D_VIRTUAL_SUPERVISION", None)
+            with self.assertRaisesRegex(SystemExit, "wan-enhanced"):
                 run.main()
             ensure.assert_not_called()
 
-    @patch.dict(os.environ, SPARSECAM4D_GPU_PROFILE="dual-t4", SPARSECAM4D_PROJECTION="cpu")
+    @patch.dict(os.environ, SPARSECAM4D_GPU_PROFILE="dual-t4", SPARSECAM4D_PROJECTION="cpu",
+                SPARSECAM4D_VIRTUAL_SUPERVISION="wan-enhanced")
     def test_smoke_builds_both_wan_passes_and_requires_a_matching_two_device_receipt(self):
         from PIL import ImageOps
 
@@ -305,7 +306,8 @@ class VideoTests(unittest.TestCase):
         args = ["run.py", str(root), "--batch", "--output", str(self.scene)]
         with (patch.object(sys, "argv", args), patch.object(run, "ensure_python"),
               patch.object(run, "prepare_runtime") as prepare, patch.object(run.subprocess, "run", launch)):
-            with patch.object(run, "train_scene", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            with (patch.dict(os.environ, SPARSECAM4D_VIRTUAL_SUPERVISION="wan-enhanced"),
+                  patch.object(run, "train_scene", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt)):
                 run.main()
             prepare.assert_called_once_with(training_only=False, wan=True, lpips=True)
             prepare.reset_mock()
@@ -400,8 +402,17 @@ class VideoTests(unittest.TestCase):
                   patch.object(run, "prepare_runtime") as runtime, patch.object(run, "train_scene") as train,
                   patch.object(views, "load_vggt"), patch.object(views, "predict_geometry", side_effect=geometry) as predict,
                   patch.object(wan, "WanRefiner") as wan_model, patch.dict(os.environ, SPARSECAM4D_PROJECTION="cpu")):
-                with patch.dict(os.environ, SPARSECAM4D_VIRTUAL_SUPERVISION=mode):
+                with patch.dict(os.environ):
+                    if mode == "real":
+                        os.environ.pop("SPARSECAM4D_VIRTUAL_SUPERVISION", None)
+                    else:
+                        os.environ["SPARSECAM4D_VIRTUAL_SUPERVISION"] = mode
                     run.main()
+                capture = json.loads((scene / "capture.json").read_text())
+                self.assertEqual(capture["virtual_supervision"], mode)
+                self.assertEqual(capture["views_per_gap"], 0 if mode == "real" else 1)
+                self.assertTrue(run.WAN_CAPTURE.keys().isdisjoint(capture))
+                self.assertNotIn("wan_refinement", capture)
                 runtime.assert_called_once_with(training_only=False, wan=False, lpips=False)
                 for stage in ("project", "refine"):
                     self.assertEqual(run.resume_scene(scene, {}), (stage, None))
@@ -416,6 +427,16 @@ class VideoTests(unittest.TestCase):
                 with (patch.dict(os.environ, SPARSECAM4D_VIRTUAL_SUPERVISION="wan"),
                       self.assertRaisesRegex(SystemExit, f"conflicts with saved mode {mode}")):
                     run.main()
+                # Pre-switch captures had Wan pins even when no Wan model was used.
+                manifest = scene / "capture.json"
+                manifest.write_text(json.dumps(dict(capture, **run.WAN_CAPTURE)))
+                run.finish_stage(scene, run.PREPARED)
+                run.main()
+                runtime.assert_called_with(training_only=True, wan=False, lpips=False)
+                manifest.write_text(json.dumps(dict(capture, revision="wrong")))
+                with self.assertRaisesRegex(SystemExit, "pinned Wan"):
+                    run.main()
+                manifest.write_text(json.dumps(dict(capture, **run.WAN_CAPTURE)))
             self.assertEqual(json.loads((scene / "capture.json").read_text())["video_policy"], run.VIDEO_POLICY)
             return (OmegaConf.load(scene / "train.yaml"), json.loads((scene / views.TRANSFORMS_FILE).read_text()),
                     (scene / views.CLOUD_FILE).read_bytes())
@@ -436,12 +457,59 @@ class VideoTests(unittest.TestCase):
         for key in ("resolution", "Ntime", "frame_ratio", "camera_downsample"):
             self.assertEqual(real.ModelParams[key], masked.ModelParams[key])
 
+    def test_direct_keeps_consensus_targets_and_binds_evidence_to_both_stages(self):
+        from PIL import ImageOps
+        from preprocess import direct
+
+        for path in self.videos.iterdir():
+            record(path, 0, size=(64, 48))
+        args = ["run.py", str(self.videos), "--output", str(self.scene), "--views-per-gap", "2"]
+        with (patch.object(sys, "argv", args), patch.object(run, "ensure_python"),
+              patch.object(run, "prepare_runtime") as runtime, patch.object(run, "train_scene"),
+              patch.object(views, "load_vggt"), patch.object(views, "predict_geometry", side_effect=geometry),
+              patch.object(wan, "WanRefiner") as wan_model, patch.dict(os.environ, SPARSECAM4D_PROJECTION="cpu"),
+              patch.object(ImageOps, "contain", side_effect=lambda image, *a: image)):
+            with patch.dict(os.environ, SPARSECAM4D_VIRTUAL_SUPERVISION="direct"):
+                run.main()
+            runtime.assert_called_once_with(training_only=False, wan=False, lpips=False)
+            for stage in ("project", "refine"):
+                with patch.object(sys, "argv", ["views", stage, str(self.scene)]):
+                    views.main()
+                path = next(self.scene.rglob("*.npz"))
+                data = path.read_bytes()
+                path.write_bytes(b"changed")
+                with self.assertRaisesRegex(ValueError, "corrupt scene"):
+                    run.resume_scene(self.scene, {})
+                path.write_bytes(data)
+                with patch.object(sys, "argv", [*args, "--resume"]):
+                    run.main()
+                runtime.assert_called_with(training_only=True, wan=False, lpips=False)
+            wan_model.assert_not_called()
+        self.assertFalse(list(self.scene.rglob("diffusion")))
+        cfg = OmegaConf.load(self.scene / "train.yaml")
+        self.assertTrue(cfg.ModelParams.consensus_views and cfg.ModelHiddenParams.train_distortion)
+        self.assertFalse(cfg.ModelParams.wan_appearance or cfg.OptimizationParams.lambda_lpips)
+        records = json.loads((self.scene / views.TRANSFORMS_FILE).read_text())
+        virtual = [r for r in records if not r["is_true_image"]]
+        self.assertEqual(len(virtual), 12)
+        hints = 0
+        for target in virtual:
+            path = self.scene / target["file_path"]
+            view = SimpleNamespace(image_path=path, image_width=64, image_height=48, is_true_image=False)
+            evidence = direct._evidence(view, 3)
+            hints += len(evidence.keys)
+            rgb, measured = views._read_rgba(path, target)
+            np.testing.assert_array_equal(measured, evidence.observed)
+            self.assertFalse((measured & evidence.hints).any() or rgb[~measured].any())
+            self.assertTrue((evidence.depth[evidence.hints] > 0).all())
+        self.assertGreater(hints, 0)
+
     def test_four_camera_default_explicit_overrides_and_pre_policy_resume(self):
         args = ["run.py", str(self.videos), "--output", str(self.scene)]
         with (patch.object(sys, "argv", args), patch.object(run, "ensure_python"),
               patch.object(run, "prepare_runtime") as runtime, patch.object(run, "train_scene") as train):
             record(self.videos / "view 3.mp4", 3)
-            with patch.dict(os.environ, SPARSECAM4D_CAMERA_PATH="arc150"):
+            with patch.dict(os.environ, SPARSECAM4D_CAMERA_PATH="arc150", SPARSECAM4D_VIRTUAL_SUPERVISION="wan-enhanced"):
                 run.main()
             manifest = self.scene / "capture.json"
             capture = json.loads(manifest.read_text())
@@ -473,7 +541,10 @@ class VideoTests(unittest.TestCase):
                 run.main()
             args.remove("--resume")
             args[3] = str(self.scene.parent / "override")
-            run.main()
+            with self.assertRaisesRegex(SystemExit, "explicit virtual supervision"):
+                run.main()
+            with patch.dict(os.environ, SPARSECAM4D_VIRTUAL_SUPERVISION="consensus"):
+                run.main()
             self.assertEqual(json.loads((Path(args[3]) / "capture.json").read_text())["views_per_gap"], 2)
             args[3] = str(self.scene.parent / "five")
             record(self.videos / "view 4.mp4", 4)
@@ -535,7 +606,8 @@ class VideoTests(unittest.TestCase):
               patch.object(run, "prepare_runtime") as runtime, patch.object(run, "train_scene") as train,
               patch.object(views, "load_vggt"), patch.object(views, "predict_geometry", side_effect=geometry),
               patch.object(wan, "WanRefiner") as factory, patch.dict(os.environ, SPARSECAM4D_PROJECTION="cpu")):
-            run.main()
+            with patch.dict(os.environ, SPARSECAM4D_VIRTUAL_SUPERVISION="wan-enhanced"):
+                run.main()
             runtime.assert_called_once_with(training_only=False, wan=True, lpips=True)
             args.append("--resume")
             capture = json.loads((self.scene / "capture.json").read_text())
@@ -871,7 +943,8 @@ class VideoTests(unittest.TestCase):
                 with patch.dict(os.environ, {"SPARSECAM4D_" + option: value}), self.assertRaisesRegex(SystemExit, option):
                     run.main()
             prepare.assert_not_called()
-            with patch.dict(os.environ, SPARSECAM4D_VGGT_EDGE="672", SPARSECAM4D_PROJECTION="cpu"):
+            with patch.dict(os.environ, SPARSECAM4D_VGGT_EDGE="672", SPARSECAM4D_PROJECTION="cpu",
+                            SPARSECAM4D_VIRTUAL_SUPERVISION="wan-enhanced"):
                 run.main()
             manifest = self.scene / "capture.json"
             original = manifest.read_bytes()
@@ -896,7 +969,8 @@ class VideoTests(unittest.TestCase):
         args = ["run.py", str(self.videos), "--output", str(self.scene)]
         with (patch.object(sys, "argv", args), patch.object(run, "ensure_python"),
               patch.object(run, "prepare_runtime") as prepare, patch.object(run, "train_scene") as train):
-            run.main()
+            with patch.dict(os.environ, SPARSECAM4D_VIRTUAL_SUPERVISION="wan-enhanced"):
+                run.main()
             # A pre-options 720p scene must keep its exact original checkpoint digest.
             manifest = self.scene / "capture.json"
             capture = json.loads(manifest.read_text())
@@ -1219,9 +1293,11 @@ class ProjectionTests(unittest.TestCase):
         confidence[:, 3] = 0
         clouds = [views.unproject(camera, rgb, z, np.ones_like(z), "cpu"),
                   views.unproject(camera, other, depth, confidence, "cpu")]
-        rgba, hints, _ = views.project_consensus(camera, clouds, sources=[camera, camera], return_hints=True)
+        rgba, hints, _, surface = views.project_consensus(camera, clouds, sources=[camera, camera],
+                                                         return_hints=True, return_depth=True)
         np.testing.assert_array_equal(rgba[0, :, 3], [255, 0, 0, 0, 0, 255, 255, 255])
         np.testing.assert_array_equal(hints[0, :, 3], [0, 0, 0, 0, 255, 0, 0, 0])
+        np.testing.assert_array_equal(surface[0], [1, 0, 0, 0, 1, 1, 1, 1])
         # A fractional footprint straddling the depth edge must not mix colors.
         pose = np.eye(4)
         pose[0, 3] = .25
@@ -1406,15 +1482,17 @@ class ProjectionTests(unittest.TestCase):
                     self.assertEqual(image.getpixel((x, 8)), (245, t, 0, 255))
                     self.assertEqual(image.getpixel((x - 1, 8)), (0, 0, 0, 0))
 
-    def test_wan_rejects_high_coverage_from_disagreeing_cameras(self):
+    def test_texture_modes_reject_high_coverage_from_disagreeing_cameras(self):
         with (tempfile.TemporaryDirectory() as tmp, patch.object(views, "load_vggt"),
               patch.object(views, "predict_geometry", side_effect=geometry)):
             scene = Path(tmp)
             files = {i: [scene / f"{i}.png"] for i in range(3)}
             for i, paths in files.items():
                 Image.new("RGB", (32, 16), (i * 80, 0, 0)).save(paths[0])
-            with self.assertRaisesRegex(ValueError, "Insufficient corroborated coverage .*time 0, camera 1"):
-                views.project_scene(scene, files, 1, projection="cpu", virtual_supervision="wan")
+            for mode in ("wan", "direct"):
+                with self.subTest(mode=mode), self.assertRaisesRegex(
+                        ValueError, "Insufficient corroborated coverage .*time 0, camera 1"):
+                    views.project_scene(scene, files, 1, projection="cpu", virtual_supervision=mode)
 
     def test_wan_open_arc_propagates_all_poses_and_original_times(self):
         # Inward-looking cameras on a sphere, viewing the opposite interior wall.

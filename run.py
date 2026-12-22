@@ -9,7 +9,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-from download_models import LORA_REPO, LORA_REVISION, VGGT_REVISION, WAN_REPO, WAN_REVISION, WEIGHTS
+from download_models import VGGT_REVISION, WAN_CAPTURE, WEIGHTS, check_wan_capture
 from preprocess.runtime import (CAPTURE_SIZE, CLIP_FRAMES, ROOT, RUNTIME, SMOKE_STEPS, TRAIN_ITERATIONS, check_capture_size,
                                 ensure_python, prepare_runtime)
 from utils.checkpoints import (EXTRACTED, PREPARED, PROJECTED, SPATIAL, TEMPORAL, checkpoint_path, finish_stage,
@@ -131,7 +131,8 @@ def resume_scene(output, expected):
     check_capture_size(capture, output)
     if capture.get("smoke"):
         raise ValueError("Smoke outputs cannot be resumed or converted into training; choose a fresh --output")
-    geometry_options(capture, preparing=not (output / PREPARED).is_file())
+    policy = geometry_options(capture, preparing=not (output / PREPARED).is_file())
+    check_wan_capture(capture, wan=policy["virtual_supervision"] in WAN_REFINEMENTS)
     if any(capture.get(k) != value for k, value in expected.items()):
         raise ValueError(f"Recordings, paths or settings changed for {output}; use a fresh --output path")
     model = output / "model"
@@ -176,7 +177,8 @@ def run(args):
     directory = args.videos.resolve()
     if args.smoke:
         if gpu_profile() != "dual-t4" or geometry_options()["virtual_supervision"] != ENHANCED:
-            raise ValueError("--smoke requires SPARSECAM4D_GPU_PROFILE=dual-t4 and wan-enhanced")
+            raise ValueError("--smoke requires SPARSECAM4D_GPU_PROFILE=dual-t4 and "
+                             "SPARSECAM4D_VIRTUAL_SUPERVISION=wan-enhanced")
         args.frames = CLIP_FRAMES
         if args.output is None:
             args.output = ROOT / "output" / f"{directory.name}-smoke"
@@ -230,9 +232,7 @@ def run(args):
         for i, (output, videos) in enumerate(scenes):
             expected = dict(video_format=1, output=str(output), videos=[str(p) for p in videos],
                             sha256=[sha256(p) for p in videos], frame_limit=args.frames,
-                            capture_size=list(CAPTURE_SIZE),
-                            model=WAN_REPO, revision=WAN_REVISION,
-                            lora=LORA_REPO, lora_revision=LORA_REVISION, vggt_revision=VGGT_REVISION)
+                            capture_size=list(CAPTURE_SIZE), vggt_revision=VGGT_REVISION)
             if args.views_per_gap is not None:
                 expected["views_per_gap"] = args.views_per_gap
             if args.resume and output.exists():
@@ -243,6 +243,9 @@ def run(args):
                 continue
             if geometry["trajectory"] == "arc150" and len(videos) != 4:
                 raise ValueError("arc150 requires exactly four ordered input videos; select the four explicitly")
+            if geometry["virtual_supervision"] == "real" and args.views_per_gap is not None:
+                raise ValueError("--views-per-gap requires an explicit virtual supervision mode, e.g. "
+                                 "SPARSECAM4D_VIRTUAL_SUPERVISION=consensus")
             scene = Path(tmp) / str(i)
             (scene / "images").mkdir(parents=True)
             manifest = decode(videos, args.frames, scene / "images")
@@ -255,6 +258,7 @@ def run(args):
             manifest.setdefault("views_per_gap", 0 if geometry["virtual_supervision"] == "real"
                                 else 8 if len(videos) == 4 else 1)
             if geometry["virtual_supervision"] in WAN_REFINEMENTS:
+                manifest.update(WAN_CAPTURE)
                 manifest["wan_refinement"] = WAN_REFINEMENTS[geometry["virtual_supervision"]]
             (scene / "capture.json").write_text(json.dumps(manifest, indent=2))
             finish_stage(scene, EXTRACTED)
@@ -269,9 +273,10 @@ def run(args):
             policy = geometry_options(capture)
             print(f"{output}: virtual supervision = {policy['virtual_supervision']}", flush=True)
             mode = policy["virtual_supervision"]
-            # After resume_scene validates SPATIAL, refine only verifies masks and writes training inputs.
+            # After projection, non-Wan modes only assemble the training inputs.
+            # Enhanced can also verify masks without models once SPATIAL is complete.
             verify_only = stage == "refine" and mode == ENHANCED and (output / SPATIAL).is_file()
-            if stage != "train" and not verify_only:
+            if stage == "project" or (stage == "refine" and mode in WAN_REFINEMENTS and not verify_only):
                 need_vggt = True
                 need_wan |= mode in WAN_REFINEMENTS
             if mode not in WAN_REFINEMENTS:
@@ -347,8 +352,8 @@ def main():
     parser.add_argument("--smoke", action="store_true", help="Fresh dual-T4 Wan Enhanced trial: 17 frames, 4 training steps")
     parser.add_argument("--resume", action="store_true", help="Reuse matching completed stages and resume the latest valid checkpoint")
     parser.add_argument("--frames", type=int, help="Use this many frames from the start (default: all)")
-    parser.add_argument("--views-per-gap", type=int, help="Virtual cameras per gap (four inputs: 8, otherwise: 1; "
-                        "omit to reuse the recorded count on resume)")
+    parser.add_argument("--views-per-gap", type=int, help="Only for explicit virtual modes (four inputs: 8, otherwise: 1; "
+                        "omit to reuse the recorded count on resume). New runs default to real cameras only.")
     args = parser.parse_args()
     if args.check_input and args.resume:
         parser.error("--check-input and --resume are mutually exclusive")

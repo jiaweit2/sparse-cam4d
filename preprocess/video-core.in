@@ -1,0 +1,32 @@
+# Linux x86-64, Python 3.11.13. The PyPI torch wheel uses CUDA 12.4.
+# Use video.lock as constraints. Regenerate the full lock via video.in.
+av==15.1.0
+pillow==11.2.1
+numpy==1.26.4
+scipy==1.13.1
+torch==2.6.0
+torchvision==0.21.0
+setuptools==75.8.0
+wheel==0.45.1
+ninja==1.11.1.4
+
+# VGGT
+huggingface-hub==0.34.4
+accelerate==1.10.1
+einops==0.8.1
+safetensors==0.6.2
+pyyaml==6.0.3
+opencv-python-headless==4.11.0.86
+
+# SparseCam4D
+imagesize==1.4.1
+plyfile==1.1
+loguru==0.7.3
+tqdm==4.67.1
+omegaconf==2.3.0
+lpips==0.1.4
+torchmetrics==1.5.1
+kornia==0.8.0
+matplotlib==3.9.2
+seaborn==0.13.2
+imageio==2.37.0

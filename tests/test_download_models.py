@@ -44,6 +44,10 @@ class DownloadTests(unittest.TestCase):
             self.assertIn(str(cache / models.LORA_REPO / models.LORA_REVISION / "adapter_model.safetensors"),
                           result.stdout)
             self.assertIn(str(cache / models.WAN_REPO / models.WAN_REVISION / "vae/config.json"), result.stdout)
+            core = subprocess.run([sys.executable, "-S", script, "--list", "--vggt-only"], cwd=self.root,
+                                  env=env, capture_output=True, text=True, check=True)
+            self.assertIn(str(cache / models.VGGT_REPO / models.VGGT_REVISION / "model.pt"), core.stdout)
+            self.assertEqual(len(core.stdout.splitlines()), 2)
             self.assertFalse(cache.exists())
             env["SPARSECAM4D_MODEL_DIR"] = str(self.root / "other path")
 
@@ -129,6 +133,21 @@ class DownloadTests(unittest.TestCase):
             models.download_weights(wan=False, lpips=True)
             self.assertEqual(loss.path.read_bytes(), b"abcdef")
             self.assertFalse(self.asset.path.exists())
+
+    def test_geometry_runtime_uses_only_core_dependencies_with_the_same_pins(self):
+        with (patch.object(runtime, "ENV", self.root), patch.object(runtime, "cuda_toolkit"),
+              patch.object(runtime, "command") as commands, patch.object(runtime, "download_weights") as download,
+              patch.dict(os.environ)):
+            runtime.prepare_runtime(wan=False, lpips=False)
+        core, constraint, lock = commands.call_args_list[1].args[-3:]
+        self.assertEqual((constraint, lock.name), ("-c", "video.lock"))
+        required = {line for line in core.read_text().splitlines() if line and not line.startswith("#")}
+        self.assertLessEqual(required, set(lock.read_text().splitlines()))
+        self.assertIn("VGGT", commands.call_args.args[-1])
+        self.assertNotIn("WanRefiner", commands.call_args.args[-1])
+        self.assertNotIn("diffusers", core.read_text())
+        self.assertNotIn("transformers", core.read_text())
+        download.assert_called_once_with(training_only=False, wan=False, lpips=False)
 
     def test_bad_range_or_checksum_never_commits_a_partial_file(self):
         self.partial.write_bytes(b"abc")

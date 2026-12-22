@@ -48,7 +48,8 @@ class WanProgressTests(unittest.TestCase):
         self.cameras = views.camera_path(poses, np.tile(np.eye(3), (3, 1, 1)), size, size, 1)
         self.files = {i: [self.scene / f"images/cam{i:02d}_{t:04d}.png" for t in range(frames)] for i in range(3)}
         (self.scene / "capture.json").write_text(json.dumps({
-            "virtual_supervision": ENHANCED, "video_policy": VIDEO_POLICY, "wan_refinement": WAN_REFINEMENTS[ENHANCED],
+            **run.WAN_CAPTURE, "virtual_supervision": ENHANCED, "video_policy": VIDEO_POLICY,
+            "wan_refinement": WAN_REFINEMENTS[ENHANCED],
             "frames": frames, "videos": list(self.files), "capture_size": list(run.CAPTURE_SIZE), "gpu_profile": "dual-t4",
         }))
         (self.scene / views.CALIBRATION).write_text('{"accepted": false}')

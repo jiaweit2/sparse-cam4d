@@ -5,23 +5,35 @@ for a single scene or a folder of scenes.
 The [matched PP02 recipe](../README.md#train-from-videos-ubuntu-one-rtx-4090)
 selects cameras 02–05 explicitly. Four-camera virtual jobs default to eight
 interpolations per gap. `SPARSECAM4D_CAMERA_PATH=arc150` requests a calibrated
-open arc bounded by 150°. `SPARSECAM4D_VIRTUAL_SUPERVISION=real` calibrates
-and initializes from the first real batch, without virtual views.
+open arc bounded by 150°. Fresh runs default to
+**`SPARSECAM4D_VIRTUAL_SUPERVISION=real`**: initialize from the first VGGT
+batch and train on the recordings without virtual views or generation.
+`--resume` uses the saved supervision mode.
 
-Fresh video runs default to **`wan-enhanced`**. Virtual modes use
-per-timestamp VGGT projections in `views.py`. For `matched-v2`, `calibration.py`
+Virtual modes use per-timestamp VGGT projections in `views.py`.
+For `matched-v2`, `calibration.py`
 tests a single robust camera fit on disjoint times and background tracks,
 and `photometric.py` checks fixed virtual-only color corrections. Both
 can decline the fit; inspect `calibration.json` for the reasons and before/after
 measurements when available. Raw real RGB still feeds VGGT, initialization
 and real training. See the [calibration gates](../README.md#experimental-novel-views).
-Static
-depth spikes lose confidence after scale alignment. Subpixel color footprints
+Static depth spikes lose confidence after scale alignment. Subpixel color footprints
 must pass visibility and depth checks. Alpha in `projected/` selects pixels
 supported by at least two real cameras. Training pairs each sampled virtual
 view with a simultaneous real one and scales sampling by observed area.
-Set `SPARSECAM4D_VIRTUAL_SUPERVISION=consensus` for VGGT alone, or `wan`
-for temporal-only completion with Wan2.2 5B and the four-step LoRA.
+
+Set `SPARSECAM4D_VIRTUAL_SUPERVISION=consensus` for measured projections
+only. `direct` uses the same training targets and keeps single-camera hints,
+source keys, stationarity and depth in separately hashed `guidance/*.npz`
+files. It stops below 20% measured area in any virtual image. After training,
+[`direct.py`](direct.py) checks those hints against independent frozen
+renders, both temporal neighbors and an adjacent pose. Only verified real
+RGB can adjust Gaussian base color. There is no generative model, loss on
+unsupported holes or subsequent geometry update. See the
+[terminal pass and checkpoint fields](../README.md#experimental-novel-views).
+
+Explicit `wan` uses temporal-only completion with Wan2.2 5B and the four-step
+LoRA; `wan-enhanced` adds a spatial sweep and motion verification.
 Both Wan modes use the same 17-frame windows
 with five frames of overlap, reusing only real projections as context.
 `guidance/` contains single-camera RGB hints and sparse source-pixel matches
@@ -36,18 +48,22 @@ remain inspection-only. Projection, temporal and spatial stage hashes protect
 restart inputs; the prepared digest covers training targets and appearance masks.
 Already prepared legacy Wan scenes keep their original training objective;
 use a fresh output directory for the [masked workflow](../README.md#experimental-novel-views).
-The [standalone downloader](../README.md#download-models-only-optional)
-prefetches the full Wan preset. Do not run the legacy stages below first.
+Use `python3 download_models.py --vggt-only` to prefetch just the geometry
+model for `real`, `consensus` or `direct`. The launcher installs `video-core.in`
+constrained by `video.lock` without the Wan pipeline for these modes. Do not
+run the legacy stages below first.
 
 For the [native dual-T4 profile](../README.md#two-t4-gpus-pp02-smoke-and-production),
 keep both GPUs visible to `run.py`. FP32 VGGT splits timestamps with one-frame
 read-only overlaps and publishes the projection hash only after both shards
 finish. Wan uses one noise generator and separate transformer and VAE devices.
 Keep `preprocess/wan-progress/` inside the scene for verified in-pass recovery.
-Use a separate fresh directory for `--smoke`; it cannot resume into training.
+`--smoke` requires explicit `wan-enhanced` and a fresh directory; it cannot
+resume into training.
 The [PP02 camera-03 holdout](../README.md#pp02-camera-03-holdout-no-training)
-checks projection support and optionally scores generated detail against
-unseen action frames, without preparing or training a scene.
+counts source-only support in `direct` mode, even on rejected views. No
+camera-03 action frames are used there. Only the optional `--wan` diagnostic
+scores generated detail against unseen action frames; neither trains a scene.
 
 ## Legacy benchmark preprocessing (ViewCrafter)
 

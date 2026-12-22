@@ -50,11 +50,16 @@ if (( ${#missing[@]} )); then
         stop "Could not install ${missing[*]}. Check apt sources and root/sudo access."
 fi
 
+check_workflow() {
+    # Older Wan-only checkouts can start generation when no override is set.
+    [[ -f $1/run.py && -f $1/download_models.py && -f $1/preprocess/video-core.in && -f $1/preprocess/wan.py ]] ||
+        stop "Missing the reconstruction-first video workflow in $1. Use a compatible checkout."
+}
+
 # A checked-out launcher must run its own revision, not fetch different code from main.
 here=$(dirname "$(realpath "${BASH_SOURCE[0]}")")
 if [[ -e $here/.git && $(basename "${BASH_SOURCE[0]}") == launch.sh ]]; then
-    [[ -f $here/run.py && -f $here/preprocess/wan.py && -f $here/download_models.py ]] ||
-        stop "Incomplete Wan2.2 5B + LoRA checkout at $here."
+    check_workflow "$here"
     exec 9< "$here"
     flock -n 9 || stop "Unable to lock $here. Check for another active launcher."
     exec /usr/bin/python3 "$here/run.py" "$input" --batch --output "$results" "$@"
@@ -88,6 +93,5 @@ if [[ $fresh == false ]]; then
     git -C "$repo" merge --ff-only --no-overwrite-ignore FETCH_HEAD
 fi
 
-[[ -f $repo/preprocess/wan.py && -f $repo/download_models.py ]] ||
-    stop "The managed clone does not contain the Wan2.2 5B + LoRA workflow."
+check_workflow "$repo"
 exec /usr/bin/python3 "$repo/run.py" "$input" --batch --output "$results" "$@"

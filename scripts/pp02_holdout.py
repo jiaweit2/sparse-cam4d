@@ -3,6 +3,8 @@
 Use a fresh scratch directory outside the report directory. Default: geometry
 only, cached weights. --download fetches VGGT first; even with --wan it won't
 request Wan until both geometry gates and the pre-generation support check pass.
+Set SPARSECAM4D_VIRTUAL_SUPERVISION=direct to count source-only support even
+on a rejected rig. This never trains, runs the color pass or reads scoring RGB.
 
 Run from the native environment with SPARSECAM4D_GPU_PROFILE=dual-t4 and
 SPARSECAM4D_CAMERA_PATH=arc150. report.json lists counts in pixels, memory
@@ -31,7 +33,7 @@ from preprocess.photometric import apply_photometric
 from preprocess.runtime import CAPTURE_SIZE, ROOT, preflight_cuda
 from run import decode
 from scripts.pp02_metrics import MIN_CHANGED, SUBJECT, enough_support, review_blockers, score, sheet, support_masks
-from utils.video_options import ENHANCED, appearance_path, geometry_options, gpu_profile
+from utils.video_options import DIRECT, ENHANCED, appearance_path, geometry_options, gpu_profile
 
 
 RIG = (2, 3, 4, 5)
@@ -125,7 +127,7 @@ def _subject_ceiling(frames):
     return support_masks(possible)[0]
 
 
-def project(scene, output, diagnostics, times, read, sources, targets, colors, *, holdout):
+def project(scene, output, diagnostics, times, read, sources, targets, colors, *, holdout, direct=False):
     """Record even rejected views. Native _project_frames stops before writing a failing mask."""
     scene.mkdir()
     diagnostics.update(min_coverage=views.MIN_COVERAGE, views=[], rejected=[])
@@ -150,10 +152,13 @@ def project(scene, output, diagnostics, times, read, sources, targets, colors, *
         samples, matches = [], []
         worst = None
         for target in targets:
-            rgba, guidance, support = views.project_consensus(target, clouds, sources=sources, return_hints=True)
+            projected = views.project_consensus(target, clouds, sources=sources, return_hints=True, return_depth=direct)
+            rgba, guidance, support = projected[:3]
             observed, hints = rgba[..., 3] == 255, guidance[..., 3] == 255
             if (observed & hints).any() or not np.array_equal(support >= 0, hints.ravel()):
                 raise ValueError("Inconsistent native projection support")
+            if direct and not np.array_equal(projected[3] > 0, observed | hints):
+                raise ValueError("Inconsistent direct texture surface")
             coverage = float(observed.mean())
             row = dict(t=t, pose=target["id"], measured=int(observed.sum()), hints=int(hints.sum()),
                        unsupported=int((~(observed | hints)).sum()), coverage=round(coverage, 7))
@@ -161,7 +166,8 @@ def project(scene, output, diagnostics, times, read, sources, targets, colors, *
             if coverage < views.MIN_COVERAGE:
                 diagnostics["rejected"].append([t, target["id"]])
             if holdout:
-                _save_projection(scene, i, target, rgba, guidance, support, stationary)
+                if not direct:
+                    _save_projection(scene, i, target, rgba, guidance, support, stationary)
                 matches.append((support.reshape(observed.shape), observed))
             representative = holdout or target["id"] in (4, 13, 22)
             if representative or worst is None or coverage < worst[0]:
@@ -191,7 +197,7 @@ def project(scene, output, diagnostics, times, read, sources, targets, colors, *
     return diagnostics["passed"]
 
 
-def geometry(work, output, videos, report):
+def geometry(work, output, videos, report, *, direct=False):
     report["stage"] = "four_camera"
     files = extract(videos, work / "calibration", RIG, PREFLIGHT[-1] + 2)
     models = [views.load_vggt(device=f"cuda:{i}") for i in range(2)]
@@ -216,18 +222,34 @@ def geometry(work, output, videos, report):
 
     rig = report["four_camera"]
     rig.update(span_degrees=arc_path(poses, k, 8)[2], cameras=RIG)
-    if not project(work / "rig", output, rig, PREFLIGHT, lambda t: read(files, t), list(anchors.values()),
-                   [c for c in cameras if not c["is_true_image"]], colors, holdout=False):
+    rig_ok = project(work / "rig", output, rig, PREFLIGHT, lambda t: read(files, t), list(anchors.values()),
+                     [c for c in cameras if not c["is_true_image"]], colors, holdout=False)
+    if not rig_ok:
         report["reason"] = "Four-camera production arc below native corroborated coverage"
-        return None
+        if not direct:
+            return None
 
     write_report(output, report)
     report["stage"] = "three_source"
     sources = extract(videos, work / "sources", SOURCES, TIMES.stop + 1)
     diagnostic = report["three_source"] = dict(cameras=SOURCES, sweep=sweep)
-    if not project(work / "holdout", output, diagnostic, TIMES, lambda t: read(sources, t),
-                   [anchors[c] for c in SOURCES], sweep[1:-1], None if colors is None else colors[[0, 2, 3]],
-                   holdout=True):
+    source_ok = project(work / "holdout", output, diagnostic, TIMES, lambda t: read(sources, t),
+                        [anchors[c] for c in SOURCES], sweep[1:-1], None if colors is None else colors[[0, 2, 3]],
+                        holdout=True, direct=direct)
+    if direct:
+        # Neither a projected hint nor a neighboring reprojection of that same
+        # point is an independent prediction. Do not simulate a frozen render.
+        center = [row for row in diagnostic["views"] if row["pose"] == sweep[2]["id"]]
+        counts = {key: sum(row[key] for row in center) for key in ("measured", "hints", "unsupported")}
+        possible = diagnostic["subject_support_upper_bound"]
+        report["direct_support"] = dict(
+            pose=sweep[2]["id"], **counts, hints_rejected_by_coverage=0 if rig_ok and source_ok else counts["hints"],
+            subject_floors_possible=enough_support(possible, possible["by_frame"]))
+        if rig_ok:
+            report["reason"] = ("Three-source holdout below native coverage" if not source_ok else
+                                "Direct support only; no frozen reconstruction or held-out renders")
+        return None
+    if not source_ok:
         report["reason"] = "Three-source holdout below native coverage; four-camera preflight passed"
         return None
     possible = diagnostic["subject_support_upper_bound"]
@@ -334,9 +356,12 @@ def results(scene, targets, report):
 
 
 def evaluate(work, output, report, *, wan, download):
-    if gpu_profile() != "dual-t4" or geometry_options() != dict(
-            trajectory="arc150", virtual_supervision=ENHANCED, vggt_edge=518, projection="auto"):
-        raise ValueError("Use dual-t4, arc150, wan-enhanced and default geometry settings")
+    options = geometry_options()
+    if (gpu_profile() != "dual-t4" or options["trajectory"] != "arc150"
+            or options["vggt_edge"] != 518 or options["projection"] != "auto"):
+        raise ValueError("Use dual-t4, arc150 and default geometry settings")
+    if wan and options["virtual_supervision"] != ENHANCED:
+        raise ValueError("--wan requires SPARSECAM4D_VIRTUAL_SUPERVISION=wan-enhanced")
     preflight_cuda()
     report.update(torch=torch.__version__, cuda=torch.version.cuda, gpu=[torch.cuda.get_device_name(i) for i in range(2)])
     if torch.__version__.split("+")[0] != "2.6.0" or torch.version.cuda != "12.4":
@@ -361,7 +386,7 @@ def evaluate(work, output, report, *, wan, download):
         with stage("download_vggt"):
             download_weights(wan=False, lpips=False)
     with stage("geometry"):
-        setup = geometry(work, output, videos, report)
+        setup = geometry(work, output, videos, report, direct=options["virtual_supervision"] == DIRECT)
     if setup is None or not wan:
         if setup is not None:
             report["reason"] = "Geometry only; Wan and scoring not requested"
@@ -415,7 +440,8 @@ def main():
     parser.add_argument("work", type=Path)
     parser.add_argument("output", type=Path)
     parser.add_argument("--download", action="store_true", help="Fetch missing verified weights per stage")
-    parser.add_argument("--wan", action="store_true", help="Allow up to 21 calls after geometry passes")
+    parser.add_argument("--wan", action="store_true", help="Allow up to 21 calls after geometry passes; "
+                        "requires SPARSECAM4D_VIRTUAL_SUPERVISION=wan-enhanced")
     args = parser.parse_args()
     args.output.mkdir(parents=True)
     report = dict(verdict="NO-GO", stage="setup", four_camera={}, timings={}, calls=[], times=list(TIMES),

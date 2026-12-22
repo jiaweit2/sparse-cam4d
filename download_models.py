@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prefetch SparseCam4D's Wan2.2 5B + four-step LoRA models. Python 3, no GPU or pip required."""
+"""Prefetch VGGT alone or the full SparseCam4D Wan preset. No GPU or pip required."""
 import argparse
 import fcntl
 import hashlib
@@ -20,9 +20,16 @@ WAN_DIR = WEIGHTS / WAN_REPO / WAN_REVISION
 LORA_REPO = "Perflow-Shuai/Wan2.2-5B-NonAR-DMD-4Step-LoRA-r64-iter1600"
 LORA_REVISION = "3e23ff0e949cec32c3dce7213fc55e182c9f142c"
 LORA_DIR = WEIGHTS / LORA_REPO / LORA_REVISION
+WAN_CAPTURE = dict(model=WAN_REPO, revision=WAN_REVISION, lora=LORA_REPO, lora_revision=LORA_REVISION)
 VGGT_REPO = "facebook/VGGT-1B"
 VGGT_REVISION = "860abec7937da0a4c03c41d3c269c366e82abdf9"
 VGGT_DIR = WEIGHTS / VGGT_REPO / VGGT_REVISION
+
+
+def check_wan_capture(capture, *, wan):
+    # Earlier real and consensus captures also pinned these revisions.
+    if (wan or WAN_CAPTURE.keys() & capture.keys()) and not WAN_CAPTURE.items() <= capture.items():
+        raise ValueError("Expected the pinned Wan2.2 TI2V-5B + NonAR DMD LoRA settings in capture.json")
 
 
 class Asset(NamedTuple):
@@ -165,13 +172,16 @@ def download_weights(*, training_only=False, wan=True, lpips=True):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--list", action="store_true", help="Show the cache paths and sizes without downloading")
-    if parser.parse_args().list:
-        for file in ASSETS:
+    parser.add_argument("--vggt-only", action="store_true", help="Only the geometry model for real, consensus or direct runs")
+    args = parser.parse_args()
+    if args.list:
+        assets = list(required_assets(wan=not args.vggt_only, lpips=not args.vggt_only))
+        for file in assets:
             print(f"{file.size:>14,}  {file.path}")
-        print(f"Total: {sum(file.size for file in ASSETS):,} bytes")
+        print(f"Total: {sum(file.size for file in assets):,} bytes")
     else:
         try:
-            download_weights()
+            download_weights(wan=not args.vggt_only, lpips=not args.vggt_only)
         except (OSError, RuntimeError) as error:
             sys.exit(f"SparseCam4D stopped: {error}")
         except KeyboardInterrupt:

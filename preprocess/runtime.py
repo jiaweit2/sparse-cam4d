@@ -161,7 +161,10 @@ def prepare_runtime(training_only=False, *, wan=True, lpips=True):
         command("git", "submodule", "update", "--init", "--checkout", "--", "preprocess/submodules/VGGT")
     lock = ROOT / "preprocess/video.lock"
     install = [UV, "pip", "install", "--python", sys.executable]
-    command(*install, "-r", lock)
+    if wan:
+        command(*install, "-r", lock)
+    else:
+        command(*install, "-r", lock.with_name("video-core.in"), "-c", lock)
     dual = gpu_profile() == "dual-t4"
     if dual:
         # Prefer the CUDA 12.4 wheel libraries over the notebook's host toolkit.
@@ -170,7 +173,8 @@ def prepare_runtime(training_only=False, *, wan=True, lpips=True):
         if os.environ.get("LD_LIBRARY_PATH"):
             libraries.append(os.environ["LD_LIBRARY_PATH"])
         os.environ["LD_LIBRARY_PATH"] = ":".join(libraries)
-        os.environ["DIFFUSERS_ATTN_BACKEND"] = "native"
+        if wan:
+            os.environ["DIFFUSERS_ATTN_BACKEND"] = "native"
     os.environ["HF_ENABLE_PARALLEL_LOADING"] = "0"
     command(sys.executable, "-c", "from preprocess.runtime import preflight_cuda; preflight_cuda()")
     cuda_toolkit()

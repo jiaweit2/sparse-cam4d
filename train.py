@@ -21,7 +21,7 @@ import torch
 from torch import nn
 from utils.dual_training import (DualTraining, ViewResult, check_smoke_gradients, check_smoke_texture, check_smoke_update,
                                  real_view_stats, require_dual_t4, smoke_pair, write_smoke_receipt)
-from utils.video_options import ENHANCED, geometry_options, gpu_profile, training_options
+from utils.video_options import DIRECT, ENHANCED, geometry_options, gpu_profile, training_options
 
 # Reject unsupported hardware before the CLI imports and builds the rasterizer.
 _cli_peer = require_dual_t4() if __name__ == "__main__" and gpu_profile() == "dual-t4" else None
@@ -151,13 +151,22 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     scene_id = None
     peer_device = None
     smoke = False
+    direct = False
+    if dataset.video_recovery:
+        capture = json.loads((Path(dataset.source_path) / "capture.json").read_text())
+        direct = capture.get("virtual_supervision") == DIRECT
+        if direct:
+            geometry_options(capture)
+            if (not dataset.matched_video or dataset.wan_appearance or not dataset.dataloader or not rot_4d
+                    or pipe.convert_SHs_python or pipe.compute_cov3D_python or dataset.scene_scale_ratio != 1
+                    or opt.iterations != checkpoints.MILESTONES[-1]):
+                raise ValueError("Direct texture requires the matched native 4D consensus configuration")
     if gpu_profile() == "dual-t4":
         peer_device = _cli_peer or require_dual_t4()
         if (not dataset.video_recovery or not dataset.matched_video or not dataset.dataloader
                 or not rot_4d or pipe.convert_SHs_python or pipe.compute_cov3D_python
                 or any((opt.lambda_depth, opt.lambda_flow, opt.lambda_motion, opt.lambda_lifespan))):
             raise ValueError("dual-t4 requires the matched video native 4D RGB configuration")
-        capture = json.loads((Path(dataset.source_path) / "capture.json").read_text())
         supervision = geometry_options(capture)["virtual_supervision"]
         smoke = capture.get("smoke") is True
         if smoke:
@@ -642,6 +651,12 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                     save_pose(os.path.join(pose_path, f'pose_{iteration}_final.json'), training_differentiable_cams,
                               os.path.join(dataset.source_path, dataset.transforms_file))
                 state = training_state(scene_id, iteration, training_differentiable_cams, training_dataloader, sampler)
+                if direct and iteration == opt.iterations:
+                    from preprocess.direct import transfer
+
+                    cache.resize(0)
+                    state["direct_texture"] = transfer(training_dataset.viewpoint_stack, training_differentiable_cams,
+                                                       gaussians, pipe, background, differentiable_render_with_hexplane)
                 scene.save(gaussians, iteration, state)
                 del state
 

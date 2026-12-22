@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import numpy as np
 from PIL import Image
 import torch
 from torch.utils.cpp_extension import CUDA_HOME
@@ -16,7 +17,7 @@ from tests import test_recovery
 from utils import checkpoints
 from utils.data_utils import EpochAwareStratifiedSampler
 from utils.dual_training import DualTraining, check_smoke_texture, require_dual_t4
-from utils.video_options import ENHANCED, VIDEO_POLICY, WAN_REFINEMENTS, appearance_path
+from utils.video_options import DIRECT, ENHANCED, VIDEO_POLICY, WAN_REFINEMENTS, appearance_path, direct_path
 
 
 class PairedTrainingTests(unittest.TestCase):
@@ -24,7 +25,7 @@ class PairedTrainingTests(unittest.TestCase):
         self.fixture = test_recovery.RecoveryTests()
         self.addCleanup(self.fixture.doCleanups)
         self.fixture.setUp()
-        self.train, _, self.args = self.fixture.cpu_trainer()
+        self.train, self.renderer, self.args = self.fixture.cpu_trainer()
         self.enterContext(patch.object(self.train, "require_dual_t4", return_value=torch.device("cpu")))
         self.enterContext(patch.object(torch.cuda, "synchronize"))
         self.enterContext(patch.object(torch.cuda, "max_memory_allocated", side_effect=lambda rank: rank + 10))
@@ -79,6 +80,89 @@ class PairedTrainingTests(unittest.TestCase):
         self.assertEqual(caches[False].used, 0)
         for cache in caches.values():
             self.assertEqual(cache.hits["RGB"] + cache.misses["RGB"], args.iterations)
+        self.train.PerceptualLoss.assert_not_called()
+
+    def test_direct_postpass_only_changes_dc_and_replays_the_same_frozen_baseline(self):
+        from utils.sh_utils import C0
+
+        args, root = self.args, self.fixture.root
+        args.consensus_views = args.matched_video = True
+        self.enterContext(patch.object(checkpoints, "MILESTONES", (2, 4, 6)))
+        records = json.loads((root / args.transforms_file).read_text())
+        examples = [r for r in records if not r["is_true_image"]]
+        records = [r for r in records if r["is_true_image"]]
+        for cid in (2, 3):
+            for t, example in enumerate(examples):
+                name = f"preprocess/time_{t:04d}/projected/frame_{cid:05d}.png"
+                records.append(dict(example, id=cid, file_path=name))
+                path = root / name
+                path.parent.mkdir(exist_ok=True)
+                image = Image.new("RGBA", (19, 17))
+                image.paste((30, 40, 50, 255), (0, 0, 7, 17))
+                image.save(path)
+                sidecar = direct_path(path)
+                sidecar.parent.mkdir(exist_ok=True)
+                x = np.indices((17, 19))[1]
+                pixels = np.flatnonzero((x >= 7) & (x < 17)).astype(np.int32)
+                np.savez(sidecar, pixels=pixels, keys=pixels, stationary=np.ones(len(pixels), bool),
+                         rgb=np.full((len(pixels), 3), 110, np.uint8), depth=np.where(x < 17, 2., 0.).astype(np.float32))
+        (root / args.transforms_file).write_text(json.dumps(records))
+        checkpoints.finish_stage(root, checkpoints.PREPARED)
+        self.run_scene()
+        final = self.fixture.model / "chkpnt6.pth"
+        baseline = torch.load(final, weights_only=True)[0]
+        self.capture(DIRECT)
+        checkpoints.finish_stage(root, checkpoints.PREPARED)
+        original = self.train.differentiable_render_with_hexplane
+        renders = []
+        occluded = False
+
+        def render(view, camera, model, pipe, bg, **kwargs):
+            if "batch_idx" in kwargs:
+                return original(view, camera, model, pipe, bg, **kwargs)
+            self.assertFalse(kwargs["apply_distortion"] or kwargs["screen_grad"] or view.is_true_image)
+            torch.testing.assert_close(camera.T, camera.T_origin)
+            torch.testing.assert_close(camera.q, camera.q_origin)
+            renders.append((view.timestamp, torch.is_grad_enabled()))
+
+            def rasterize(shs, means3D, opacities, ts, **inputs):
+                torch.testing.assert_close(shs[:, :1], baseline[2])
+                color = shs[0, 0, :, None, None] * C0 + means3D.mean() + opacities.mean() + ts.mean()
+                rgb = (color - color.detach() + 100 / 255).expand(3, 17, 19)
+                # A nearer surface in one temporal neighbor at one pose must veto both poses.
+                z = 1. if occluded and view.timestamp == 0 and view.camera_id == 3 else 2.
+                alpha = torch.full((1, 17, 19), .96)
+                return rgb, torch.ones(len(ts)), z * alpha, alpha, None, None
+
+            with patch.object(self.renderer, "GaussianRasterizer", return_value=rasterize):
+                return original(view, camera, model, pipe, bg, **kwargs)
+
+        with patch.object(self.train, "differentiable_render_with_hexplane", render):
+            for checkpoint in (None, self.fixture.model / "chkpnt4.pth"):
+                self.run_scene(checkpoint)
+                result = torch.load(final, weights_only=True)[0]
+                info = result[11]["sparsecam4d"]["direct_texture"]
+                self.assertEqual((info["static"], info["moving"], info["changed_dc"]), (2 * 8 * 15, 0, 3))
+                self.assertEqual(info["hints"], 6 * 10 * 17)
+                torch.testing.assert_close(info["baseline_dc"], baseline[2])
+                self.assertTrue((result[2][0] > baseline[2][0]).all())
+                self.assertLessEqual(float((result[2][0] - baseline[2][0]).max() * C0 * 255), 3.0001)
+                torch.testing.assert_close(result[2][1:], baseline[2][1:])
+                torch.testing.assert_close(result[:2] + result[3:11] + result[12:], baseline[:2] + baseline[3:11] + baseline[12:])
+                torch.testing.assert_close(result[11]["state"], baseline[11]["state"])
+                for key in ("poses", "sampling", "torch"):
+                    torch.testing.assert_close(result[11]["sparsecam4d"][key], baseline[11]["sparsecam4d"][key])
+                self.assertNotIn("direct_texture", torch.load(self.fixture.model / "chkpnt4.pth",
+                                                              weights_only=True)[0][11]["sparsecam4d"])
+            occluded = True
+            self.run_scene(self.fixture.model / "chkpnt4.pth")
+            rejected = torch.load(final, weights_only=True)[0]
+            info = rejected[11]["sparsecam4d"]["direct_texture"]
+            self.assertEqual(info["rejected"], info["hints"])
+            self.assertEqual(info["changed_dc"], 0)
+            torch.testing.assert_close(rejected[2], baseline[2], rtol=0, atol=0)
+        self.assertEqual(sum(grad for _, grad in renders), 4)
+        self.assertTrue(all(0 < t < 6 for t, grad in renders if grad))
         self.train.PerceptualLoss.assert_not_called()
 
     def test_matches_serial_poses_field_topology_stats_and_adam_across_resume(self):

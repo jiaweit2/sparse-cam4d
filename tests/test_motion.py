@@ -1,5 +1,6 @@
 """CPU-only tests with known material points at one fixed camera."""
 import unittest
+from unittest.mock import patch
 
 import cv2
 import numpy as np
@@ -39,6 +40,34 @@ class MotionTests(unittest.TestCase):
         moving = score[self.target]
         self.assertGreater((moving > 0).mean(), .45)
         self.assertGreater(moving[moving > 0].std(), .03)
+
+    def test_direct_requires_independent_visible_and_synchronized_render_tracks(self):
+        import torch
+        from preprocess import direct
+
+        hints = self.target
+        pixels = np.flatnonzero(hints).astype(np.int32)
+        depth = np.full(hints.shape, 2, np.float32)
+        evidence = [direct.Evidence(frame, ~hints, hints, pixels, pixels, np.zeros(pixels.shape, bool), depth)
+                    for frame in self.reference]
+
+        def candidates(frames, *, occluded=False):
+            def render(t, *, rgb_only):
+                alpha = torch.full((1, *hints.shape), .94 if occluded and t == 2 else .98)
+                return dict(render=torch.tensor(frames[t]).permute(2, 0, 1) / 255, alpha=alpha, depth=alpha * 2)
+
+            with patch.object(direct, "_evidence", side_effect=lambda t, n: evidence[t]):
+                return direct._candidates(range(3), 1, evidence[1], 3, render)
+
+        good = candidates(self.generated)
+        self.assertGreater(good.valid.mean(), .45)
+        self.assertTrue(good.moving[good.valid].all())
+        self.assertFalse(good.admitted.any())  # Still needs an independent adjacent pose.
+        self.assertFalse(candidates(self.generated, occluded=True).valid.any())
+        self.assertFalse(candidates(np.full_like(self.generated, 255)).valid.any())
+        self.assertLess(candidates(self.clip(self.novel, (-2, -1, 0))).valid.mean(), .01)
+        evidence[0].keys = pixels + hints.size
+        self.assertFalse(candidates(self.generated).valid.any())
 
     def test_velocity_alone_is_not_synchronization(self):
         for times in ((-2, -1, 0), (0, 1, 2), (1, 0, -1), (0, 0, 0), (-1, 0, 2), (0, 0, 1)):

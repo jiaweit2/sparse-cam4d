@@ -497,6 +497,7 @@ def differentiable_render_with_hexplane(
             "visibility_filter" : radii_all > 0 if screen_grad or not rgb_only else None,
             "radii": radii_all,
             "depth": depth,
+            "alpha": alpha,
             "flow": flow,
 
             "distort_dx": distort_dx,

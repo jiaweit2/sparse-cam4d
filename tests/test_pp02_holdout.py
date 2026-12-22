@@ -31,6 +31,16 @@ class HoldoutTests(unittest.TestCase):
         self.enterContext(patch.object(views, "projection_device", return_value=None))
         self.enterContext(patch.object(views, "tqdm", side_effect=lambda iterable, **kw: iterable))
 
+    def mock_runtime(self, mode):
+        self.enterContext(patch.object(trial, "gpu_profile", return_value="dual-t4"))
+        self.enterContext(patch.object(trial, "geometry_options", return_value=dict(
+            trajectory="arc150", virtual_supervision=mode, vggt_edge=518, projection="auto")))
+        self.enterContext(patch.object(trial, "preflight_cuda"))
+        fake = self.enterContext(patch.object(trial, "torch"))
+        fake.__version__, fake.version.cuda = "2.6.0", "12.4"
+        fake.cuda.get_device_name.return_value = "Tesla T4"
+        fake.cuda.max_memory_allocated.return_value = fake.cuda.max_memory_reserved.return_value = 0
+
     def test_no_03_decode_before_scoring_and_original_gauge_for_three_sources(self):
         videos = {c: f"video-{c}" for c in trial.RIG}
         poses, k = rig([0, 25, 82, 122])
@@ -46,7 +56,7 @@ class HoldoutTests(unittest.TestCase):
                 self.assertTrue(all(p.parent.name == "sources" for p in paths))
             return poses, k, None
 
-        def project(scene, output, diagnostics, times, read, sources, targets, color, *, holdout):
+        def project(scene, output, diagnostics, times, read, sources, targets, color, *, holdout, direct=False):
             if holdout:
                 self.assertEqual([c["id"] for c in sources], [0, 18, 27])
                 self.assertEqual([c["id"] for c in targets], [8, 9, 10])
@@ -146,7 +156,7 @@ class HoldoutTests(unittest.TestCase):
         poses, k = rig([0, 25, 82, 122])
         project = trial.project
 
-        def project_holdout(scene, output, diagnostics, times, read, sources, targets, colors, *, holdout):
+        def project_holdout(scene, output, diagnostics, times, read, sources, targets, colors, *, holdout, direct=False):
             return not holdout or project(scene, output, diagnostics, times, lambda t: t, sources, targets,
                                           colors, holdout=True)
 
@@ -166,20 +176,14 @@ class HoldoutTests(unittest.TestCase):
                 keys[roi & ~keep] += keys.size
             return rgba, hints, keys.ravel()
 
-        with (patch.object(trial, "gpu_profile", return_value="dual-t4"),
-              patch.object(trial, "geometry_options", return_value=dict(
-                  trajectory="arc150", virtual_supervision="wan-enhanced", vggt_edge=518, projection="auto")),
-              patch.object(trial, "preflight_cuda"), patch.object(trial, "recordings"),
-              patch.object(trial, "torch") as fake,
+        self.mock_runtime("wan-enhanced")
+        with (patch.object(trial, "recordings"),
               patch.object(trial, "decode", return_value={"fps": "24000/1001", "size": (1920, 1080)}),
               patch.object(views, "load_vggt"), patch.object(views, "_rig_frame", return_value=(poses, k, None)),
               patch.object(trial, "refine_rig", return_value=(poses, k, None, {"photometric": {"accepted": False}})),
               patch.object(trial, "SUBJECT", (4, 4, 60, 28)), patch.object(trial, "project", project_holdout),
               patch.object(trial, "_clouds", side_effect=lambda s, f, d: (f[1], np.zeros(4096, bool))),
               patch.object(views, "project_consensus", projection), patch.object(trial, "sheet")):
-            fake.__version__, fake.version.cuda = "2.6.0", "12.4"
-            fake.cuda.get_device_name.return_value = "Tesla T4"
-            fake.cuda.max_memory_allocated.return_value = fake.cuda.max_memory_reserved.return_value = 0
             for missing in ("temporal", "edge", "frame"):
                 with self.subTest(missing=missing), patch.object(trial, "download_weights") as download:
                     work = self.root / missing
@@ -196,6 +200,47 @@ class HoldoutTests(unittest.TestCase):
                     download.assert_called_once_with(wan=False, lpips=False)
                     self.assertEqual(report["calls"], [])
                     self.assertFalse((work / "truth").exists())
+
+    def test_direct_counts_rejected_holdout_support_without_refinement_or_truth(self):
+        poses, k = rig([0, 25, 82, 122])
+        measured = np.zeros((32, 64, 4), np.uint8)
+        hints = np.zeros_like(measured)
+        measured[:, :8, 3] = hints[:, 32:, 3] = 255
+        depth = (measured[..., 3] | hints[..., 3]).astype(np.float32) / 255
+        keys = np.where(hints[..., 3].ravel(), np.arange(32 * 64), -1).astype(np.int32)
+        project = trial.project
+
+        def reject_rig(scene, output, diagnostics, times, read, sources, targets, colors, *, holdout, direct=False):
+            if not holdout:
+                return False
+            self.assertTrue(direct)
+            self.assertEqual([c["id"] for c in sources], [0, 18, 27])
+            return project(scene, output, diagnostics, times, read, sources, targets, colors, holdout=True, direct=True)
+
+        report = dict(verdict="NO-GO", timings={}, calls=[], four_camera={})
+        self.mock_runtime("direct")
+        with (patch.object(trial, "recordings", return_value={k: k for k in trial.RIG}),
+              patch.object(trial, "download_weights") as download,
+              patch.object(trial, "decode", return_value={"fps": "24000/1001", "size": (1920, 1080)}) as decode,
+              patch.object(views, "load_vggt"), patch.object(views, "_rig_frame", return_value=(poses, k, None)),
+              patch.object(trial, "refine_rig", return_value=(poses, k, None, {"photometric": {"accepted": False}})),
+              patch.object(trial, "project", reject_rig), patch.object(trial, "sheet"),
+              patch.object(trial, "_clouds", return_value=(None, np.ones(keys.size, bool))),
+              patch.object(views, "project_consensus", return_value=(measured, hints, keys, depth))):
+            with self.assertRaisesRegex(ValueError, "wan-enhanced"):
+                trial.evaluate(self.root, self.root, report, wan=True, download=True)
+            trial.evaluate(self.root, self.root, report, wan=False, download=True)
+            download.assert_called_once_with(wan=False, lpips=False)
+            self.assertEqual([(c.args[0], c.args[1]) for c in decode.call_args_list],
+                             [([2, 3, 4, 5], 44), ([2, 4, 5], 55)])
+        self.assertEqual(report["verdict"], "NO-GO")
+        self.assertIn("Four-camera", report["reason"])
+        self.assertEqual(len(report["three_source"]["rejected"]), 27)
+        counts = report["direct_support"]
+        self.assertEqual((counts["pose"], counts["measured"], counts["unsupported"]), (9, 9 * 256, 9 * 768))
+        self.assertEqual(counts["hints"], 9 * 1024)
+        self.assertEqual(counts["hints_rejected_by_coverage"], counts["hints"])
+        self.assertFalse(report["calls"] or (self.root / "holdout/preprocess").exists())
 
     def test_native_wide_sweep_motion_and_adjacent_verification_with_echo_refiner(self):
         poses, k = rig([0, 25, 82, 122])

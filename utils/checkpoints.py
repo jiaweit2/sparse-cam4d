@@ -7,7 +7,7 @@ from pathlib import Path
 import sys
 from tempfile import NamedTemporaryFile
 
-from utils.video_options import ENHANCED, VIDEO_POLICY, WAN_REFINEMENTS, appearance_path
+from utils.video_options import DIRECT, ENHANCED, VIDEO_POLICY, WAN_REFINEMENTS, appearance_path, direct_path
 
 
 MILESTONES = (7_000, 15_000, 30_000)
@@ -54,6 +54,7 @@ def stage_digests(scene, stage):
     capture = scene / "capture.json"
     manifest = json.loads(capture.read_text())
     appearance = manifest.get("wan_refinement") in WAN_REFINEMENTS.values()
+    direct = manifest.get("virtual_supervision") == DIRECT
     paths = [capture]
     if stage != EXTRACTED and manifest.get("video_policy") == VIDEO_POLICY:
         paths.append(scene / CALIBRATION)
@@ -65,11 +66,13 @@ def stage_digests(scene, stage):
             raise ValueError(f"No prepared views in {transforms}")
         for record in records:
             if (not isinstance(record, dict) or not isinstance(record.get("file_path"), str)
-                    or (appearance and record.get("is_true_image") not in (0, 1))):
+                    or ((appearance or direct) and record.get("is_true_image") not in (0, 1))):
                 raise ValueError(f"Invalid prepared view in {transforms}")
             paths.append(scene / record["file_path"])
             if appearance and not record["is_true_image"]:
                 paths.append(appearance_path(scene / record["file_path"]))
+            if direct and not record["is_true_image"]:
+                paths.append(direct_path(scene / record["file_path"]))
     else:
         frames = range(manifest["frames"])
         paths.extend(scene / f"images/cam{i:02d}_{t:04d}.png"
@@ -88,6 +91,8 @@ def stage_digests(scene, stage):
                         if appearance:
                             guidance = folder / "guidance" / name
                             paths.extend([guidance, guidance.with_suffix(".npy")])
+                        if direct:
+                            paths.append(direct_path(folder / "projected" / name))
                         if stage in (TEMPORAL, SPATIAL):
                             paths.append(folder / "temporal" / name)
                         if stage == SPATIAL:
