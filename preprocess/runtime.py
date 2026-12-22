@@ -39,7 +39,7 @@ def command(*args):
     subprocess.run(args, cwd=ROOT, check=True)
 
 
-def ensure_python(check_input):
+def ensure_python(check_input, *, module=None):
     if not check_input and (sys.platform != "linux" or platform.machine() != "x86_64"):
         raise RuntimeError("Training requires x86-64 Ubuntu with NVIDIA CUDA. Use --check-input for CPU only.")
     if check_input:
@@ -77,7 +77,8 @@ def ensure_python(check_input):
         command(UV, "venv", "--python", "3.11.13", ENV)
     command(UV, "pip", "install", "--python", python, *(f"{k}=={v}" for k, v in VIDEO_DEPS.items()))
     os.environ.pop("PYTHONPATH", None)
-    os.execv(python, [str(python), str(ROOT / "run.py"), *sys.argv[1:]])
+    entry = ["-m", module] if module else [str(ROOT / "run.py")]
+    os.execv(python, [str(python), *entry, *sys.argv[1:]])
 
 
 # NVIDIA CUDA 12.4.1 redistributables, verified against redistrib_12.4.1.json.

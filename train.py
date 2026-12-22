@@ -152,8 +152,13 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     peer_device = None
     smoke = False
     direct = False
+    evaluation = None
     if dataset.video_recovery:
         capture = json.loads((Path(dataset.source_path) / "capture.json").read_text())
+        if "evaluation" in capture:
+            from scripts.pp02_real import RealEvaluation
+
+            evaluation = RealEvaluation(capture, dataset, opt, hyper, checkpoint)
         direct = capture.get("virtual_supervision") == DIRECT
         if direct:
             geometry_options(capture)
@@ -293,6 +298,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         if peer_device is not None:
             logger.info("dual-t4: one real anchor on cuda:0, one real or virtual partner on cuda:1; Adam on cuda:0")
             dual = DualTraining(gaussians, training_differentiable_cams, background, peer_device)
+            if evaluation:
+                evaluation.start(dual, views, pipe, differentiable_render_with_hexplane)
             peer_zero = dual.background.new_zeros(())
             peer_cache = DeviceImageCache(peer_device, views, **cache_options)
             views = [v for v in views if v.is_true_image]
@@ -644,7 +651,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 if phase != cache.phase:
                     retire_video_state(gaussians, iteration + 1, opt)
 
-            if dataset.video_recovery and not smoke and iteration in checkpoints.MILESTONES:
+            if dataset.video_recovery and not smoke and not evaluation and iteration in checkpoints.MILESTONES:
                 if dual:
                     dual.synchronize()
                 if iteration == opt.cam_optim_until_iter:
@@ -698,6 +705,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         tb_writer.close()
     if smoke:
         write_smoke_receipt(dataset.model_path, scene_id, dual, smoke_updates, smoke_wan)
+    if evaluation:
+        evaluation.finish(dual)
 
 def prepare_output_and_logger(args):
     if not args.model_path:

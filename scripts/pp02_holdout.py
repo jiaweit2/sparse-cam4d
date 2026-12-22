@@ -39,6 +39,7 @@ from utils.video_options import DIRECT, ENHANCED, appearance_path, geometry_opti
 RIG = (2, 3, 4, 5)
 SOURCES = (2, 4, 5)
 PREFLIGHT = (0, 21, 42)
+CALIBRATION_FRAMES = PREFLIGHT[-1] + 2
 TIMES = range(45, 54)
 GRID = (518, 294)
 DATA = ROOT / "4DGS/pp_02_back_to_mat"
@@ -197,15 +198,21 @@ def project(scene, output, diagnostics, times, read, sources, targets, colors, *
     return diagnostics["passed"]
 
 
-def geometry(work, output, videos, report, *, direct=False):
-    report["stage"] = "four_camera"
-    files = extract(videos, work / "calibration", RIG, PREFLIGHT[-1] + 2)
-    models = [views.load_vggt(device=f"cuda:{i}") for i in range(2)]
-    poses, k, first = views._rig_frame(models[0], tuple(files[c][0] for c in RIG), CAPTURE_SIZE, GRID)
+def calibrate(work, videos, model):
+    """Fit the early four-camera rig; keep the unrefined gauge for subsequent source-only depth."""
+    files = extract(videos, work / "calibration", RIG, CALIBRATION_FRAMES)
+    poses, k, first = views._rig_frame(model, tuple(files[c][0] for c in RIG), CAPTURE_SIZE, GRID)
     # VGGT depth uses the original t=0 scale, even if the fixed rig is refined.
     prior = {c: {"position": pose[:3, 3].copy()} for c, pose in zip(RIG, poses, strict=True)}
     k = np.diag([CAPTURE_SIZE[0] / GRID[0], CAPTURE_SIZE[1] / GRID[1], 1]) @ k
     poses, k, colors, calibration = refine_rig(files, poses, k, CAPTURE_SIZE, subject_arc=True)
+    return files, first, prior, poses, k, colors, calibration
+
+
+def geometry(work, output, videos, report, *, direct=False):
+    report["stage"] = "four_camera"
+    models = [views.load_vggt(device=f"cuda:{i}") for i in range(2)]
+    files, first, prior, poses, k, colors, calibration = calibrate(work, videos, models[0])
     report["calibration"] = calibration
     if not calibration["photometric"]["accepted"]:
         colors = None

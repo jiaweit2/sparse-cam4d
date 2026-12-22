@@ -131,6 +131,8 @@ def resume_scene(output, expected):
     check_capture_size(capture, output)
     if capture.get("smoke"):
         raise ValueError("Smoke outputs cannot be resumed or converted into training; choose a fresh --output")
+    if "evaluation" in capture:
+        raise ValueError("Evaluation outputs cannot be resumed or converted into training; choose a fresh --output")
     policy = geometry_options(capture, preparing=not (output / PREPARED).is_file())
     check_wan_capture(capture, wan=policy["virtual_supervision"] in WAN_REFINEMENTS)
     if any(capture.get(k) != value for k, value in expected.items()):

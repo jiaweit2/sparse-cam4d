@@ -60,6 +60,10 @@ finish. Wan uses one noise generator and separate transformer and VAE devices.
 Keep `preprocess/wan-progress/` inside the scene for verified in-pass recovery.
 `--smoke` requires explicit `wan-enhanced` and a fresh directory; it cannot
 resume into training.
+For a separate [real-only PP02 reconstruction baseline](../README.md#pp02-real-only-reconstruction-baseline),
+`python3 -m scripts.pp02_real` calibrates on early frames only, initializes
+and trains from 02/04/05, then scores fixed camera-03 renders after a bounded
+400 updates. It neither creates virtual targets nor saves a checkpoint.
 The [PP02 camera-03 holdout](../README.md#pp02-camera-03-holdout-no-training)
 counts source-only support in `direct` mode, even on rejected views. No
 camera-03 action frames are used there. Only the optional `--wan` diagnostic

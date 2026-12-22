@@ -170,7 +170,11 @@ unset SPARSECAM4D_VIRTUAL_SUPERVISION
 python3 run.py ~/pp02-02-05 --check-input --frames 17
 ```
 
-This checks decoding and timestamps on CPU. **Optional Wan smoke only:**
+This checks decoding and timestamps on CPU. For a **short real-only training
+and render check**, use the [PP02 reconstruction baseline](#pp02-real-only-reconstruction-baseline)
+below, not `--frames` (which still trains for 30,000 steps).
+
+**Optional Wan smoke only:**
 `--smoke` requires explicit `wan-enhanced`, not `real`, `consensus` or
 `direct`. It is not a prerequisite for training. Expect the current PP02
 rig to stop at the [coverage gate](#pp02-camera-03-holdout-no-training)
@@ -226,6 +230,73 @@ same-time virtual partner. Both views contribute to **one** optimizer on GPU 0;
 only real views supply densification statistics. The batch size and step count
 do not double. Each GPU budgets its own image cache and transient workspace.
 Check the per-device view counts, peak allocations and cache reports in the log.
+
+### PP02 real-only reconstruction baseline
+
+Run [the bounded evaluator](scripts/pp02_real.py) from the checkout on two
+T4s. It reads the bundled videos directly. Use a **new** output directory:
+
+```bash
+SPARSECAM4D_GPU_PROFILE=dual-t4 SPARSECAM4D_VIRTUAL_SUPERVISION=real \
+SPARSECAM4D_CAMERA_PATH=linear SPARSECAM4D_VGGT_EDGE=518 SPARSECAM4D_PROJECTION=auto \
+python3 -m scripts.pp02_real ~/pp02-real-eval
+```
+
+This installs the native core runtime and fetches only VGGT weights. The
+four-camera rig uses frames **0–43** and the same early calibration checks
+as the projection holdout. If the fit is rejected, the original VGGT poses
+remain in use; check `calibration.accepted`, `reason` and `pair_counts` in
+`control.json`. Camera 03 is absent from both the frame-45 initialization
+cloud and all 27 training images (02, 04 and 05 at **45–53**). There is no
+virtual trajectory, generation, appearance transfer or coverage requirement.
+The 20% gate for `direct` and Wan is unchanged.
+
+The native trainer runs **401 real pairs, 400 Adam updates** before any
+densification or pose optimization. It renders the fixed camera-03 pose at
+all nine matching times before and after fitting. This is a short baseline,
+not convergence, a Wan smoke test or a resumable checkpoint.
+
+* `control.json` records the initial point cloud hash, real/virtual view
+  counts, nonzero finite DC gradients before reduction and peak memory per
+  GPU, Adam updates, changed base colors and per-frame opaque pixel counts
+  (alpha at least 0.95, **not** corroboration).
+* `predictions.npz` contains both RGB clips. Only after they are saved does
+  the scorer decode the withheld action. `report.json` compares `initial` and
+  `trained` against uncorrected camera-03 RGB over **all pixels**, moving
+  subject and quiet background, including edge, drift and timing controls.
+  Errors are in RGB byte units, lower is better. `subject.png` shows every
+  action frame. Pose or exposure errors also affect these scores.
+
+To score separately on CPU, copy only `control.json` and `predictions.npz`
+to a fresh directory. From a checkout with the same recordings and core
+dependencies installed, run `python -m scripts.pp02_real --score-only DIRECTORY`.
+This checks the paired fit, frame split, source and prediction hashes before
+reading the withheld frames. It never starts GPU setup or training.
+
+**Measured control (published parent `177da46`, not a GPU run of this
+evaluator):** a standalone run used that revision's native real-only path
+and the split above. Each Tesla T4 contributed a finite, nonzero base-color
+gradient on 401/401 real views, with zero virtual views. Peak PyTorch
+allocations during the short fit were 1.10 and 0.95 GiB, excluding VGGT
+setup. The fit updated 120,000 Gaussians without densification. These are
+not memory estimates for a full training run.
+
+Camera-03 errors over frames 45–53, **initial render → after 400 updates**:
+
+| Region | Pixels | RGB MAE | Edge error | Temporal drift |
+|---|---:|---:|---:|---:|
+| All | 8,294,400 | 138.74 → 35.88 | 4.20 → 4.17 | 8.18 → 17.74 |
+| Moving subject | 306,825 | 91.64 → 35.61 | 8.77 → 8.60 | 36.57 → 38.71 |
+| Quiet background | 6,328,430 | 145.48 → 37.05 | 3.18 → 3.15 | 6.85 → 16.75 |
+
+The dark initialization got brighter, but the dog and mat remained blurred
+and temporal drift **increased**. On the seven interior frames the moving
+subject matched the next truth frame slightly better than the correct one
+(34.40 vs. 34.92 MAE). This does not establish a timing offset. Calibration
+retained the original VGGT poses: cameras 02–03 had only 7 fitting and
+2 validation tracks, below the respective minimums of 24 and 10. This is
+a short reconstruction baseline, not a comparison against Wan or direct
+texture.
 
 ### PP02 camera-03 holdout (no training)
 

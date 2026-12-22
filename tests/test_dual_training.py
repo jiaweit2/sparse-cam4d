@@ -82,6 +82,79 @@ class PairedTrainingTests(unittest.TestCase):
             self.assertEqual(cache.hits["RGB"] + cache.misses["RGB"], args.iterations)
         self.train.PerceptualLoss.assert_not_called()
 
+    def test_pp02_frozen_holdout_tracks_both_real_gradients_and_never_checkpoints(self):
+        from scripts import pp02_holdout as h, pp02_real as real
+
+        args, root = self.args, self.fixture.root
+        args.consensus_views = args.matched_video = True
+        args.train_distortion = False
+        args.Ntime, args.iterations, args.cam_optim_from_iter = len(h.TIMES), real.STEPS, 3000
+        args.densify_until_iter, args.sh_increase_interval = 15000, 1000
+        self.train.torch.cuda.max_memory_allocated.return_value = 10
+        self.train.torch.cuda.max_memory_reserved.return_value = 100
+        self.enterContext(patch.object(h, "CAPTURE_SIZE", (19, 17)))
+        self.enterContext(patch.object(checkpoints, "MILESTONES", (2, 4)))
+        self.enterContext(patch.object(torch.cuda, "get_device_name", return_value="fixture"))
+        self.capture("real")
+        manifest = root / "capture.json"
+        capture = json.loads(manifest.read_text())
+        capture.update(evaluation=real.EVALUATION, sources=h.SOURCES, times=list(h.TIMES), source_sha256={})
+        manifest.write_text(json.dumps(capture))
+        poses = np.tile(np.eye(4), (4, 1, 1))
+        poses[:, 0, 3] = [0, .15, .2, .3]
+        k = np.tile([[14., 0, 9], [0, 14., 8], [0, 0, 1]], (4, 1, 1))
+        (root / checkpoints.CALIBRATION).write_text(json.dumps(dict(poses=poses.tolist(), intrinsics=k.tolist())))
+        path = root / args.transforms_file
+        template = json.loads(path.read_text())[0]
+        (root / "images").mkdir()
+        records = []
+        for j, c in enumerate(h.SOURCES):
+            for i, t in enumerate(h.TIMES):
+                name = f"images/cam{j:02d}_{t:04d}.png"
+                Image.new("RGB", (19, 17), (30, t, c)).save(root / name)
+                records.append(dict(template, file_path=name, time=i / args.Ntime, id=j,
+                                    transform_matrix=poses[h.RIG.index(c)].tolist()))
+        path.write_text(json.dumps(records))
+        checkpoints.finish_stage(root, checkpoints.PREPARED)
+        with self.assertRaisesRegex(ValueError, "fresh"):
+            self.run_scene(self.fixture.model / "invalid.pth")
+        with patch.object(args, "iterations", 30000), self.assertRaisesRegex(ValueError, "bounded"):
+            self.run_scene()
+        original = self.train.differentiable_render_with_hexplane
+        times = []
+        silent_peer = True
+
+        def render(view, camera, model, pipe, bg, **kwargs):
+            if "batch_idx" in kwargs:
+                result = original(view, camera, model, pipe, bg, **kwargs)
+                if silent_peer and kwargs["batch_idx"] == 1:
+                    result["render"] = result["render"] * 0
+                return result
+            self.assertFalse(torch.is_grad_enabled() or kwargs["apply_distortion"] or kwargs["screen_grad"])
+            torch.testing.assert_close(camera.T, torch.tensor([-.15, 0., 0.]))
+            times.append(view.timestamp)
+            return dict(render=torch.full((3, 17, 19), .1 if not model.optimizer.state else .8),
+                        alpha=torch.ones(1, 17, 19))
+
+        with patch.object(self.train, "differentiable_render_with_hexplane", render):
+            with self.assertRaisesRegex(FloatingPointError, "device 1"):
+                self.run_scene()
+            self.assertFalse((self.fixture.model / "control.json").exists())
+            silent_peer = False
+            times.clear()
+            self.run_scene()
+        self.assertEqual(times, [i / 9 / .1 for i in range(9)] * 2)
+        receipt = json.loads((self.fixture.model / "control.json").read_text())
+        self.assertEqual((receipt["real"], receipt["virtual"], receipt["nonzero_pairs"]),
+                         ([401, 401], [0, 0], [401, 401]))
+        self.assertEqual(receipt["updates"], 400)
+        self.assertGreater(receipt["changed_dc"], 0)
+        self.assertEqual(receipt["opaque_pixels_by_frame"]["trained"], [19 * 17] * 9)
+        with np.load(self.fixture.model / "predictions.npz") as data:
+            self.assertTrue((data["initial"] == 26).all() and (data["trained"] == 204).all())
+        self.assertFalse(list(self.fixture.model.glob("*.pth")))
+        self.train.PerceptualLoss.assert_not_called()
+
     def test_direct_postpass_only_changes_dc_and_replays_the_same_frozen_baseline(self):
         from utils.sh_utils import C0
 

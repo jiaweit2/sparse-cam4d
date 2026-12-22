@@ -1,19 +1,26 @@
 from contextlib import nullcontext
 import json
+import os
 from pathlib import Path
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import Mock, patch
 
 import numpy as np
+from omegaconf import OmegaConf
 from PIL import Image
 import torch
 
+import run
 from preprocess import views
 from preprocess.motion import motion_confidence
+from preprocess.utils.sfm_utils import load_ply
 from scripts import pp02_holdout as trial
 from scripts import pp02_metrics as metrics
+from scripts import pp02_real as real
 from tests.test_arc import rig
+from utils import checkpoints
 
 
 SIZE = (64, 32)
@@ -88,6 +95,105 @@ class HoldoutTests(unittest.TestCase):
         np.testing.assert_array_equal(sweep[2]["transform_matrix"], refined[1])
         self.assertEqual(sweep[2]["fx"], k[1, 0, 0])
         np.testing.assert_array_equal(gains, colors[[0, 2]])
+
+    @patch.dict(os.environ, SPARSECAM4D_GPU_PROFILE="dual-t4")
+    def test_real_scene_initializes_and_trains_only_on_action_sources_without_projection(self):
+        root = self.root.resolve()
+        videos = {c: root / f"camera{c}" for c in trial.RIG}
+        for c, path in videos.items():
+            path.write_bytes(bytes([c]))
+        poses, k = rig([0, 25, 82, 122])
+        fitted = poses.copy()
+        fitted[2, 1, 3] += .01
+        calibration = dict(accepted=True, reason="test fit", poses=fitted.tolist(), intrinsics=k.tolist())
+
+        def decode(paths, stop, folder):
+            for i, path in enumerate(paths):
+                for t in ([0] if stop == 44 else trial.TIMES):
+                    Image.new("RGB", SIZE, (path.read_bytes()[0], t, 12)).save(folder / f"cam{i:02d}_{t:04d}.png")
+            return {"fps": "24000/1001", "size": (1920, 1080)}
+
+        def predict(model, rgb):
+            ids = [trial.RIG.index(c) for c in rgb[:, 0, 0, 0]]
+            self.assertEqual(ids, [0, 1, 2, 3] if rgb[0, 0, 0, 1] == 0 else [0, 2, 3])
+            depth = np.full(rgb.shape[:3], 2., dtype=np.float32)
+            return poses[ids], k[ids], depth, np.ones_like(depth)
+
+        scene = root / "real"
+        with (patch.object(real.runtime, "preflight_cuda"), patch.object(real.runtime, "CAPTURE_SIZE", SIZE),
+              patch.object(trial, "recordings", return_value=videos), patch.object(trial, "GRID", SIZE),
+              patch.object(trial, "decode", side_effect=decode) as decoder, patch.object(views, "load_vggt"),
+              patch.object(views, "predict_geometry", side_effect=predict) as vggt,
+              patch.object(trial, "refine_rig", return_value=(fitted, k, None, calibration)),
+              patch.object(views, "project_consensus", side_effect=AssertionError("virtual projection"))):
+            real.prepare(scene)
+            with self.assertRaisesRegex(ValueError, "Evaluation outputs"):
+                run.resume_scene(scene, {})
+        self.assertEqual(vggt.call_count, 2)
+        self.assertEqual([(c.args[0], c.args[1]) for c in decoder.call_args_list],
+                         [(list(videos.values()), 44), ([videos[c] for c in (2, 4, 5)], 54)])
+        cfg = OmegaConf.load(scene / "train.yaml")
+        self.assertLess(cfg.OptimizationParams.iterations, cfg.OptimizationParams.cam_optim_from_iter)
+        self.assertFalse(cfg.ModelParams.wan_appearance or cfg.ModelHiddenParams.train_distortion)
+        self.assertEqual((scene / checkpoints.PREPARED).read_text().strip(),
+                         checkpoints.stage_digest(scene, checkpoints.PREPARED))
+        records = json.loads((scene / views.TRANSFORMS_FILE).read_text())
+        self.assertEqual(len(records), 27)
+        for record in records:
+            cid = record["id"]
+            self.assertTrue(record["is_true_image"])
+            np.testing.assert_array_equal(record["transform_matrix"], fitted[[0, 2, 3][cid]])
+            with Image.open(scene / record["file_path"]) as image:
+                self.assertEqual(image.getpixel((0, 0)), (trial.SOURCES[cid], 45 + round(record["time"] * 9), 12))
+        colors = load_ply(scene / views.CLOUD_FILE)[1]
+        self.assertEqual(set(colors[:, 0]), {2, 4, 5})
+        self.assertEqual(set(colors[:, 1]), {45})
+
+    def test_real_score_freezes_both_predictions_before_reading_camera_03(self):
+        videos = {c: self.root / f"camera{c}" for c in trial.RIG}
+        for c, path in videos.items():
+            path.write_bytes(bytes([c]))
+        truth = np.full((9, *SIZE[::-1], 3), 50, np.uint8)
+        truth[1::2, :, 40:] = 100
+        predictions = self.root / "predictions.npz"
+        np.savez(predictions, initial=truth + 10, trained=truth)
+        receipt = dict(stage="complete", evaluation=real.EVALUATION, gpu=["Tesla T4", "Tesla T4"],
+                       times=list(trial.TIMES), sources=trial.SOURCES,
+                       calibration=dict(accepted=False, reason="insufficient tracks", fit_frames=[0, 21],
+                                        validation_frames=[43]),
+                       real=[401, 401], virtual=[0, 0], nonzero_pairs=[401, 401], updates=400, changed_dc=3,
+                       points=10, peak_bytes=[10, 11],
+                       source_sha256={str(c): checkpoints.sha256(videos[c]) for c in trial.SOURCES},
+                       predictions_sha256=checkpoints.sha256(predictions))
+
+        def decode(paths, stop, folder):
+            self.assertEqual((paths, stop), ([videos[3]], 54))
+            for t, frame in zip(trial.TIMES, truth, strict=True):
+                Image.fromarray(frame).save(folder / f"cam00_{t:04d}.png")
+            return {"fps": "24000/1001", "size": (1920, 1080)}
+
+        with (patch.object(trial, "recordings", return_value=videos),
+              patch.object(trial, "decode", side_effect=decode) as decoder,
+              patch.object(sys, "argv", ["pp02_real", "--score-only", str(self.root)]),
+              patch.object(real.runtime, "ensure_python", side_effect=AssertionError("GPU setup"))):
+            for invalid in (dict(nonzero_pairs=[401, 0]), dict(updates=0), dict(changed_dc=31),
+                            dict(gpu=["Tesla T4"]), dict(evaluation="other"),
+                            dict(calibration=dict(fit_frames=[0], validation_frames=[0])),
+                            dict(calibration=dict(fit_frames=[0], validation_frames=[45]))):
+                (self.root / "control.json").write_text(json.dumps({**receipt, **invalid}))
+                with self.assertRaises(ValueError):
+                    real.main()
+            decoder.assert_not_called()
+            (self.root / "control.json").write_text(json.dumps(receipt))
+            real.main()
+            predictions.write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "mismatched"):
+                real.score(self.root)
+            decoder.assert_called_once()
+        scores = json.loads((self.root / "report.json").read_text())["scores"]
+        self.assertEqual(scores["all"]["pixels"], 9 * 64 * 32)
+        for name in ("all", "quiet_background", "subject_motion"):
+            self.assertEqual((scores[name]["initial"]["rgb"], scores[name]["trained"]["rgb"]), (10, 0))
 
     def test_projection_matches_native_and_zero_coverage_still_emits_diagnostics(self):
         poses = np.tile(np.eye(4), (3, 1, 1))
