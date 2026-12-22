@@ -50,7 +50,7 @@ def stage_digest(scene, stage):
 
 
 def stage_digests(scene, stage):
-    """Return the current and any legacy scene ID in a single pass over the files."""
+    """Return the current ID and legacy verifier names keyed by ID in one pass."""
     capture = scene / "capture.json"
     manifest = json.loads(capture.read_text())
     appearance = manifest.get("wan_refinement") in WAN_REFINEMENTS.values()
@@ -99,11 +99,13 @@ def stage_digests(scene, stage):
         if path.resolve() != path or not path.is_relative_to(scene) or not path.is_file() or not path.stat().st_size:
             raise ValueError(f"Missing or unsafe prepared scene file: {path}")
         digest.update(bytes.fromhex(sha256(path)))
-    legacy = None
+    legacy = {}
     if stage == PREPARED and manifest.get("virtual_supervision") == ENHANCED:
-        # Motion verification runs after both Wan passes, not during generation.
-        legacy = digest.hexdigest()
+        # Only the verifier changed; the saved Wan passes are still reusable.
+        legacy[digest.hexdigest()] = "original"
         digest.update(b"wan-enhanced:masked-motion-v1")
+        legacy[digest.hexdigest()] = "motion-only"
+        digest.update(b":temporal-hint-agreement-v1")
     return digest.hexdigest(), legacy
 
 

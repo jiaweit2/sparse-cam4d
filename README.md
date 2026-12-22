@@ -328,12 +328,14 @@ pass reuses the temporal outputs; an interrupted verification needs neither
 generation pass again. Training-only resumes need no Wan or VGGT weights,
 but appearance supervision still needs AlexNet.
 
-For `wan-enhanced`, `prepared.sha256` distinguishes motion checks that mask
-generated holes from older checks, even when the resulting masks are identical.
-With no `model/` directory, `--resume` rechecks old masks from the verified
-spatial stage without rerunning either Wan pass. Keep `spatial.sha256` and its
-inputs. With an existing `model/`, the launcher warns and retains the original
-masks and checkpoint identity. Use a fresh output to apply the fix to such runs.
+For `wan-enhanced`, `prepared.sha256` distinguishes the combined verifier from
+both original and motion-only masks, even when the PNGs are identical. Neither
+older verifier compared temporal RGB directly to the camera hint; the original
+also let generated holes affect motion scores. With no `model/` directory,
+`--resume` rechecks either older version from the verified spatial stage
+without rerunning Wan. Keep `spatial.sha256` and its inputs, including `temporal/`.
+With an existing `model/`, the launcher warns and retains the saved masks and
+checkpoint identity. Use a fresh output to apply both checks to such runs.
 
 For **dual-T4 Enhanced production** keep `preprocess/wan-progress/` with the
 scene. Within an interrupted generation pass, verified camera/window jobs
@@ -508,9 +510,16 @@ The two enhanced prompts are encoded together once per scene:
 * **Temporal:** “Continuous real footage from a fixed camera. Preserve the subject's motion and timing, identity, clothing and background. Natural, stable fine detail.”
 * **Spatial:** “A smooth camera sweep around a scene frozen at a single instant. Only the viewpoint changes. The subject's pose, expression, clothing and lighting stay fixed. Natural fine detail and parallax.”
 
-Only a clean single-source hint can qualify generated detail. Both neighboring
-timestamps and an adjacent virtual camera must support it. Static candidates
-use the stationarity checks below. For moving surfaces the verifier instead
+Only a clean single-source hint can qualify generated detail. Before admitting
+static or moving texture, the Enhanced verifier also compares the saved temporal
+RGB **directly** to that same-time camera hint. The largest channel error must
+be below 32 and its RMS over hints in the local 5×5 patch below 24. A spatial
+proposal halfway between conflicting references cannot bypass this check.
+The veto affects only the final `appearance/` masks, not the saved proposals.
+
+Both neighboring timestamps and an adjacent virtual camera must support the
+generated detail. Static candidates use the stationarity checks below.
+For moving surfaces the verifier instead
 checks optical flow against the real-derived image sequence and the final
 generated sequence. Before estimating motion or comparing patches, it masks
 unsupported pixels in both sequences so generated content in holes cannot

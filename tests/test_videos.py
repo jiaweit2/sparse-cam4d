@@ -584,41 +584,53 @@ class VideoTests(unittest.TestCase):
             runtime.assert_called_with(training_only=True, wan=False, lpips=True)
             train.assert_called_with(self.scene, "train", None)
 
-            # Even byte-identical masks must distinguish the original verifier from the corrected one.
+            # Both prior verifiers can produce byte-identical masks.
             prepared = self.scene / run.PREPARED
-            current, legacy = stage_digests(self.scene, run.PREPARED)
+            current, previous = stage_digests(self.scene, run.PREPARED)
             self.assertEqual(prepared.read_text().strip(), current)
-            self.assertNotEqual(current, legacy)
-            prepared.write_text(legacy + "\n")
-            corrupt(folder / "appearance/frame_00001.png")
-            corrupt(folder / "spatial/frame_00001.png")
-            run.main()
-            runtime.assert_called_with(training_only=False, wan=False, lpips=True)
-            train.assert_called_with(self.scene, "refine", None)
-            self.assertEqual(prepared.read_text().strip(), legacy)
-            with patch.object(views, "verify_appearance", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt):
+            self.assertCountEqual(previous.values(), ["original", "motion-only"])
+            for legacy, verifier in previous.items():
+                prepared.write_text(legacy + "\n")
+                corrupt(temporal)
+                temporal.rename(temporal.with_suffix(".old"))
+                with self.assertRaisesRegex(ValueError, "Missing or unsafe.*temporal"):
+                    run.resume_scene(self.scene, {})
+                temporal.with_suffix(".old").rename(temporal)
+                corrupt(folder / "appearance/frame_00001.png")
+                corrupt(folder / "spatial/frame_00001.png")
+                with patch.object(sys, "stdout", StringIO()) as log:
+                    run.main()
+                    self.assertIn(f"rechecking legacy Wan appearance masks ({verifier})", log.getvalue())
+                runtime.assert_called_with(training_only=False, wan=False, lpips=True)
+                train.assert_called_with(self.scene, "refine", None)
+                self.assertEqual(prepared.read_text().strip(), legacy)
+                with (patch.object(views, "verify_appearance", side_effect=KeyboardInterrupt),
+                      self.assertRaises(KeyboardInterrupt)):
+                    stage("refine")
+                self.assertFalse(prepared.exists())
+                self.assertEqual(run.resume_scene(self.scene, {}), ("refine", None))
                 stage("refine")
-            self.assertFalse(prepared.exists())
-            self.assertEqual(run.resume_scene(self.scene, {}), ("refine", None))
-            stage("refine")
-            factory.assert_not_called()
-            self.assertEqual(prepared.read_text().strip(), current)
+                factory.assert_not_called()
+                self.assertEqual(prepared.read_text().strip(), current)
 
-            prepared.write_text(legacy + "\n")
             model = self.scene / "model"
             model.mkdir()
             checkpoint = model / "chkpnt7000.pth"
             checkpoint.write_bytes(b"legacy")
-            checkpoint.with_suffix(".sha256").write_text(f"{legacy} 7000 {run.sha256(checkpoint)}\n")
-            with patch.object(sys, "stderr", StringIO()) as log:
-                self.assertEqual(run.resume_scene(self.scene, {}), ("train", checkpoint))
-                self.assertIn("retaining legacy Wan motion masks", log.getvalue())
-            with self.assertRaisesRegex(ValueError, "existing model"):
-                stage("refine")
-            self.assertEqual(prepared.read_text().strip(), legacy)
-            prepared.write_text(current + "\n")
-            with self.assertRaisesRegex(ValueError, "No valid recovery checkpoint"):
-                run.resume_scene(self.scene, {})
+            for legacy, verifier in previous.items():
+                prepared.write_text(legacy + "\n")
+                checkpoint.with_suffix(".sha256").write_text(f"{legacy} 7000 {run.sha256(checkpoint)}\n")
+                with patch.object(sys, "stderr", StringIO()) as log:
+                    self.assertEqual(run.resume_scene(self.scene, {}), ("train", checkpoint))
+                    self.assertIn(f"retaining legacy Wan appearance masks ({verifier})", log.getvalue())
+                    self.assertIn("temporal-to-camera check", log.getvalue())
+                    self.assertEqual("generated-hole masking" in log.getvalue(), verifier == "original")
+                with self.assertRaisesRegex(ValueError, "existing model"):
+                    stage("refine")
+                self.assertEqual(prepared.read_text().strip(), legacy)
+                prepared.write_text(current + "\n")
+                with self.assertRaisesRegex(ValueError, "No valid recovery checkpoint"):
+                    run.resume_scene(self.scene, {})
 
     def test_720p_wrapper_to_native_trainer(self):
         self.check_720p_scene(518)
@@ -1495,6 +1507,24 @@ class ProjectionTests(unittest.TestCase):
             self.assertTrue(grad[:, static].any() and grad[:, moving].any())
             self.assertFalse(grad[:, ~(static | moving)].any())
             self.assertGreater(grad[:, static].abs().mean(), grad[:, moving].abs().mean())
+            # Keep the spatial detail and its motion intact but make the temporal
+            # reference disagree with one previously admitted moving hint.
+            y, x = np.argwhere(moving[20:65, :65] & (source[20:65, :65, 0] <= 223))[0]
+            y += 20
+            temporal = path.parent.parent / "temporal" / path.name
+            with Image.open(temporal) as image:
+                rgba = np.array(image)
+            rgba[y, x, 0] = int(source[y, x, 0]) + 32
+            Image.fromarray(rgba).save(temporal)
+            views.spatial_views(predict, scene, cameras, files, 3)
+            with Image.open(path.parent.parent / "spatial" / path.name) as image:
+                self.assertGreater(image.getpixel((int(x), int(y))), 0)
+            views.verify_appearance(scene, targets, 3, enhanced=True)
+            checked, _, revised = dataset[0]
+            torch.testing.assert_close(checked, target, rtol=0, atol=0)
+            self.assertFalse(revised[1:, y, x].any())
+            self.assertTrue(revised[2, 20:65, :65].any())
+            torch.testing.assert_close(revised[1], masks[1], rtol=0, atol=0)
             # Freeze the moving strip in the two neighboring outputs without
             # touching either source geometry or the center-frame proposal.
             with Image.open(path) as image:

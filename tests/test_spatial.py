@@ -199,6 +199,35 @@ class SpatialTests(unittest.TestCase):
                         if case == "channel":
                             self.assertGreater(image.getpixel((13, 5))[0], 0)
 
+    def test_enhanced_verification_requires_aligned_saved_temporal_observations(self):
+        from PIL import Image
+        from preprocess import views
+
+        with TemporaryDirectory() as tmp:
+            scene = Path(tmp)
+            folder = scene / "preprocess/time_0001"
+            cam = dict(width=5, height=5, file_path="diffusion/view.png")
+            for subdir in ("temporal", "guidance", "diffusion", "spatial"):
+                (folder / subdir).mkdir(parents=True)
+            measured = np.zeros((5, 5, 4), np.uint8)
+            measured[:, 0] = (23, 23, 23, 255)
+            Image.fromarray(measured).save(folder / cam["file_path"])
+            hints = np.zeros_like(measured)
+            hints[:, 1:] = (100, 100, 100, 255)
+            Image.fromarray(hints).save(folder / "guidance/view.png")
+            np.save(folder / "guidance/view.npy", np.array([[12], [37], [1]], np.int32))
+            Image.new("L", (5, 5), 255).save(folder / "spatial/view.png")
+            path = folder / "temporal/view.png"
+            with self.assertRaisesRegex(FileNotFoundError, "temporal/view.png"):
+                views._texture_candidates(scene, 1, cam, 3, enhanced=True)
+            wrong_mask, wrong_rgb = measured.copy(), measured.copy()
+            wrong_mask[0, 0, 3] = 0
+            wrong_rgb[0, 0, 0] = 42
+            for frame in (measured[:-1], wrong_mask, wrong_rgb):
+                Image.fromarray(frame).save(path)
+                with self.assertRaisesRegex(ValueError, "temporal/view.png"):
+                    views._texture_candidates(scene, 1, cam, 3, enhanced=True)
+
     def test_enhanced_refiner_encodes_once_and_switches_prompts_on_the_same_transformer(self):
         import torch
         from preprocess import wan

@@ -146,15 +146,19 @@ def resume_scene(output, expected):
             raise ValueError(f"Missing prepared scene record in {output}; will not overwrite training data")
         digest, legacy = stage_digests(output, marker)
         saved = (output / marker).read_text().strip()
-        if saved == legacy:
+        if saved in legacy:
+            masks = f"legacy Wan appearance masks ({legacy[saved]})"
             if not model.exists():
                 if not (output / SPATIAL).is_file():
-                    raise ValueError(f"Cannot recheck legacy Wan motion masks without {output / SPATIAL}; "
+                    raise ValueError(f"Cannot recheck {masks} without {output / SPATIAL}; "
                                      "keep the scene and use a fresh --output path")
-                print(f"{output}: rechecking legacy Wan motion masks from the spatial stage", flush=True)
+                print(f"{output}: rechecking {masks} from the spatial stage", flush=True)
                 continue
-            print(f"{output}: retaining legacy Wan motion masks for the existing model; generated holes "
-                  "could affect motion scores. Use a fresh --output for corrected masks.", file=sys.stderr)
+            missing = "the direct temporal-to-camera check"
+            if legacy[saved] == "original":
+                missing += " and generated-hole masking in motion scores"
+            print(f"{output}: retaining {masks} for the existing model. These masks lack {missing}. "
+                  "Use a fresh --output for corrected masks.", file=sys.stderr)
             digest = saved
         elif saved != digest:
             raise ValueError(f"Changed or corrupt scene files in {output} ({marker}); use a fresh --output path")
