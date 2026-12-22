@@ -775,6 +775,14 @@ def _texture_candidates(scene, t, cam, frames, enhanced):
                 colors = rgb
                 reference = anchor
                 if enhanced:
+                    from .spatial import agreement_margin
+
+                    # A spatial midpoint can match both references even when
+                    # they disagree. Veto it for both static and moving masks.
+                    temporal, mask = _read_rgba(folder / "temporal" / name, cam)
+                    if not np.array_equal(mask, observed) or (supported & observed).any():
+                        raise ValueError(f"Inconsistent temporal and guidance masks: {folder / name}")
+                    confidence *= agreement_margin(temporal, hint, supported).ravel()[pixels] > 0
                     locations, sources = pixels, keys
                     difference = np.abs(rgb - anchor).max(axis=1)
                     confidence *= np.maximum(0, 1 - difference / (COLOR_TOLERANCE + 1))

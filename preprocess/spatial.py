@@ -53,6 +53,18 @@ def _patch_sum(values):
     return cv2.boxFilter(values, cv2.CV_32F, (5, 5), normalize=False, borderType=cv2.BORDER_CONSTANT)
 
 
+def agreement_margin(rgb, reference, hints, *, temporal=None):
+    """Positive only when both the pixel and the surrounding hint patch agree."""
+    error = cv2.absdiff(rgb, reference)
+    if temporal is not None:
+        np.maximum(error, cv2.absdiff(rgb, temporal), out=error)
+    error = error.max(axis=2).astype(np.float32)
+    count = np.maximum(_patch_sum(hints.astype(np.float32)), 1)
+    rms = np.sqrt(_patch_sum(error * error * hints) / count)
+    # Allow more variation in sharp detail than in the patch as a whole.
+    return 1 - np.maximum(error / 32, rms / 24)
+
+
 def select_candidate(temporal, rgb, observed, hints, candidates):
     """Keep the best supported detail, without averaging incompatible edges or promoting holes."""
     if (observed.ndim != 2 or observed.dtype != bool or hints.shape != observed.shape or hints.dtype != bool
@@ -65,15 +77,8 @@ def select_candidate(temporal, rgb, observed, hints, candidates):
     if not hints.any():
         return selected, best
 
-    count = np.maximum(_patch_sum(hints.astype(np.float32)), 1)
     for candidate in candidates:
-        # Neither reference can excuse a conflict with the other. Local RMS
-        # catches displaced edges even where a single pixel happens to match.
-        error = np.maximum(cv2.absdiff(candidate, rgb), cv2.absdiff(candidate, temporal))
-        error = error.max(axis=2).astype(np.float32)
-        rms = np.sqrt(_patch_sum(error * error * hints) / count)
-        # Allow more variation in sharp detail than in the patch as a whole.
-        score = 1 - np.maximum(error / 32, rms / 24)
+        score = agreement_margin(candidate, rgb, hints, temporal=temporal)
         keep = hints & (score > best)
         selected[keep] = candidate[keep]
         best[keep] = score[keep]

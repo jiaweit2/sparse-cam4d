@@ -145,6 +145,60 @@ class SpatialTests(unittest.TestCase):
         self.assertFalse(selected[:, 5:8].any())
         self.assertTrue((score[:, -1] > 0).all())
 
+    def test_final_appearance_rejects_midpoints_between_conflicting_references(self):
+        from PIL import Image
+        from preprocess import views
+        from utils.video_options import appearance_path
+
+        targets = [dict(width=20, height=10, file_path=f"diffusion/frame_{i:05d}.png") for i in (1, 2)]
+        observed = np.zeros((10, 20), bool)
+        observed[:, :5] = True
+        hints = ~observed
+        hints[:, -1] = False
+        seed = np.full((10, 20, 3), 100, np.uint8)
+        seed[observed] = 23
+        seed[~(observed | hints)] = 127
+        pixels = np.flatnonzero(hints).astype(np.int32)
+        links = np.stack((pixels, pixels + hints.size, np.ones_like(pixels)))
+
+        for case, value, detail in (("midpoint", 142, 121), ("patch", 128, 114),
+                                    ("channel", 116, 108), ("valid", 116, 108)):
+            with self.subTest(case=case), TemporaryDirectory() as tmp:
+                scene = Path(tmp)
+                temporal = np.full_like(seed, value)
+                temporal[observed] = 23
+                candidate = np.full_like(seed, detail)
+                if case == "patch":
+                    # The center agrees exactly, but the other 24 hint pixels disagree.
+                    temporal[5, 12] = 100
+                    candidate[5, 12] = 104
+                if case == "channel":
+                    temporal[5, 12, 0] = 132
+                    candidate[5, 12, 0] = 116
+                selected, score = select_candidate(temporal, seed, observed, hints, (candidate,))
+                self.assertTrue((score[hints] > 0).all())
+                np.testing.assert_array_equal(selected[observed], seed[observed])
+                for t in range(3):
+                    folder = scene / f"preprocess/time_{t:04d}"
+                    for subdir in ("temporal", "diffusion", "guidance", "spatial"):
+                        (folder / subdir).mkdir(parents=True)
+                    for cam in targets:
+                        name = Path(cam["file_path"]).name
+                        for subdir, rgb, mask in (("temporal", temporal, observed), ("diffusion", selected, observed),
+                                                  ("guidance", seed, hints)):
+                            Image.fromarray(np.dstack((rgb, mask.astype(np.uint8) * 255))).save(folder / subdir / name)
+                        np.save((folder / "guidance" / name).with_suffix(".npy"), links)
+                        Image.fromarray(np.rint(score * 255).astype(np.uint8)).save(folder / "spatial" / name)
+                views.verify_appearance(scene, targets, 3, enhanced=True)
+                for cam in targets:
+                    path = scene / "preprocess/time_0001" / cam["file_path"]
+                    with Image.open(appearance_path(path)) as image:
+                        self.assertEqual(image.mode, "LA")
+                        self.assertEqual(image.getpixel((12, 5)), (116 if case == "valid" else 0, 0))
+                        self.assertFalse(np.asarray(image)[~hints].any())
+                        if case == "channel":
+                            self.assertGreater(image.getpixel((13, 5))[0], 0)
+
     def test_enhanced_refiner_encodes_once_and_switches_prompts_on_the_same_transformer(self):
         import torch
         from preprocess import wan
