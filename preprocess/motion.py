@@ -114,8 +114,11 @@ def motion_confidence(reference, supported, generated, source_ids):
         return score
 
     if not supported.all():
+        # DIS and patch comparisons use context beyond the scored pixels.
+        holes = ~supported
         reference = reference.copy()
-        reference[~supported] = 128
+        generated = generated.copy()
+        reference[holes] = generated[holes] = 128
     real = [cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY) for frame in reference]
     synthetic = [cv2.cvtColor(frame, cv2.COLOR_RGB2GRAY) for frame in generated]
 

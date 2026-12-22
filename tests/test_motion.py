@@ -99,6 +99,23 @@ class MotionTests(unittest.TestCase):
         np.testing.assert_allclose(motion_confidence(self.reference, supported, self.generated, self.ids),
                                    score, atol=1e-4)
 
+    def test_generated_holes_cannot_influence_supported_tracks(self):
+        supported = np.random.default_rng(53).random(self.supported.shape) > .05
+        ids = np.where(supported, self.ids, -1)
+        neutral = self.generated.copy()
+        neutral[~supported] = 128
+        expected = motion_confidence(self.reference, supported, neutral, ids)
+        self.assertGreater((expected[self.target] > 0).mean(), .15)
+        noise = np.random.default_rng(872).integers(0, 256, self.generated.shape, dtype=np.uint8)
+        for t in (0, 1, 2):
+            with self.subTest(frame=t):
+                changed = neutral.copy()
+                changed[t, ~supported[t]] = noise[t, ~supported[t]]
+                changed.flags.writeable = False
+                actual = motion_confidence(self.reference, supported, changed, ids)
+                np.testing.assert_array_equal(actual > 0, expected > 0)
+                np.testing.assert_allclose(actual, expected, atol=1e-6, rtol=0)
+
     def test_tracks_leaving_the_image(self):
         score = motion_confidence(self.reference[:, :, :100], self.supported[:, :, :100],
                                   self.generated[:, :, :100], self.ids[:, :, :100])

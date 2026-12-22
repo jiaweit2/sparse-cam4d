@@ -505,8 +505,10 @@ Only a clean single-source hint can qualify generated detail. Both neighboring
 timestamps and an adjacent virtual camera must support it. Static candidates
 use the stationarity checks below. For moving surfaces the verifier instead
 checks optical flow against the real-derived image sequence and the final
-generated sequence. It needs textured support, at least 32 pixels on each
-image axis, and visible movement in both directions from the center frame.
+generated sequence. Before estimating motion or comparing patches, it masks
+unsupported pixels in both sequences so generated content in holes cannot
+affect nearby motion scores. It needs textured support, at least 32 pixels
+on each image axis, and visible movement in both directions from the center frame.
 Forward/backward tracks and flow between the streams must agree within
 0.8 pixel. Matching velocity alone is insufficient: the verifier also checks
 the timing and the change in generated detail along each real track.
