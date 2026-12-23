@@ -227,7 +227,9 @@ If you know the separation, add `--baseline-m METERS` with the **measured
 distance between the selected optical centers** (finite and positive).
 This bypasses MoGe entirely. If coverage is insufficient or cameras
 disagree, automatic calibration stops before creating a round; retry with
-the measurement rather than guessing. All repair checks still apply.
+the measurement rather than guessing. Renderer, model and checkpoint errors
+are reported separately; a baseline is not a fix for those errors. All
+repair checks still apply.
 
 `--model 14b` is the default for new rounds. `--frame` is zero-based;
 `--count` can span any consecutive interior range with a real frame on

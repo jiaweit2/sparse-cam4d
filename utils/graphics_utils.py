@@ -52,15 +52,15 @@ def getWorld2View2(R, t, translate=np.array([.0, .0, .0]), scale=1.0):
 def getWorld2View3(R, t, translate=torch.tensor([.0, .0, .0]), scale=1.0):
     Rt = torch.eye(4, device=R.device, dtype=R.dtype)
     Rt[:3, :3] = R.T
-    Rt[:3, 3] = t
-
     if not ((translate==torch.zeros_like(translate)).all() and scale==1.0):
-        C2W = torch.linalg.inv(Rt)
-        cam_center = C2W[:3, 3]
-        cam_center = (cam_center + translate) * scale
-        C2W[:3, 3] = cam_center
-        Rt = torch.linalg.inv(C2W)
+        # Shift and scale the world-space center without inverting the view twice.
+        t = (t - R.T @ translate.to(R)) * scale
+    Rt[:3, 3] = t
     return Rt
+
+def camera_center_from_view(view):
+    # Row-vector rigid view: x_cam = x_world @ R + t. Avoid CUDA solver startup in parallel renders.
+    return -(view[:3, :3] @ view[3, :3])
 
 def getProjectionMatrix(znear, zfar, fovX, fovY):
     tanHalfFovY = math.tan((fovY / 2))

@@ -112,7 +112,11 @@ def _automatic_scale(scene, original, real, request, device, resume):
         if resume or cache.exists():
             raise ValueError(f"Missing or invalid camera scale receipt: {cache}")
         print(f"Estimating camera scale from original real views at frame {source['frame']}", flush=True)
-        report = metric_scale.estimate(scene, original, request["frames"], real, source["frame"], device)
+        try:
+            report = metric_scale.estimate(scene, original, request["frames"], real, source["frame"], device)
+        except metric_scale.UnreliableScale as error:
+            raise ValueError(f"Automatic ArtiFixer scale rejected: {error}. "
+                             "Supply the measured --baseline-m for a new round.") from error
         report["source"] = source
 
     scale = report.get("meters_per_unit")
@@ -307,12 +311,8 @@ def refine(args, device):
     if args.repair_surfaces:
         request["repair_surfaces"] = True
     if args.baseline_m is None:
-        try:
-            request["baseline_m"], request["metric_scale"] = _automatic_scale(
-                scene, trained, real, request, device, args.resume)
-        except (ImportError, OSError, RuntimeError, ValueError) as error:
-            raise ValueError(f"Automatic ArtiFixer scale failed: {error}. Restore the matching calibration for "
-                             "resume, or supply the measured --baseline-m for a new round.") from error
+        request["baseline_m"], request["metric_scale"] = _automatic_scale(
+            scene, trained, real, request, device, args.resume)
     output = folder / "scene.pth"
     receipt = folder / "result.json"
     text = _json(request)

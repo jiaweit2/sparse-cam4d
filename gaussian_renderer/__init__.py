@@ -15,6 +15,7 @@ from torch.nn import functional as F
 from .diff_gaussian_rasterization import GaussianRasterizationSettings, GaussianRasterizer
 from scene.gaussian_model import GaussianModel
 from scene.mix_gaussian_model import MixGaussianModel
+from utils.graphics_utils import camera_center_from_view
 from utils.sh_utils import eval_sh, eval_shfs_4d
 from loguru import logger
 
@@ -443,7 +444,7 @@ def differentiable_render_with_hexplane(
         tanfovy = tanfovy,
         viewmatrix = viewmatrix,
         projmatrix = viewmatrix @ differentiable_camera.projection_matrix,
-        campos = viewmatrix.inverse()[3, :3],
+        campos = camera_center_from_view(viewmatrix),
         means3D = means3D,
         means2D = means2D,
         shs = shs,

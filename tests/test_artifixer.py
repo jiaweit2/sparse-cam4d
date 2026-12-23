@@ -470,6 +470,40 @@ class FeedbackTests(unittest.TestCase):
                                caption="A test scene.", round=1, resume=False, repair_surfaces=surfaces, model=None)
         return args, base, calls
 
+    def test_native_camera_center_preserves_pose_gradients_without_a_solver(self):
+        _, base, _ = self._real_scene()
+        pose = path()[0]
+        pose["transform_matrix"] = [[.6, -.8, 0., 1.25], [.8, .6, 0., -2.], [0., 0., 1., .75], [0., 0., 0., 1.]]
+        render = feedback.NativeScene(job._load(base), 4, [pose], "cpu")
+        camera = render.cameras[id(pose)]
+        camera.requires_grad_(True)
+        reference = torch.linalg.inv(camera.world_view_transform)[3, :3]
+        torch.testing.assert_close(reference, torch.tensor([1.25, -2., .75]))
+        direction = torch.tensor([.3, 1., -.5])
+        gradients = torch.autograd.grad(reference, (camera.q, camera.T), direction)
+        with (patch.object(torch.Tensor, "inverse", side_effect=AssertionError("solver in render")),
+              patch.object(torch.linalg, "inv", side_effect=AssertionError("solver in pose")),
+              patch("gaussian_renderer.GaussianRasterizer") as rasterizer):
+            rasterizer.return_value.return_value = None, torch.ones(1), None, None, None, None
+            for shift, scale in (([0., 0., 0.], 1.), ([.5, -.25, 1.], 1.5)):
+                camera.trans, camera.scale = torch.tensor(shift), scale
+                render(pose, 0, rgb_only=False)
+                for center in (camera.camera_center, rasterizer.return_value.call_args.kwargs["campos"]):
+                    torch.testing.assert_close(center, (reference + camera.trans) * scale)
+                    actual = torch.autograd.grad(center, (camera.q, camera.T), direction)
+                    torch.testing.assert_close(actual, tuple(g * scale for g in gradients))
+
+    def test_auto_scale_does_not_relabel_renderer_or_model_faults_as_bad_evidence(self):
+        args, _, _ = self._real_scene(metric=True)
+        args.baseline_m = None
+        for module, name, fault in ((feedback, "render_sweep", RuntimeError("lazy wrapper should be called at most once")),
+                                    (metric_scale, "predict", ValueError("incompatible model"))):
+            with self.subTest(stage=name), patch.object(module, name, side_effect=fault):
+                with self.assertRaises(type(fault)) as raised:
+                    job.refine(args, "cpu")
+                self.assertIs(raised.exception, fault)
+                self.assertFalse((args.source / "artifixer").exists())
+
     def test_auto_scale_uses_original_camera_z_once_and_binds_pair_and_resume(self):
         fixture, base, calls = self._real_scene(metric=True)
         argv = ["artifixer", str(fixture.source), "--frame", "1", "--left", "1", "--caption", "Scene.", "--worker"]

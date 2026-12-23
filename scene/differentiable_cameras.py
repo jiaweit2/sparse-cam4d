@@ -1,7 +1,7 @@
 import numpy as np
 import torch
 from functools import cached_property
-from utils.graphics_utils import getWorld2View3, getProjectionMatrix, getProjectionMatrixCenterShift
+from utils.graphics_utils import camera_center_from_view, getWorld2View3, getProjectionMatrix, getProjectionMatrixCenterShift
 from kornia import create_meshgrid
 from copy import deepcopy
 from torch.nn import functional as F
@@ -131,7 +131,7 @@ class DifferentiableCamera:
 
     @property
     def camera_center(self):
-        return self.world_view_transform.inverse()[3, :3]
+        return camera_center_from_view(self.world_view_transform)
     # #------------------------------ Camera Properties -----------------------------# #
 
     def requires_grad_(self, requires_grad=False):
