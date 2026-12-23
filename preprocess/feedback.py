@@ -1,6 +1,7 @@
 """Check post-fit repairs against real photographs before changing the native scene."""
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+import gc
 from itertools import chain
 import json
 from types import SimpleNamespace
@@ -128,6 +129,11 @@ def native_scenes(parameters, frames, cameras, primary):
     return {d: NativeScene(parameters, frames, cameras, d) for d in devices(primary)}
 
 
+def release_models():
+    gc.collect()
+    torch.cuda.empty_cache()
+
+
 def render_sweep(renders, cameras, frame, *, rgb_only=False):
     """Distribute poses, not the Gaussian set. Restore camera order before model conditioning."""
     @torch.no_grad()
@@ -151,6 +157,14 @@ def render_sweep(renders, cameras, frame, *, rgb_only=False):
     if rgb_only:
         return np.stack(results)
     return tuple(np.stack(channel) for channel in zip(*results, strict=True))
+
+
+def trusted_depth(rgb, alpha, z, photos):
+    """Opaque, locally continuous camera Z corroborated by the corresponding real pixels."""
+    trusted = (alpha >= .95) & (z > 0)
+    trusted &= maximum_filter(z, (1, 3, 3)) <= minimum_filter(z, (1, 3, 3)) * (1 + views.DEPTH_TOLERANCE)
+    residual = rgb.astype(np.int16) - photos
+    return trusted & (np.abs(residual).max(3) <= 2 * views.COLOR_TOLERANCE)
 
 
 @dataclass
@@ -180,10 +194,7 @@ class Sweep:
 
     def anchors(self):
         z = self.depth[[0, -1]]
-        trusted = (self.alpha[[0, -1]] >= .95) & (z > 0)
-        trusted &= maximum_filter(z, (1, 3, 3)) <= minimum_filter(z, (1, 3, 3)) * (1 + views.DEPTH_TOLERANCE)
-        residual = self.rgb[[0, -1]].astype(np.int16) - self.photos
-        trusted &= np.abs(residual).max(3) <= 2 * views.COLOR_TOLERANCE
+        trusted = trusted_depth(self.rgb[[0, -1]], self.alpha[[0, -1]], z, self.photos)
         return views.RigFrame((), list(self.photos), self.photos, z, trusted)
 
     def targets(self, frame, cameras, weights, *, surfaces):

@@ -172,6 +172,7 @@ Training fetches only [VGGT-1B](https://huggingface.co/facebook/VGGT-1B)
 python3 download_models.py --list
 python3 download_models.py
 python3 download_models.py --artifixer --list
+python3 download_models.py --moge --list
 ```
 
 `--vggt-only` is an alias for the default. `--alexnet` is a separate preset
@@ -193,21 +194,40 @@ configuration, tokenizer, UMT5 and VAE. This is the camera-conditioned
 ArtiFixer checkpoint, not plain Wan. No separate reconstruction or captioning
 model is used.
 
+**Automatic camera scale** also uses [Microsoft MoGe-2 ViT-L Normal](https://huggingface.co/microsoft/moge-2-vitl-normal/tree/645fabb53d03bef4aba84af20855c47b5dc0fe50).
+Review its [CC BY-NC-SA 4.0 weights and upstream dataset terms](https://huggingface.co/microsoft/moge-2-vitl-normal#license-and-usage)
+before use. The first estimate fetches **1.335 GB** including the 1.324 GB
+checkpoint, [MoGe code](https://github.com/microsoft/MoGe/tree/07444410f1e33f402353b99d6ccd26bd31e469e8)
+(MIT, DINOv2 Apache 2.0) and [utils3d](https://github.com/EasternJournalist/utils3d/tree/3fab839f0be9931dac7c8488eb0e1600c236e183)
+(MIT). To prefetch just these verified files, use `python3 download_models.py --moge`.
+
 Start from a **completed dual-T4 real scene** with the prepared data, fitted
 poses and verified final checkpoint. `--left` is the zero-based index of the
 first of two adjacent cameras in sorted filename order. For the four-input
-example above, `--left 0` selects recordings 02 and 03. Supply their **measured
-optical-center separation in meters**; VGGT coordinates are not metric.
-Provide a short, factual caption.
+example above, `--left 0` selects recordings 02 and 03. Provide a short,
+factual caption. Omit `--baseline-m` for automatic scale:
 
 ```bash
 export SPARSECAM4D_GPU_PROFILE=dual-t4
 unset SPARSECAM4D_VIRTUAL_SUPERVISION SPARSECAM4D_CAMERA_PATH
 python3 download_models.py --artifixer 14b
-read -r -p 'Measured baseline in meters: ' baseline_m
 python3 -m scripts.artifixer ~/pp02-t4 --frame 49 --count 1 \
-  --left 0 --baseline-m "$baseline_m" --caption "A dog near a mat."
+  --left 0 --caption "A dog near a mat."
 ```
+
+VGGT coordinates have no guaranteed physical unit. Once per scene, MoGe
+estimates metric depth for **one synchronized middle frame per real camera**.
+The workflow compares it with trustworthy camera-space depth from the
+original 4DGS, then converts the selected fitted camera-center distance
+to meters **only for ArtiFixer**. It never rescales the scene or uses MoGe
+depth for training, verification or surface additions. Consistent monocular
+predictions can still share a scale bias; this is not a physical measurement.
+
+If you know the separation, add `--baseline-m METERS` with the **measured
+distance between the selected optical centers** (finite and positive).
+This bypasses MoGe entirely. If coverage is insufficient or cameras
+disagree, automatic calibration stops before creating a round; retry with
+the measurement rather than guessing. All repair checks still apply.
 
 `--model 14b` is the default for new rounds. `--frame` is zero-based;
 `--count` can span any consecutive interior range with a real frame on
@@ -223,7 +243,7 @@ to the chosen feedback command before starting it.
   cameras across the cards. A sliding three-instant check looks for geometric
   support and a possible improvement **before loading the generator**. A
   skipped center can still supply context for a neighbor. If no window
-  qualifies the command stops without inference or a new checkpoint.
+  qualifies the command stops without generator inference or a new checkpoint.
 - Each model input contains all 25 native RGB/opacity views, calibrated rays
   and both real photos from that same instant, center-cropped to 512×288.
   The model never sees motion as camera travel. The launcher stages UMT5
@@ -268,6 +288,13 @@ stop the round rather than substituting a model or publishing a false success.
 
 ### Repair outputs, storage and resume
 
+For automatic runs, keep `~/pp02-t4/artifixer/camera-scale.json`. It records
+the estimator, source versions, original scene and checkpoint hashes,
+sampled frame, per-camera support and fitted meters per scene unit. Later
+rounds can reuse it even for a different pair. A changed or mismatched
+receipt is rejected, not silently recalibrated. Restore the matching receipt
+for resume; move a stale one aside only to start a fresh calibration.
+
 Results go to `~/pp02-t4/artifixer/round-0001/`. Keep the following files:
 
 - `request.json` binds the base and parent checkpoints, cameras, times, model,
@@ -287,8 +314,10 @@ Results go to `~/pp02-t4/artifixer/round-0001/`. Keep the following files:
   recovery checkpoint.
 
 Repeat the **identical** feedback command with `--resume` to reuse verified
-sweeps. For an existing 1.3B round only, use `--model 1.3b --resume` and
-its matching `python3 download_models.py --artifixer 1.3b` assets if needed.
+sweeps. Keep `--baseline-m` omitted for automatic runs, or repeat the original
+measurement for manual runs. For an existing 1.3B round only, use
+`--model 1.3b --resume` with its original `--baseline-m` and matching
+`python3 download_models.py --artifixer 1.3b` assets if needed.
 A different model cannot resume the request. To retry rejected work with
 new options, move the failed round aside first; do not change its manifest.
 

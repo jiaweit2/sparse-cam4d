@@ -18,7 +18,7 @@ from tokenizers import Tokenizer, models
 from transformers import T5TokenizerFast, UMT5Config, UMT5EncoderModel
 
 from download_models import ARTIFIXER_14B_CHECKPOINT, ARTIFIXER_SOURCE, WAN21_14B_REVISION
-from preprocess import artifixer, artifixer_14b, feedback, views
+from preprocess import artifixer, artifixer_14b, feedback, metric_scale, views
 from scripts import artifixer as job
 from utils import checkpoints
 from utils.sh_utils import C0, RGB2SH, SH2RGB
@@ -358,7 +358,37 @@ class FeedbackTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "Rejected refinement"):
             feedback.fit(render, dc, *batches)
 
-    def _real_scene(self, *, surfaces=False, third_rgb=None, frames=4):
+    def test_metric_fit_masks_holes_and_outliers_and_rejects_bad_support(self):
+        z = np.broadcast_to(np.linspace(1, 1.4, 128, dtype=np.float32), (3, 64, 128))
+        rgb = np.full((*z.shape, 3), 95, np.uint8)
+        alpha = np.ones_like(z)
+        alpha[:, :, :24] = .7
+        rgb[:, :16] = 10
+        trusted = feedback.trusted_depth(rgb, alpha, z, np.full_like(rgb, 100))
+        mask = np.ones(z.shape[1:], bool)
+        mask[:, -8:] = False
+        metric = np.where(mask, z * 3, np.inf)
+        metric[~trusted & mask] *= 4
+        metric[:, -8:] *= 5
+        predictions = [(d, mask) for d in metric]
+        report = metric_scale.fit(z, trusted, predictions)
+        self.assertAlmostEqual(report["meters_per_unit"], 3)
+        self.assertEqual(report["views"][0]["inliers"], (64 - 16 - 8) * (128 - 24 - 8))
+        for d, valid, error in (
+            (metric[0] * 2, mask, "disagree"),
+            (metric[0], np.zeros_like(mask), "Insufficient"),
+            (np.full_like(metric[0], np.nan), mask, "Invalid"),
+            (metric[0], mask[:, :-1], "Invalid"),
+            (np.where(np.indices(mask.shape)[0] % 2, metric[0], metric[0] * 4), mask, "Inconsistent"),
+        ):
+            with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
+                metric_scale.fit(z, trusted, [(d, valid), *predictions[1:]])
+        with self.assertRaisesRegex(ValueError, "Degenerate"):
+            metric_scale.fit(np.ones_like(z), trusted, [(np.ones_like(mask, float), mask)] * 3)
+        with self.assertRaisesRegex(ValueError, "Insufficient"):
+            metric_scale.fit(z[:1], trusted[:1], predictions[:1])
+
+    def _real_scene(self, *, surfaces=False, third_rgb=None, frames=4, metric=False):
         """Exercise the native model, pose transforms and renderer up to the CUDA boundary."""
         self.enterContext(patch.dict(os.environ, SPARSECAM4D_GPU_PROFILE="dual-t4",
                                      SPARSECAM4D_VIRTUAL_SUPERVISION="real"))
@@ -371,9 +401,13 @@ class FeedbackTests(unittest.TestCase):
                 h, w = raster_settings.image_height, raster_settings.image_width
                 real = abs(float(campos[0]) * 4 - round(float(campos[0]) * 4)) < .001
                 a = torch.full((1, h, w), 1. if real else .75)
+                z = 2
+                if metric and w == 128 and not raster_settings.rgb_only:
+                    a.fill_(.96)
+                    z = 2 + torch.arange(w) / w
                 image = (shs[0, 0, :, None, None] * C0 + (95 if real else 75) / 255) * a
                 calls.append((raster_settings.timestamp, float(campos[0]), raster_settings.rgb_only))
-                return image, torch.ones(1), a * 2, a, None, None
+                return image, torch.ones(1), a * z, a, None, None
             return render
 
         extensions = {"simple_knn._C": SimpleNamespace(distCUDA2=None),
@@ -413,6 +447,8 @@ class FeedbackTests(unittest.TestCase):
         digest = (scene / checkpoints.PREPARED).read_text().strip()
         q = torch.tensor([[1., 0., 0., 0.]])
         poses = {i: (q[0], torch.tensor([-i * .25, 0., 0.])) for i in range(3)}
+        if metric:
+            poses[0][1][0] = .25  # Unequal fitted baselines despite identical initialization.
         state = {"sparsecam4d": {"scene": digest, "poses": poses}}
         x, t = torch.ones((1, 3)), torch.zeros((1, 1))
         params = (3, x, torch.zeros(1, 1, 3), torch.zeros(1, 47, 3), x, q, t, t, t, t, t,
@@ -433,6 +469,91 @@ class FeedbackTests(unittest.TestCase):
         args = SimpleNamespace(source=scene, frame=1, count=1 if surfaces else 2, left=1, baseline_m=2.,
                                caption="A test scene.", round=1, resume=False, repair_surfaces=surfaces, model=None)
         return args, base, calls
+
+    def test_auto_scale_uses_original_camera_z_once_and_binds_pair_and_resume(self):
+        fixture, base, calls = self._real_scene(metric=True)
+        argv = ["artifixer", str(fixture.source), "--frame", "1", "--left", "1", "--caption", "Scene.", "--worker"]
+        with (patch.object(sys, "argv", argv), patch.object(job.runtime, "preflight_cuda"),
+              patch.object(job, "refine") as launch):
+            job.main()
+        args = launch.call_args.args[0]
+        self.assertIsNone(args.baseline_m)
+        root = args.source / "artifixer"
+        cache = root / "camera-scale.json"
+        digest = checkpoints.sha256(base)
+
+        def predict(cameras, photos, workers):
+            self.assertEqual([c["id"] for c in cameras], [0, 1, 2])
+            self.assertEqual(photos.shape, (3, 96, 128, 3))
+            np.testing.assert_array_equal(photos[:, 0, 0], [[100, 100, 100 + i] for i in range(3)])
+            self.assertEqual(calls, [(5., x, False) for x in (-.25, .25, .5)])
+            z = np.broadcast_to(2 + np.arange(128) / 128, (96, 128))
+            return [(z * 8, np.ones_like(z, bool)) for _ in cameras]
+
+        with (patch.object(metric_scale, "predict", side_effect=predict) as infer,
+              patch.object(artifixer, "ArtiFixer", autospec=True) as load):
+            load.return_value.batch.side_effect = RuntimeError("interrupted")
+            with self.assertRaisesRegex(RuntimeError, "interrupted"):
+                job.refine(args, "cpu")
+            cameras, baseline, _ = load.call_args.args
+            self.assertAlmostEqual(baseline, 2.)
+            controls = artifixer.conditioning(cameras, baseline)
+            np.testing.assert_allclose(controls["neighbor_w2cs"][0, :, 0, 3], [0, -.02])
+            load.return_value.batch.side_effect = lambda jobs: [np.full_like(rgb, 102) for rgb, *_ in jobs]
+            args.resume = True
+            job.refine(args, "cpu")
+            params, _ = job.load_round(root / "round-0001/scene.pth")
+            report = params[11]["artifixer"]["metric_scale"]
+            self.assertEqual(report["source"]["base_sha256"], digest)
+            self.assertAlmostEqual(report["meters_per_unit"], 8.)
+            with patch.object(args, "baseline_m", 2.), self.assertRaisesRegex(ValueError, "different"):
+                job.refine(args, "cpu")
+            with patch.object(metric_scale, "MOGE_REVISION", "changed"), self.assertRaisesRegex(ValueError, "model"):
+                job.refine(args, "cpu")
+            with (patch.multiple(args, round=2, left=0, resume=False),
+                  patch.object(job, "_stage", side_effect=RuntimeError("before inference")),
+                  self.assertRaisesRegex(RuntimeError, "before inference")):
+                job.refine(args, "cpu")
+            next_request = json.loads((root / "round-0002/request.json").read_text())
+            self.assertAlmostEqual(next_request["baseline_m"], 4.)
+            self.assertEqual(next_request["metric_scale"], report)
+            saved = json.loads(cache.read_text())
+            saved["meters_per_unit"] = 4.
+            cache.write_text(json.dumps(saved))
+            with self.assertRaisesRegex(ValueError, "Changed camera scale"):
+                job.refine(args, "cpu")
+            cache.unlink()
+            with self.assertRaisesRegex(ValueError, "Missing or invalid camera scale"):
+                job.refine(args, "cpu")
+            infer.assert_called_once()
+        self.assertEqual(checkpoints.sha256(base), digest)
+
+    def test_unreliable_scale_stops_before_wan_and_manual_baseline_bypasses_moge(self):
+        args, _, _ = self._real_scene(metric=True)
+        args.baseline_m = None
+        z = np.broadcast_to(2 + np.arange(128) / 128, (96, 128))
+        estimates = [(z * scale, np.ones_like(z, bool)) for scale in (2, 2, 5)]
+        with (patch.object(metric_scale, "predict", return_value=estimates) as infer,
+              patch.object(artifixer, "ArtiFixer", autospec=True) as load):
+            with self.assertRaisesRegex(ValueError, "disagree.*--baseline-m"):
+                job.refine(args, "cpu")
+            self.assertFalse((args.source / "artifixer").exists())
+            load.assert_not_called()
+            for value in (0., -1., float("inf"), float("nan")):
+                with patch.object(args, "baseline_m", value), self.assertRaisesRegex(ValueError, "positive"):
+                    job.refine(args, "cpu")
+            args.baseline_m = 1.5
+            load.return_value.batch.side_effect = lambda jobs: [np.full_like(rgb, 102) for rgb, *_ in jobs]
+            job.refine(args, "cpu")
+            self.assertEqual(load.call_args.args[1], 1.5)
+            args.resume = True
+            job.refine(args, "cpu")
+            args.baseline_m = None
+            with self.assertRaisesRegex(ValueError, "original --baseline-m"):
+                job.refine(args, "cpu")
+            infer.assert_called_once()
+            load.assert_called_once()
+        self.assertFalse((args.source / "artifixer/camera-scale.json").exists())
 
     def test_14b_pairs_only_pending_instants_and_binds_model_to_the_saved_round(self):
         args, _, _ = self._real_scene(surfaces=True)

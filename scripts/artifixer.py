@@ -3,7 +3,6 @@ import argparse
 from collections import deque
 from contextlib import ExitStack
 from functools import lru_cache
-import gc
 import hashlib
 import json
 import math
@@ -26,6 +25,10 @@ BNB_VERSION = "0.47.0"
 
 def _json(data):
     return json.dumps(data, indent=2, sort_keys=True, allow_nan=False) + "\n"
+
+
+def _digest(data):
+    return hashlib.sha256(_json(data).encode()).hexdigest()
 
 
 def _write(path, text):
@@ -64,8 +67,7 @@ def load_round(path):
                     and result["mean_alpha_after"] > result["mean_alpha_before"])
     else:
         improved = result["generated_dc_entries"] > 0
-    if (request["format"] != FORMAT or result["request_sha256"] != hashlib.sha256(_json(request).encode()).hexdigest()
-            or not improved):
+    if request["format"] != FORMAT or result["request_sha256"] != _digest(request) or not improved:
         raise ValueError(f"Mismatched ArtiFixer receipt: {path}")
     return params, result
 
@@ -91,6 +93,41 @@ def _base_endpoints(sweep, original, path, frame):
 
     endpoints = feedback.render_sweep(original, [path[0], path[-1]], frame)
     sweep.rgb[[0, -1]], sweep.alpha[[0, -1]], sweep.depth[[0, -1]] = endpoints
+
+
+def _automatic_scale(scene, original, real, request, device, resume):
+    from preprocess import metric_scale
+
+    source = metric_scale.source(request["scene"], request["base_sha256"], request["frames"], real)
+    cache = scene / "artifixer/camera-scale.json"
+    cached = cache.is_file()
+    if cached:
+        report = json.loads(cache.read_text())
+        if not isinstance(report, dict) or report.get("source") != source:
+            raise ValueError(f"Different scene, checkpoint or metric model in {cache}")
+        checksum = report.pop("sha256", None)
+        if checksum != _digest(report):
+            raise ValueError(f"Changed camera scale receipt: {cache}")
+    else:
+        if resume or cache.exists():
+            raise ValueError(f"Missing or invalid camera scale receipt: {cache}")
+        print(f"Estimating camera scale from original real views at frame {source['frame']}", flush=True)
+        report = metric_scale.estimate(scene, original, request["frames"], real, source["frame"], device)
+        report["source"] = source
+
+    scale = report.get("meters_per_unit")
+    if type(scale) is not float or not math.isfinite(scale) or scale <= 0:
+        raise ValueError("Invalid meters per scene unit")
+    left = request["left"]
+    distance = math.dist(real[left]["position"], real[left + 1]["position"])
+    baseline = distance * scale
+    if distance < 1e-6 or not math.isfinite(baseline) or baseline <= 0:
+        raise ValueError("Invalid fitted camera separation")
+    if not cached:
+        cache.parent.mkdir(exist_ok=True)
+        _write(cache, _json(dict(report, sha256=_digest(report))))
+    print(f"Estimated {scale:.6g} m/unit; cameras {left} and {left + 1}: {baseline:.6g} m", flush=True)
+    return baseline, report
 
 
 def _stage(scene, folder, scratch, params, original, real, path, request, digest, device):
@@ -216,6 +253,8 @@ def refine(args, device):
 
     if args.model == "1.3b" and not args.resume:
         raise ValueError("New rounds use 14b. Use --model 1.3b only to resume an existing 1.3B round.")
+    if args.baseline_m is not None and (not math.isfinite(args.baseline_m) or args.baseline_m <= 0):
+        raise ValueError("--baseline-m must be finite and positive")
     scene = args.source.resolve()
     expected = dict(video_format=1, video_policy=VIDEO_POLICY, virtual_supervision="real", views_per_gap=0,
                     output=str(scene))
@@ -230,16 +269,26 @@ def refine(args, device):
     base_sha = base.with_suffix(".sha256").read_text().split()[2]
     root = scene / "artifixer"
     folder = root / f"round-{args.round:04d}"
+    manifest = folder / "request.json"
+    if args.resume:
+        if not manifest.is_file():
+            raise ValueError(f"Missing ArtiFixer request: {manifest}")
+        if args.baseline_m is None and (args.model == "1.3b" or "metric_scale" not in json.loads(manifest.read_text())):
+            raise ValueError("Resume this measured round with the original --baseline-m")
+    elif folder.exists():
+        raise ValueError(f"{folder} exists; use --resume for the identical request or select the next --round")
+
+    # The fitted rig and metric evidence always come from training, even after a surface round.
+    trained = _load(base)
+    state = trained[11]["sparsecam4d"]
+    if state["scene"] != scene_id:
+        raise ValueError("Wrong real-only checkpoint for this prepared scene")
     if args.round == 1:
-        params = _load(base)
-        state = params[11]["sparsecam4d"]
-        if state["scene"] != scene_id:
-            raise ValueError("Wrong real-only checkpoint for this prepared scene")
+        params = trained
         parent_sha = base_sha
     else:
         params, prior = load_round(root / f"round-{args.round - 1:04d}" / "scene.pth")
-        state = params[11]
-        previous = state["artifixer"]
+        previous = params[11]["artifixer"]
         if (previous["scene"] != scene_id or previous["base_sha256"] != base_sha
                 or previous["round"] != args.round - 1):
             raise ValueError("ArtiFixer predecessor does not belong to this scene and base checkpoint")
@@ -257,13 +306,19 @@ def refine(args, device):
                        quantization=dict(type="nf4", blocksize=64, double_quant=False, bitsandbytes=BNB_VERSION))
     if args.repair_surfaces:
         request["repair_surfaces"] = True
-    manifest = folder / "request.json"
+    if args.baseline_m is None:
+        try:
+            request["baseline_m"], request["metric_scale"] = _automatic_scale(
+                scene, trained, real, request, device, args.resume)
+        except (ImportError, OSError, RuntimeError, ValueError) as error:
+            raise ValueError(f"Automatic ArtiFixer scale failed: {error}. Restore the matching calibration for "
+                             "resume, or supply the measured --baseline-m for a new round.") from error
     output = folder / "scene.pth"
     receipt = folder / "result.json"
     text = _json(request)
     digest = hashlib.sha256(text.encode()).hexdigest()
     if args.resume:
-        if not manifest.is_file() or manifest.read_text() != text:
+        if manifest.read_text() != text:
             raise ValueError("Missing or different ArtiFixer request; resume with the same scene and options")
         if receipt.exists():
             _, result = load_round(output)
@@ -272,22 +327,18 @@ def refine(args, device):
             print(f"Already refined: {output}")
             return
     else:
-        if folder.exists():
-            raise ValueError(f"{folder} exists; use --resume for the identical request or select the next --round")
         folder.mkdir(parents=True)
         _write(manifest, text)
 
-    original = _load(base) if args.repair_surfaces and args.round > 1 else params
+    original = trained if args.repair_surfaces else params
     with TemporaryDirectory(dir=folder, prefix=".native-") as tmp:
         scratch = Path(tmp)
         eligible, staged = _stage(scene, folder, scratch, params, original, real, path, request, digest, device)
         if staged:
             # No resident native replicas during 14B, or diffusion replicas during fitting.
-            gc.collect()
-            torch.cuda.empty_cache()
+            feedback.release_models()
             _generate(staged, folder, path, request, digest)
-            gc.collect()
-            torch.cuda.empty_cache()
+            feedback.release_models()
 
         weights = np.memmap(scratch / "confidence", mode="w+", dtype=np.float32,
                             shape=(args.count, len(feedback.PROBES), *feedback.SIZE[::-1]))
@@ -352,7 +403,8 @@ def main():
     parser.add_argument("--frame", type=int, required=True, help="Zero-based starting frame in the recording")
     parser.add_argument("--count", type=int, default=1, help="Consecutive interior instants to stream (default: 1)")
     parser.add_argument("--left", type=int, help="Zero-based left camera index in the sorted recording list")
-    parser.add_argument("--baseline-m", type=float, help="Measured separation of this pair's optical centers in meters")
+    parser.add_argument("--baseline-m", type=float,
+                        help="Measured optical-center separation in meters; omit for automatic MoGe-2 scale on 14b")
     parser.add_argument("--caption", help="Short factual description of the scene")
     parser.add_argument("--model", choices=("14b", "1.3b"),
                         help="ArtiFixer Wan2.1: parallel four-bit 14b (default); 1.3b for legacy --resume only")
@@ -372,13 +424,15 @@ def main():
             parser.error("Use scene.pth --frame N --render-to NEW_DIRECTORY without feedback options")
     elif (gpu_profile() != "dual-t4" or not (args.source / "capture.json").is_file()
           or args.left is None or args.left < 0 or args.round < 1 or args.count < 1
-          or not args.caption or not args.caption.strip() or args.baseline_m is None
-          or not math.isfinite(args.baseline_m) or args.baseline_m <= 0):
-        parser.error("Use SPARSECAM4D_GPU_PROFILE=dual-t4, a real scene, --left, positive --baseline-m, "
-                     "--caption, --count >=1 and --round >=1")
+          or not args.caption or not args.caption.strip()):
+        parser.error("Use SPARSECAM4D_GPU_PROFILE=dual-t4, a real scene, --left, --caption, --count >=1 and --round >=1")
     if args.render_to is None:
         if args.model == "1.3b" and not args.resume:
             parser.error("New rounds use 14b. Use --model 1.3b only to resume an existing 1.3B round.")
+        if args.model == "1.3b" and args.baseline_m is None:
+            parser.error("Resume a 1.3B round with the original --baseline-m")
+        if args.baseline_m is not None and (not math.isfinite(args.baseline_m) or args.baseline_m <= 0):
+            parser.error("--baseline-m must be finite and positive")
         args.model = args.model or "14b"
     if not args.worker:
         runtime.ensure_python(False, module="scripts.artifixer")

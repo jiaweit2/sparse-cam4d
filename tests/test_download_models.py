@@ -59,6 +59,13 @@ class DownloadTests(unittest.TestCase):
             self.assertNotIn("transformer/diffusion_pytorch_model", large.stdout)
             self.assertNotIn("artifixer-14b.pt", repair.stdout)
             self.assertNotIn("ArtiFixer", result.stdout + core.stdout)
+            calibration = subprocess.run([sys.executable, "-S", script, "--moge", "--list"], cwd=self.root,
+                                         env=env, capture_output=True, text=True, check=True)
+            self.assertIn(f"{models.MOGE_REPO}/{models.MOGE_REVISION}/model.pt", calibration.stdout)
+            self.assertIn(models.MOGE_CODE, calibration.stdout)
+            self.assertIn(models.UTILS3D_CODE, calibration.stdout)
+            self.assertNotIn("ArtiFixer", calibration.stdout)
+            self.assertNotIn(models.MOGE_REPO, result.stdout + repair.stdout + large.stdout)
             self.assertFalse(cache.exists())
             env["SPARSECAM4D_MODEL_DIR"] = str(self.root / "other path")
 

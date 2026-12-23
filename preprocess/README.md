@@ -60,8 +60,25 @@ to `run.py` or repeats the full optimization.
   only needed full sweeps on disk and releases native GPU scenes before
   loading diffusion. A neighboring instant can be context without being
   eligible for an update itself.
+- Without `--baseline-m`, [metric_scale.py](metric_scale.py) renders the
+  **original training checkpoint** at the fitted cameras at `frames // 2`.
+  It compares opacity-normalized camera Z with [MoGe-2](../README.md#artifixer-feedback)
+  metric Z on the same uncropped RGB grid. Independent cameras run on both
+  T4s, in separate native and FP32 MoGe phases, before loading Wan. No
+  estimated depth maps are saved or used for supervision.
+- Only masked, opaque, locally smooth and photo-consistent pixels count.
+  Each camera needs at least 512 inliers and 1% of the image, spread over
+  at least four cells of a 4×4 grid (32 inliers per cell), with more than
+  2% depth variation between the 10th and 90th percentiles. At least 60%
+  of valid ratios must lie within 20% of that camera's median. The largest
+  camera median may exceed the smallest by at most 25%. The median across
+  cameras gives a single scale. The checksummed `artifixer/camera-scale.json`
+  and the round request bind that estimate to the real scene, checkpoint,
+  sample and model pins. A measured override uses neither MoGe nor this cache.
 - [artifixer.py](artifixer.py) uses same-time real endpoint photographs,
-  calibrated rays, a measured baseline and a caption. The [14B loader](artifixer_14b.py)
+  calibrated rays, the estimated or measured baseline and a caption. Only
+  its conditioning translations use metric distance times 0.01, matching
+  NVIDIA's convention. The [14B loader](artifixer_14b.py)
   packs each projection once, replicates packed NF4 weights with separate
   per-device state and reuses the models across pairs of instants. Each
   inference still sees all 25 poses. Checksummed resume files keep both

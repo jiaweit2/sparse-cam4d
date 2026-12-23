@@ -58,7 +58,7 @@ def release(archive):
 def conditioning(cameras, baseline_m):
     """Undistorted pinhole equivalent of the release's mean-pose camera conditioning."""
     if len(cameras) != VIEWS or not np.isfinite(baseline_m) or baseline_m <= 0:
-        raise ValueError("Expected 25 cameras and a positive measured baseline in meters")
+        raise ValueError("Expected 25 cameras and a positive baseline in meters")
     width, height = cameras[0]["width"], cameras[0]["height"]
     poses = np.array([c["transform_matrix"] for c in cameras], dtype=np.float64)
     lenses = np.array([[c[k] for k in ("fx", "fy", "cx", "cy")] for c in cameras])

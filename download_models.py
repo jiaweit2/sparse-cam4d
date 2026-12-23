@@ -92,6 +92,27 @@ ARTIFIXER_14B_ASSETS = (
                       "2992fe554957b20824172ebcb91070286fa4a35d94bd9a1c806cee136539719c"),
 )
 
+# NVIDIA's MoGe-2 inference revision and its utils3d dependency. The original
+# Ruicheng weight repository has moved to Microsoft's Hugging Face account.
+MOGE_CODE = "07444410f1e33f402353b99d6ccd26bd31e469e8"
+UTILS3D_CODE = "3fab839f0be9931dac7c8488eb0e1600c236e183"
+MOGE_REPO = "microsoft/moge-2-vitl-normal"
+MOGE_REVISION = "645fabb53d03bef4aba84af20855c47b5dc0fe50"
+MOGE_SOURCE = Asset(
+    WEIGHTS / "microsoft/MoGe" / MOGE_CODE / "source.tar.gz",
+    f"https://codeload.github.com/microsoft/MoGe/tar.gz/{MOGE_CODE}",
+    11010014, "08e5fcbaa4421a0e3e284ac7e3196965904677bb479c29b19c95ead47407f734",
+)
+UTILS3D_SOURCE = Asset(
+    WEIGHTS / "EasternJournalist/utils3d" / UTILS3D_CODE / "source.tar.gz",
+    f"https://codeload.github.com/EasternJournalist/utils3d/tar.gz/{UTILS3D_CODE}",
+    156102, "f1f167b1f68809bea391a66dd0d2ad0e14f7382cbddf087b655181c31a285abb",
+)
+MOGE_CHECKPOINT, = hub_files(MOGE_REPO, MOGE_REVISION, [
+    ("model.pt", 1323815904, "280741fd09bc3f403ccff9967784c2a391b52d2c0742ae3efdb21d9f90cc1a01"),
+])
+MOGE_ASSETS = (MOGE_SOURCE, UTILS3D_SOURCE, MOGE_CHECKPOINT)
+
 
 def verify(asset, path):
     if path.stat().st_size != asset.size:
@@ -174,11 +195,15 @@ if __name__ == "__main__":
     preset = parser.add_mutually_exclusive_group()
     preset.add_argument("--vggt-only", action="store_true", help="Only VGGT for real-camera training (default)")
     preset.add_argument("--alexnet", action="store_true", help="Only AlexNet for optional benchmark LPIPS")
+    preset.add_argument("--moge", action="store_true",
+                        help="Only MoGe-2 for automatic ArtiFixer camera scale (CC BY-NC-SA 4.0)")
     preset.add_argument("--artifixer", nargs="?", const="14b", choices=("1.3b", "14b"),
                         help="NVIDIA ArtiFixer and Wan2.1 components (default 14b; 1.3b for legacy runs; R&D only)")
     args = parser.parse_args()
     if args.artifixer:
         assets = ARTIFIXER_14B_ASSETS if args.artifixer == "14b" else ARTIFIXER_ASSETS
+    elif args.moge:
+        assets = MOGE_ASSETS
     else:
         assets = (ALEXNET,) if args.alexnet else ASSETS
     if args.list:
