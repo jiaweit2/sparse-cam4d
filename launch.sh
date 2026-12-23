@@ -26,7 +26,7 @@ unset PYTHONHOME PYTHONPATH VIRTUAL_ENV CONDA_PREFIX CC CXX GIT_DIR GIT_WORK_TRE
 export PYTHONNOUSERSITE=1 PYTHONDONTWRITEBYTECODE=1
 input=$(realpath "$videos")
 home=$(realpath "$HOME")
-repo="$home/.sparsecam4d-launcher-wan22-5b"
+repo="$home/.sparsecam4d-launcher-real"
 url=https://github.com/jiaweit2/sparse-cam4d.git
 command -v nvidia-smi >/dev/null && nvidia-smi -L | grep -q '^GPU ' ||
     stop "No NVIDIA GPU visible to nvidia-smi. Check the host driver and GPU access (CUDA 12.4)."
@@ -52,7 +52,7 @@ fi
 
 check_workflow() {
     # Older Wan-only checkouts can start generation when no override is set.
-    [[ -f $1/run.py && -f $1/download_models.py && -f $1/preprocess/video-core.in && -f $1/preprocess/wan.py ]] ||
+    [[ -f $1/run.py && -f $1/download_models.py && -f $1/preprocess/video-core.in && -f $1/preprocess/feedback.py ]] ||
         stop "Missing the reconstruction-first video workflow in $1. Use a compatible checkout."
 }
 

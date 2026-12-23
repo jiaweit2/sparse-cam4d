@@ -24,8 +24,6 @@ plyfile==1.1
 loguru==0.7.3
 tqdm==4.67.1
 omegaconf==2.3.0
-lpips==0.1.4
-torchmetrics==1.5.1
 kornia==0.8.0
 matplotlib==3.9.2
 seaborn==0.13.2

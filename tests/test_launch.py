@@ -31,7 +31,7 @@ class LauncherTests(unittest.TestCase):
         self.source.mkdir()
         self.launcher = self.home / "download"
         shutil.copyfile(LAUNCH, self.launcher)
-        self.clone = self.home / ".sparsecam4d-launcher-wan22-5b"
+        self.clone = self.home / ".sparsecam4d-launcher-real"
         self.env = {
             "PATH": os.defpath, "HOME": str(self.home), "GIT_CONFIG_NOSYSTEM": "1",
             "GIT_ALLOW_PROTOCOL": "file", "GIT_CONFIG_COUNT": "1",
@@ -40,7 +40,7 @@ class LauncherTests(unittest.TestCase):
         }
         self.git("init", "-b", "main")
         (self.source / "preprocess").mkdir()
-        (self.source / "preprocess/wan.py").touch()
+        (self.source / "preprocess/feedback.py").touch()
         (self.source / "preprocess/video-core.in").touch()
         (self.source / "download_models.py").touch()
         (self.source / "run.py").write_text("import json, sys\nprint(json.dumps(sys.argv[1:]))\n")

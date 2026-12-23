@@ -348,7 +348,6 @@ class PairedTrainingTests(unittest.TestCase):
         return self.fixture.model / "smoke.json"
 
     def test_smoke_prefers_moving_and_publishes_only_after_real_updates(self):
-        import run
         receipt = self.prepare_smoke()
         digest = (self.fixture.root / checkpoints.PREPARED).read_text().strip()
         with patch.object(self.train, "enhanced_texture_loss", wraps=self.train.enhanced_texture_loss) as texture:
@@ -361,8 +360,6 @@ class PairedTrainingTests(unittest.TestCase):
         self.assertGreater(wan.pop("generated_dc_nonzero"), 0)
         self.assertEqual(wan, {"measured_pixels": 1, "static_pixels": 0, "moving_pixels": 1})
         self.assertEqual(result, {"steps": 4, "scene": digest, "peak_bytes": [10, 11], "finite": True})
-        with patch.object(run.subprocess, "run"):
-            run.train_scene(self.fixture.root, "train", smoke=True)
         self.assertFalse(list(self.fixture.model.glob("*.pth")))
         with patch.object(torch.optim.Adam, "step", return_value=None), self.assertRaisesRegex(RuntimeError, "Adam"):
             self.run_scene()

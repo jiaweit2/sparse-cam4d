@@ -41,13 +41,24 @@ class DownloadTests(unittest.TestCase):
         for cache in (self.root / ".cache/sparsecam4d/models", self.root / "other path"):
             result = subprocess.run([sys.executable, "-S", script, "--list"], cwd=self.root,
                                     env=env, capture_output=True, text=True, check=True)
-            self.assertIn(str(cache / models.LORA_REPO / models.LORA_REVISION / "adapter_model.safetensors"),
-                          result.stdout)
-            self.assertIn(str(cache / models.WAN_REPO / models.WAN_REVISION / "vae/config.json"), result.stdout)
             core = subprocess.run([sys.executable, "-S", script, "--list", "--vggt-only"], cwd=self.root,
                                   env=env, capture_output=True, text=True, check=True)
+            self.assertEqual(result.stdout, core.stdout)
             self.assertIn(str(cache / models.VGGT_REPO / models.VGGT_REVISION / "model.pt"), core.stdout)
             self.assertEqual(len(core.stdout.splitlines()), 2)
+            repair = subprocess.run([sys.executable, "-S", script, "--artifixer", "1.3b", "--list"], cwd=self.root,
+                                    env=env, capture_output=True, text=True, check=True)
+            self.assertIn("artifixer-1.3b.pt", repair.stdout)
+            self.assertIn(models.WAN21_REPO, repair.stdout)
+            self.assertNotIn(models.VGGT_REPO, repair.stdout)
+            large = subprocess.run([sys.executable, "-S", script, "--artifixer", "--list"], cwd=self.root,
+                                   env=env, capture_output=True, text=True, check=True)
+            self.assertIn("artifixer-14b.pt", large.stdout)
+            self.assertIn(f"{models.WAN21_14B_REPO}/{models.WAN21_14B_REVISION}/transformer/config.json", large.stdout)
+            self.assertNotIn("artifixer-1.3b.pt", large.stdout)
+            self.assertNotIn("transformer/diffusion_pytorch_model", large.stdout)
+            self.assertNotIn("artifixer-14b.pt", repair.stdout)
+            self.assertNotIn("ArtiFixer", result.stdout + core.stdout)
             self.assertFalse(cache.exists())
             env["SPARSECAM4D_MODEL_DIR"] = str(self.root / "other path")
 
@@ -81,15 +92,13 @@ class DownloadTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "SHA-256 mismatch"):
                 runtime.download_weights()
 
-    def test_training_only_resume_fetches_just_the_loss_weights(self):
-        loss = self.asset._replace(path=self.root / "torch" / "loss.pth")
-        with (patch.object(models, "TORCH_HOME", self.root / "torch"),
-              patch.object(models, "ASSETS", [self.asset, loss]),
-              patch.object(models, "urlopen", return_value=response(b"abcdef")) as get):
-            models.download_weights(training_only=True)
-            get.assert_called_once()
-            self.assertEqual(loss.path.read_bytes(), b"abcdef")
-            self.assertFalse(self.asset.path.exists())
+    def test_training_only_resume_needs_no_model_downloads(self):
+        with (patch.object(runtime, "ENV", self.root), patch.object(runtime, "cuda_toolkit"),
+              patch.object(runtime, "command") as commands, patch.object(runtime, "download_weights") as download,
+              patch.dict(os.environ)):
+            runtime.prepare_runtime(training_only=True)
+        download.assert_not_called()
+        self.assertNotIn("VGGT", str(commands.call_args_list))
 
     def test_dual_build_uses_sm75_and_native_attention_before_importing_models(self):
         (self.root / "cuda-12.4.1").mkdir()
@@ -99,7 +108,7 @@ class DownloadTests(unittest.TestCase):
 
         def log_command(*args):
             commands.append(args)
-            if args[-1] == "import train" or "WanRefiner" in str(args[-1]):
+            if args[-1] == "import train":
                 self.assertEqual(os.environ["TORCH_CUDA_ARCH_LIST"], "7.5")
                 self.assertEqual(os.environ["TORCH_EXTENSIONS_DIR"], str(self.root / "extensions-t4"))
                 self.assertEqual(os.environ["DIFFUSERS_ATTN_BACKEND"], "native")
@@ -110,35 +119,17 @@ class DownloadTests(unittest.TestCase):
               patch.object(runtime, "ENV", self.root), patch.object(runtime, "RUNTIME", self.root),
               patch.object(runtime.sysconfig, "get_path", return_value=str(self.root)),
               patch.object(runtime, "command", log_command), patch.object(runtime, "download_weights") as download):
-            runtime.prepare_runtime()
-        self.assertEqual(commands[0][-1], "preprocess/submodules/VGGT")
+            runtime.prepare_runtime(training_only=True, artifixer=True)
+        self.assertEqual(commands[0][-1].name, "video.lock")
         self.assertTrue(any("--no-build-isolation" in args for args in commands))
         self.assertIn((sys.executable, "-c", "import train"), commands)
-        self.assertIn("WanRefiner", commands[-1][-1])
-        download.assert_called_once_with(training_only=False, wan=True, lpips=True)
-
-    def test_consensus_skips_wan_and_fetches_alexnet_only_for_mixed_legacy_training(self):
-        geometry = self.asset._replace(path=self.root / "vggt" / "model.pt")
-        loss = self.asset._replace(path=self.root / "torch" / "loss.pth")
-        with (patch.object(models, "TORCH_HOME", self.root / "torch"),
-              patch.object(models, "VGGT_DIR", self.root / "vggt"),
-              patch.object(models, "ASSETS", [self.asset, geometry, loss]),
-              patch.object(models, "urlopen", side_effect=lambda request, timeout: response(b"abcdef")) as get):
-            models.download_weights(training_only=True, wan=False, lpips=False)
-            get.assert_not_called()
-            models.download_weights(wan=False, lpips=False)
-            get.assert_called_once()
-            self.assertEqual(geometry.path.read_bytes(), b"abcdef")
-            self.assertFalse(loss.path.exists())
-            models.download_weights(wan=False, lpips=True)
-            self.assertEqual(loss.path.read_bytes(), b"abcdef")
-            self.assertFalse(self.asset.path.exists())
+        download.assert_not_called()
 
     def test_geometry_runtime_uses_only_core_dependencies_with_the_same_pins(self):
         with (patch.object(runtime, "ENV", self.root), patch.object(runtime, "cuda_toolkit"),
               patch.object(runtime, "command") as commands, patch.object(runtime, "download_weights") as download,
               patch.dict(os.environ)):
-            runtime.prepare_runtime(wan=False, lpips=False)
+            runtime.prepare_runtime()
         core, constraint, lock = commands.call_args_list[1].args[-3:]
         self.assertEqual((constraint, lock.name), ("-c", "video.lock"))
         required = {line for line in core.read_text().splitlines() if line and not line.startswith("#")}
@@ -147,7 +138,8 @@ class DownloadTests(unittest.TestCase):
         self.assertNotIn("WanRefiner", commands.call_args.args[-1])
         self.assertNotIn("diffusers", core.read_text())
         self.assertNotIn("transformers", core.read_text())
-        download.assert_called_once_with(training_only=False, wan=False, lpips=False)
+        self.assertNotIn("lpips", core.read_text())
+        download.assert_called_once_with()
 
     def test_bad_range_or_checksum_never_commits_a_partial_file(self):
         self.partial.write_bytes(b"abc")

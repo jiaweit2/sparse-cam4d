@@ -14,7 +14,6 @@ import torch
 
 import run
 from preprocess import views
-from preprocess.motion import motion_confidence
 from preprocess.utils.sfm_utils import load_ply
 from scripts import pp02_holdout as trial
 from scripts import pp02_metrics as metrics
@@ -36,7 +35,6 @@ class HoldoutTests(unittest.TestCase):
             self.enterContext(patch.object(module, key, value))
         self.enterContext(patch.object(torch.cuda, "device", return_value=nullcontext()))
         self.enterContext(patch.object(views, "projection_device", return_value=None))
-        self.enterContext(patch.object(views, "tqdm", side_effect=lambda iterable, **kw: iterable))
 
     def mock_runtime(self, mode):
         self.enterContext(patch.object(trial, "gpu_profile", return_value="dual-t4"))
@@ -83,18 +81,17 @@ class HoldoutTests(unittest.TestCase):
               patch.object(trial, "refine_rig", return_value=calibration) as refine, patch.object(trial, "project", project)):
             with self.assertRaisesRegex(ValueError, "reserved"):
                 trial.extract(videos, self.root / "invalid", trial.RIG, 46)
-            sweep, endpoints, gains = trial.geometry(self.root, self.root, videos, {"four_camera": {}})
+            report = {"four_camera": {}}
+            trial.geometry(self.root, self.root, videos, report)
+            sweep = report["three_source"]["sweep"]
             self.assertEqual([(c.args[0], c.args[1]) for c in decode.call_args_list],
                              [(["video-2", "video-3", "video-4", "video-5"], 44),
                               (["video-2", "video-4", "video-5"], 55)])
             self.assertEqual(len(refine.call_args.args[0][3]), 44)
         self.assertEqual([f[0] for f in frames[1:]], [f"cam00_{t:04d}.png" for t in range(44, 55)])
-        self.assertEqual(list(endpoints), [2, 4])
-        self.assertEqual([p.name for p in endpoints[4]], [f"cam01_{t:04d}.png" for t in trial.TIMES])
         self.assertEqual([c["is_true_image"] for c in sweep], [1, 0, 0, 0, 1])
         np.testing.assert_array_equal(sweep[2]["transform_matrix"], refined[1])
         self.assertEqual(sweep[2]["fx"], k[1, 0, 0])
-        np.testing.assert_array_equal(gains, colors[[0, 2]])
 
     @patch.dict(os.environ, SPARSECAM4D_GPU_PROFILE="dual-t4")
     def test_real_scene_initializes_and_trains_only_on_action_sources_without_projection(self):
@@ -209,24 +206,19 @@ class HoldoutTests(unittest.TestCase):
         depth[:, 0] = 2.01
         frame = views.RigFrame(paths, images, images, depth, np.ones_like(depth, bool))
         colors = np.tile([[1., 1., 1.], [1., 2., 3.]], (3, 1, 1))
-        native, trial_scene = self.root / "native", self.root / "holdout"
+        trial_scene = self.root / "holdout"
         threads = torch.get_num_threads()
         self.addCleanup(torch.set_num_threads, threads)
         torch.set_num_threads(1)
-        views._project_frames(native, cameras, lambda t: frame, range(1, 2), 3, SIZE, "cpu", colors,
-                              wan=True, matched_video=True)
         read = Mock(return_value=frame)
-        self.assertTrue(trial.project(trial_scene, self.root, {}, [45], read, anchors, targets, colors, holdout=True))
+        report = {}
+        self.assertTrue(trial.project(trial_scene, self.root, report, [45], read, anchors, targets, colors, holdout=True))
         self.assertEqual([c.args[0] for c in read.call_args_list], [44, 45, 46])
-        for target in targets:
-            actual = views.read_projection(trial_scene, 0, target, guidance=True)
-            expected = views.read_projection(native, 1, target, guidance=True)
-            for a, b in zip(actual, expected, strict=True):
-                np.testing.assert_array_equal(a, b)
-            self.assertTrue(actual[2].any())
-            key = Path(target["file_path"]).with_suffix(".npy").name
-            np.testing.assert_array_equal(np.load(trial_scene / "preprocess/time_0000/guidance" / key),
-                                          np.load(native / "preprocess/time_0001/guidance" / key))
+        for row in report["views"]:
+            self.assertGreater(row["hints"], 0)
+            self.assertGreater(row["measured"], 0)
+            self.assertEqual(row["measured"] + row["hints"] + row["unsupported"], 32 * 64)
+        self.assertFalse((trial_scene / "preprocess").exists())
         images[0] = 0
         images[2] = 255
         report = {}
@@ -258,7 +250,7 @@ class HoldoutTests(unittest.TestCase):
         self.assertEqual(bound["by_frame"], [0, 2, 2, 2, 0])
         self.assertEqual(bound["temporal_pairs"], 4)
 
-    def test_impossible_support_stops_before_wan_download_or_scoring(self):
+    def test_impossible_support_never_scores_rgb(self):
         poses, k = rig([0, 25, 82, 122])
         project = trial.project
 
@@ -282,7 +274,7 @@ class HoldoutTests(unittest.TestCase):
                 keys[roi & ~keep] += keys.size
             return rgba, hints, keys.ravel()
 
-        self.mock_runtime("wan-enhanced")
+        self.mock_runtime("real")
         with (patch.object(trial, "recordings"),
               patch.object(trial, "decode", return_value={"fps": "24000/1001", "size": (1920, 1080)}),
               patch.object(views, "load_vggt"), patch.object(views, "_rig_frame", return_value=(poses, k, None)),
@@ -295,15 +287,15 @@ class HoldoutTests(unittest.TestCase):
                     work = self.root / missing
                     work.mkdir()
                     report = dict(timings={}, calls=[], four_camera={})
-                    trial.evaluate(work, self.root, report, wan=True, download=True)
+                    trial.evaluate(work, self.root, report, download=True)
                     bound = report["three_source"]["subject_support_upper_bound"]
                     n = 4 if missing == "frame" else 7
                     self.assertEqual(bound["by_frame"], [0] + [672] * n + [0] * (8 - n))
                     for kind in ("temporal", "edge"):
                         self.assertEqual(bound[kind + "_pairs"] >= metrics.MIN_PAIRS, kind != missing)
                     self.assertFalse(report["three_source"]["passed"])
-                    self.assertIn("before Wan", report["reason"])
-                    download.assert_called_once_with(wan=False, lpips=False)
+                    self.assertIn("temporal floors", report["reason"])
+                    download.assert_called_once_with()
                     self.assertEqual(report["calls"], [])
                     self.assertFalse((work / "truth").exists())
 
@@ -333,10 +325,8 @@ class HoldoutTests(unittest.TestCase):
               patch.object(trial, "project", reject_rig), patch.object(trial, "sheet"),
               patch.object(trial, "_clouds", return_value=(None, np.ones(keys.size, bool))),
               patch.object(views, "project_consensus", return_value=(measured, hints, keys, depth))):
-            with self.assertRaisesRegex(ValueError, "wan-enhanced"):
-                trial.evaluate(self.root, self.root, report, wan=True, download=True)
-            trial.evaluate(self.root, self.root, report, wan=False, download=True)
-            download.assert_called_once_with(wan=False, lpips=False)
+            trial.evaluate(self.root, self.root, report, download=True)
+            download.assert_called_once_with()
             self.assertEqual([(c.args[0], c.args[1]) for c in decode.call_args_list],
                              [([2, 3, 4, 5], 44), ([2, 4, 5], 55)])
         self.assertEqual(report["verdict"], "NO-GO")
@@ -347,53 +337,6 @@ class HoldoutTests(unittest.TestCase):
         self.assertEqual(counts["hints"], 9 * 1024)
         self.assertEqual(counts["hints_rejected_by_coverage"], counts["hints"])
         self.assertFalse(report["calls"] or (self.root / "holdout/preprocess").exists())
-
-    def test_native_wide_sweep_motion_and_adjacent_verification_with_echo_refiner(self):
-        poses, k = rig([0, 25, 82, 122])
-        sweep = trial.sweep_path(views.camera_path(poses, k, SIZE, SIZE, 8, subject_arc=True))
-        endpoints = {2: [], 4: []}
-        measured = np.zeros((32, 64, 4), np.uint8)
-        measured[:, :32] = (30, 40, 50, 255)
-        hints = np.zeros_like(measured)
-        hints[:, 32:60] = (100, 120, 140, 255)
-        for i, t in enumerate(trial.TIMES):
-            for c in endpoints:
-                path = self.root / f"{c}-{t}.png"
-                Image.new("RGB", SIZE, (t, c, 0)).save(path)
-                endpoints[c].append(path)
-            for cam in sweep[1:-1]:
-                keys = np.arange(32 * 64, dtype=np.int32)
-                # Center-only point IDs cannot pass either neighboring pose.
-                if cam["id"] == 9:
-                    keys[keys % 64 >= 50] += 32 * 64
-                keys[hints[..., 3].ravel() == 0] = -1
-                stable = np.tile(np.arange(64) >= 36, 32 * 2)
-                trial._save_projection(self.root, i, cam, measured, hints, keys, stable)
-        echo = Mock(side_effect=lambda video, *a, **kw: video.copy(), generator=torch.Generator())
-        calls = []
-        refine = trial.BoundedWan(echo, endpoints, None, calls)
-        views.refine_views(refine, self.root, sweep, 9, guidance=True, enhanced=True)
-        views.spatial_views(refine, self.root, sweep, endpoints, 9)
-        self.assertEqual([c["frames"] for c in calls], [9] * 3 + [5] * 18)
-        self.assertEqual([c["t"] for c in calls[3:]], np.repeat(list(trial.TIMES), 2).tolist())
-        with self.assertRaisesRegex(ValueError, "call count"):
-            refine(np.empty(5), None, hints=None, spatial=True)
-        with patch("preprocess.motion.motion_confidence", wraps=motion_confidence) as motion:
-            views.verify_appearance(self.root, sweep[1:-1], 9, enhanced=True)
-            self.assertEqual(motion.call_count, 21)
-        report = {}
-        seed, observed, mask, temporal, selected, confidence, appearance = trial.results(self.root, sweep[1:-1], report)
-        self.assertTrue(appearance[1:-1, 1:-1, 36:50, 0].all())
-        self.assertFalse(appearance[:, :, 50:].any())
-        self.assertFalse(appearance[[0, -1]].any())
-        scores = metrics.score(self.root, trial.TIMES, seed, seed, observed, mask, temporal, refine.proposals(),
-                               selected, confidence, appearance)
-        self.assertTrue(metrics.review_blockers(scores))
-        self.assertEqual(scores["all"]["admitted"]["changed_by_frame"], [0] * 9)
-        self.assertEqual(scores["all"]["holes"], 9 * 32 * 4)
-        self.assertTrue((self.root / "subject.png").is_file())
-        json.dumps(scores, allow_nan=False)
-
 
 class MetricTests(unittest.TestCase):
     def test_support_matched_edges_drift_copy_and_lag_controls(self):

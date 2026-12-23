@@ -18,12 +18,13 @@ from utils.video_options import gpu_profile
 
 ROOT = Path(__file__).resolve().parents[1]
 RUNTIME = ROOT / ".sparsecam4d"
-ENV = RUNTIME / "wan22-5b-env"
+ENV = RUNTIME / "video-env"
 UV = RUNTIME / "bootstrap/bin/uv"
 SUBMODULES = ROOT / "preprocess/submodules"
 CAPTURE_SIZE = (1280, 720)
-CLIP_FRAMES = 17
 TRAIN_ITERATIONS = 30_000
+# Only the native trainer's existing, precomputed legacy smoke fixtures use these.
+CLIP_FRAMES = 17
 SMOKE_STEPS = 4
 VIDEO_DEPS = {"av": "15.1.0", "pillow": "11.2.1"}
 
@@ -157,12 +158,12 @@ def preflight_cuda():
         raise RuntimeError("This single-GPU training workflow requires a 24 GB GPU.")
 
 
-def prepare_runtime(training_only=False, *, wan=True, lpips=True):
+def prepare_runtime(training_only=False, *, artifixer=False):
     if not training_only:
         command("git", "submodule", "update", "--init", "--checkout", "--", "preprocess/submodules/VGGT")
     lock = ROOT / "preprocess/video.lock"
     install = [UV, "pip", "install", "--python", sys.executable]
-    if wan:
+    if artifixer:
         command(*install, "-r", lock)
     else:
         command(*install, "-r", lock.with_name("video-core.in"), "-c", lock)
@@ -174,7 +175,7 @@ def prepare_runtime(training_only=False, *, wan=True, lpips=True):
         if os.environ.get("LD_LIBRARY_PATH"):
             libraries.append(os.environ["LD_LIBRARY_PATH"])
         os.environ["LD_LIBRARY_PATH"] = ":".join(libraries)
-        if wan:
+        if artifixer:
             os.environ["DIFFUSERS_ATTN_BACKEND"] = "native"
     os.environ["HF_ENABLE_PARALLEL_LOADING"] = "0"
     command(sys.executable, "-c", "from preprocess.runtime import preflight_cuda; preflight_cuda()")
@@ -196,8 +197,5 @@ def prepare_runtime(training_only=False, *, wan=True, lpips=True):
     stamp.write_text(digest.hexdigest())
     if not training_only:
         os.environ["PYTHONPATH"] = str(SUBMODULES / "VGGT")
-        imports = "from vggt.models.vggt import VGGT"
-        if wan:
-            imports += "; from preprocess.wan import WanRefiner"
-        command(sys.executable, "-c", imports)
-    download_weights(training_only=training_only, wan=wan, lpips=lpips)
+        command(sys.executable, "-c", "from vggt.models.vggt import VGGT")
+        download_weights()

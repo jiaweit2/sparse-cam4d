@@ -15,8 +15,6 @@ from loguru import logger
 import torch.nn.functional as F
 from torch.autograd import Variable
 from math import exp
-from torchmetrics import MultiScaleStructuralSimilarityIndexMeasure
-from torchmetrics.image import StructuralSimilarityIndexMeasure
 
 def l1_loss(network_output, gt, mask=None):
     if mask is None:
@@ -141,11 +139,16 @@ def _ssim(img1, img2, window, window_size, channel, size_average=True, mask=None
 
     return ssim_map_mean
 
-ms_ssim = MultiScaleStructuralSimilarityIndexMeasure(data_range=1.0)
+@lru_cache(maxsize=1)
+def _benchmark_ms_ssim():
+    # Importing torchmetrics also loads installed text models' dependencies.
+    from torchmetrics.image import MultiScaleStructuralSimilarityIndexMeasure
+
+    return MultiScaleStructuralSimilarityIndexMeasure(data_range=1.0)
+
+
 def msssim(rgb, gts):
-    # assert (rgb.max() <= 1.05 and rgb.min() >= -0.05)
-    # assert (gts.max() <= 1.05 and gts.min() >= -0.05)
-    return ms_ssim(rgb, gts).item()
+    return _benchmark_ms_ssim()(rgb, gts).item()
 
 """
 A wrapper class for the perceptual deep feature loss.
@@ -153,11 +156,13 @@ A wrapper class for the perceptual deep feature loss.
 Reference:
     Richard Zhang et al. The Unreasonable Effectiveness of Deep Features as a Perceptual Metric. (CVPR 2018).
 """
-import lpips
 import torch.nn as nn
 class PerceptualLoss(nn.Module):
     def __init__(self, net='alex', device='cuda', spatial=False, *, compile_head=False):
         super().__init__()
+        import lpips
+
+        self.normalize_tensor = lpips.normalize_tensor
         self.model = lpips.LPIPS(net=net, verbose=False, spatial=spatial).to(device)
         self.device = device
         self.compile_head = compile_head
@@ -174,7 +179,7 @@ class PerceptualLoss(nn.Module):
 
     def _features(self, image):
         scaled = self.model.scaling_layer(2 * image - 1)
-        return tuple(lpips.normalize_tensor(x) for x in self.model.net(scaled))
+        return tuple(self.normalize_tensor(x) for x in self.model.net(scaled))
 
     def fixed_alex(self, target, cache, view):
         return (_fixed_target(target, cache, view) and target.shape[0] == 1
@@ -186,7 +191,7 @@ class PerceptualLoss(nn.Module):
     def _distance(self, prediction, reference, size):
         distance = 0
         for i, layer in enumerate(self.model.lins):
-            difference = (lpips.normalize_tensor(prediction[i]) - reference[i]) ** 2
+            difference = (self.normalize_tensor(prediction[i]) - reference[i]) ** 2
             distance += F.interpolate(layer(difference), size=size, mode="bilinear", align_corners=False)
         return distance
 

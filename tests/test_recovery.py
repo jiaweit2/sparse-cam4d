@@ -17,7 +17,6 @@ from PIL import Image
 import torch
 
 from arguments import ModelHiddenParams, ModelParams, OptimizationParams, PipelineParams
-from preprocess import views
 from preprocess.utils.sfm_utils import store_ply_with_time
 from utils import checkpoints as saves
 from utils.data_utils import DeviceImageCache, EpochAwareStratifiedSampler
@@ -372,28 +371,15 @@ class RecoveryTests(unittest.TestCase):
 
     def test_wan_training_ignores_generated_pixels_even_next_to_observations(self):
         train, _, args = self.cpu_trainer()
-        cameras = json.loads((self.root / args.transforms_file).read_text())[::3]
-        target = cameras[-1]
-        target["file_path"] = "diffusion/frame_00002.png"
-        (self.root / views.ANCHOR_FILE).write_text(json.dumps(cameras))
-        (self.root / "images").mkdir()
-        files = {i: [self.root / f"images/cam{i:02d}_{t:04d}.png" for t in range(3)] for i in range(2)}
+        args.consensus_views, args.lambda_lpips = True, 0.
         masks = torch.zeros(3, 17, 19, dtype=torch.uint8)
         for t in range(3):
-            for paths in files.values():
-                Image.new("RGB", (19, 17), (30, 0, 50)).save(paths[t])
             masks[t, :, t::3] = 1
-            path = views.projection_path(self.root, t, target)
-            path.parent.mkdir()
-            image = Image.new("RGB", (19, 17))
+            path = self.root / f"preprocess/time_{t:04d}/diffusion/frame_00002.png"
+            image = Image.fromarray(np.repeat((255 * (1 - masks[t].numpy()))[..., None], 3, axis=2))
             image.putalpha(Image.fromarray(masks[t].numpy() * 255))
             image.save(path)
-        views.refine_views(lambda video, mask: np.full_like(video, 255), self.root, cameras, 3)
-        views.finish_scene(self.root, files, 3, len(cameras), wan=True, matched_video=False)
         saves.finish_stage(self.root, saves.PREPARED)
-        cfg = OmegaConf.load(args.config)
-        args.consensus_views = cfg.ModelParams.consensus_views
-        args.lambda_lpips = cfg.OptimizationParams.lambda_lpips
         self.check_masked_gradients(train, args, masks)
 
     def check_masked_gradients(self, train, args, masks):

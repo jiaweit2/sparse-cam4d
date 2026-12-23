@@ -43,11 +43,8 @@ def prepare(scene):
     frame = views._rig_frame(model, paths, size, h.GRID, [prior[c] for c in h.SOURCES])[2]
     ids = [h.RIG.index(c) for c in h.SOURCES]
     cameras = views.camera_path(poses[ids], k[ids], size, size, 0)
-    for cam, path in zip(cameras, paths, strict=True):
-        cam["file_path"] = f"images/{path.name}"
-    views._project_frames(scene, cameras, lambda t: frame, range(1), 1, size, views.projection_device("auto") or "cpu",
-                          None, wan=False, matched_video=True)
-    views.finish_scene(scene, clip, len(h.TIMES), len(cameras), real_only=True)
+    views.initialize_cloud(scene, cameras, frame, "auto")
+    views.finish_scene(scene, clip, len(h.TIMES))
     config = scene / "train.yaml"
     cfg = OmegaConf.load(config)
     cfg.OptimizationParams.iterations = STEPS
@@ -259,7 +256,7 @@ def main():
         prepare(output)
         return
     runtime.ensure_python(False, module="scripts.pp02_real")
-    runtime.prepare_runtime(wan=False, lpips=False)
+    runtime.prepare_runtime()
     output.mkdir(parents=True)
     with TemporaryDirectory(dir=output) as tmp:
         scene = Path(tmp) / "scene"

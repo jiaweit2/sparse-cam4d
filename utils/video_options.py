@@ -3,6 +3,12 @@ import os
 from pathlib import Path
 
 
+# Retained for the identity of existing captures and precomputed training data.
+LEGACY_PINS = {
+    "model": "Wan-AI/Wan2.2-TI2V-5B-Diffusers", "revision": "b8fff7315c768468a5333511427288870b2e9635",
+    "lora": "Perflow-Shuai/Wan2.2-5B-NonAR-DMD-4Step-LoRA-r64-iter1600",
+    "lora_revision": "3e23ff0e949cec32c3dce7213fc55e182c9f142c",
+}
 WAN_REFINEMENT = "appearance-v1"
 ENHANCED = "wan-enhanced"
 WAN_REFINEMENTS = {"wan": WAN_REFINEMENT, ENHANCED: "spatiotemporal-v1"}
@@ -28,7 +34,23 @@ def direct_path(image):
     return image.parent.parent / "guidance" / image.with_suffix(".npz").name
 
 
-def geometry_options(capture=None, *, preparing=False):
+def real_options(capture=None):
+    """Production is real-only. A missing saved mode used to mean Wan, never real."""
+    if capture is not None:
+        if (capture.get("virtual_supervision") != "real" or capture.get("views_per_gap") != 0
+                or "wan_refinement" in capture):
+            raise ValueError("Cannot resume a virtual or unmarked capture as real. Use its original checkout "
+                             "or start in a fresh --output directory without --resume.")
+        if LEGACY_PINS.keys() & capture.keys() and not LEGACY_PINS.items() <= capture.items():
+            raise ValueError("Changed or incomplete pinned Wan metadata in an older real capture")
+    options = geometry_options(capture)
+    if options["virtual_supervision"] != "real":
+        raise ValueError("Production accepts only SPARSECAM4D_VIRTUAL_SUPERVISION=real. "
+                         "Use scripts.artifixer after real-camera training for repair.")
+    return options
+
+
+def geometry_options(capture=None):
     trajectory = os.getenv("SPARSECAM4D_CAMERA_PATH")
     if trajectory is not None and trajectory not in ("linear", "arc150"):
         raise ValueError("SPARSECAM4D_CAMERA_PATH must be linear or arc150")
@@ -69,9 +91,6 @@ def geometry_options(capture=None, *, preparing=False):
         expected = WAN_REFINEMENTS.get(saved_supervision) if "video_policy" in capture else "consensus-v1"
         if saved_supervision not in WAN_REFINEMENTS or capture.get("wan_refinement") != expected:
             raise ValueError(f"Invalid wan_refinement in capture.json: {capture.get('wan_refinement')!r}")
-    elif preparing and saved_supervision == "wan":
-        raise ValueError("Legacy Wan preprocessing cannot certify multi-camera masks; keep the old scene "
-                         "and start in a fresh results directory without --resume")
     saved_edge = capture.get("vggt_edge", 518)
     saved_projection = capture.get("projection", "cpu")
     if (("vggt_edge" in capture) != ("projection" in capture)

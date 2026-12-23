@@ -119,7 +119,8 @@ class CalibrationTests(unittest.TestCase):
                 np.testing.assert_array_equal(p, self.poses)
                 np.testing.assert_array_equal(k, self.k)
                 self.assertFalse(report["accepted"])
-                self.assertTrue((model[:, 0] == 1).all() and (model[:, 1] == 0).all())
+                self.assertIsNone(model)
+                self.assertNotIn("photometric", report)
                 if n == 114:
                     self.assertEqual(len(report["fit_frames"]), 15)
                     self.assertEqual(len(report["validation_frames"]), 5)

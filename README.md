@@ -8,228 +8,302 @@
 > **CVPR 2026**
 
 This fork of [SparseCam4D](https://github.com/inspatio/sparse-cam4d) trains
-**one native 4D Gaussian scene per recording folder**. New video runs default
-to **`real`**: use the synchronized recordings and VGGT-1B initialization,
-without generating virtual videos. This avoids invented training targets,
-but cannot recover surfaces the cameras never saw.
+**one native 4D Gaussian scene per folder of synchronized recordings**. The
+video launcher uses only real photographs. It initializes geometry with
+VGGT, checks the camera calibration and trains the scene once.
 
-For overlapping rigs, `consensus` adds only corroborated projections.
-`direct` trains the same reconstruction, then checks real-camera texture
-against frozen renders before adjusting base color. Neither uses diffusion.
-The experimental `wan` and `wan-enhanced` modes explicitly opt into
-[Wan2.2 TI2V-5B](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B-Diffusers)
-with the [Perflow-Shuai NonAR DMD four-step LoRA](https://huggingface.co/Perflow-Shuai/Wan2.2-5B-NonAR-DMD-4Step-LoRA-r64-iter1600/tree/3e23ff0e949cec32c3dce7213fc55e182c9f142c).
-See [how the modes screen texture](#experimental-novel-views). Resuming keeps
-the saved mode, even for older Wan scenes.
+Optional [ArtiFixer feedback](#artifixer-feedback) uses **Wan2.1 14B in
+four-bit NF4** to repair renders of the trained scene. Only improvements
+supported by real photos, nearby angles and neighboring instants can enter a
+**separate** 4DGS checkpoint. The real model remains available for comparison.
+There is no pre-training video generation, second full training run or
+diffusion dependency at playback.
 
-## Download models only (optional)
+## Train from videos
 
-The launcher fetches the required weights automatically. `real`, `consensus`
-and `direct` need only VGGT (5.03 GB). To prefetch it, save
-[download_models.py](download_models.py) on Ubuntu and run it in that folder:
+Run from the root of a writable checkout containing these changes. The
+checked-out launcher uses that revision; do not substitute a launcher from
+an older `main`. Review the [project license](LICENSE), [Gaussian Splatting
+research license](LICENSE_gaussian_splatting.md), [VGGT terms](https://huggingface.co/facebook/VGGT-1B)
+and [third-party notices](preprocess/NOTICE) before use. ArtiFixer has
+[additional noncommercial terms](#artifixer-feedback).
 
-```bash
-python3 download_models.py --vggt-only
-```
+**Recordings.** Put 3–6 overlapping fixed-camera videos in one folder.
+Zero-pad names in physical rig order; sorting is lexicographic. Use distinct
+recordings with the same constant frame rate, start time, frame count,
+displayed resolution and square pixels. Use at least two frames and one
+video stream per file (MP4, MOV, MKV, AVI, M4V or WebM). Avoid stabilization,
+zoom, fisheye distortion and a blurry first frame. The decoder checks
+timestamps, not whether the action itself is synchronized.
 
-No checkout, packages, GPU, videos or training are needed. Add `--list` to
-preview paths and sizes. **Without `--vggt-only`** the standalone downloader
-still fetches the full Wan preset with Python 3.8+ and HTTPS:
-**25 files (40.12 GB)**: the 5B Diffusers model
-including UMT5, tokenizer and VAE, the rank-64 iteration-1600 adapter and
-settings, VGGT and Torchvision AlexNet for perceptual supervision. It does not
-download the duplicate native LoRA, install the training environment or
-start training.
+**Host.** Use x86-64 Ubuntu 22.04 or 24.04, a CUDA 12.4 compatible NVIDIA
+driver, Git, Python 3, GCC/G++ 9–13 and a checkout path without spaces. The
+single-GPU profile requires a 24 GB BF16-capable GPU. For dual T4, use Python
+with pip and exactly two visible Tesla T4s (SM 7.5), **each** with at least
+14 GiB total and 13.5 GiB free. VRAM is not pooled.
 
-The downloader and training share `~/.cache/sparsecam4d/models` across
-checkouts. Use the same Linux user and persistent disk. To choose another
-location, set `export SPARSECAM4D_MODEL_DIR=/absolute/persistent/path`
-before **both** commands. Rerun the same command after an interruption:
-it resumes `.part` files where supported and verifies SHA-256 before reuse.
-If verification fails, move the indicated file aside and rerun. A complete
-model cache needs no model downloads, though training still needs the code,
-dependencies and toolkit.
+The first run sets up a private Python 3.11 environment, local CUDA toolkit
+and native extensions under `.sparsecam4d/`. No system toolkit, Conda,
+COLMAP or FFmpeg CLI is required. Allow internet access for setup and at
+least 45 GB free for dependencies, builds and VGGT, **plus** scene data,
+checkpoints and any optional repair assets. Use persistent disk, not a RAM
+filesystem. Peak requirements depend on the scene.
 
-## Train from videos (Ubuntu, one RTX 4090)
+### Single scene on two T4s
 
-New runs use **1280×720 for 16:9 footage and 30,000 training iterations**.
-Real frames, projected views, Wan completions and 4DGS training targets use
-the same resolution. Other aspect ratios fit inside 1280×720 without cropping
-or stretching. Use originals at 720p or higher for detail: enlarging a
-lower-resolution recording cannot recover what the camera did not capture.
-
-**Only the bundled `pp_02_back_to_mat` scene:** from the root of a fresh
-clone of this fork, run this one command in Bash on the GPU host:
-
-```bash
-bash launch.sh 4DGS/pp_02_back_to_mat
-```
-
-This uses the five included videos and writes
-`~/4DGS-results/pp_02_back_to_mat/model/chkpnt30000.pth`. No other scene is
-trained. The checked-out launcher runs **that checkout**, including on a feature
-branch. It does not switch to `main`.
-
-**Four-camera PP02 comparison (02–05).** Use this instead of the five-input
-command above to cover the wider of the two consecutive four-camera subsets.
-Stage just those four recordings in a **new** directory, leaving the originals
-and camera 01 untouched. Keep the directory and links in place for resume.
+For example, use the four consecutive PP02 recordings 02–05. These commands
+create a new input folder of links, not copies. Keep it for resume. Substitute
+your own camera folder and omit `arc150` for a general rig.
 
 ```bash
 mkdir "$HOME/pp02-02-05" &&
   ln -s "$PWD"/4DGS/pp_02_back_to_mat/pp_02_back_to_mat_0[2-5]_*.mp4 "$HOME/pp02-02-05/"
-```
-
-**Recommended PP02 run**, from this checkout on the GPU host:
-
-```bash
+export SPARSECAM4D_GPU_PROFILE=dual-t4
 unset SPARSECAM4D_VIRTUAL_SUPERVISION
-SPARSECAM4D_CAMERA_PATH=arc150 bash launch.sh ~/pp02-02-05 ~/pp02-real
+python3 run.py ~/pp02-02-05 --check-input
+SPARSECAM4D_CAMERA_PATH=arc150 python3 run.py ~/pp02-02-05 --output ~/pp02-t4
 ```
 
-After interruption, use `bash launch.sh ~/pp02-02-05 ~/pp02-real --resume`.
-The final checkpoint is `~/pp02-real/pp02-02-05/model/chkpnt30000.pth`.
-For a **separate** measured-projection control, keep the same four inputs,
-frame schedule, grid and training budget:
+`--check-input` is a CPU decode/timing check with no model downloads.
+The last command is **full training**, not a smoke test. It writes
+`~/pp02-t4/model/chkpnt30000.pth`. `--output` is the exact scene directory
+unless `--batch` is used. Omit it for `output/<input-folder-name>`.
+Use a new location outside the recordings, runtime and model cache.
+`--frames N` uses the first N frames of every camera, **not fewer optimizer
+iterations**. For a short reconstruction check use the [PP02 real-only
+baseline](#pp02-real-only-reconstruction-baseline).
+
+### Single GPU or multiple scenes
+
+On a supported single GPU leave `SPARSECAM4D_GPU_PROFILE` unset. With
+`dual-t4` exported, the same batch interface uses the pair for each scene.
 
 ```bash
-SPARSECAM4D_CAMERA_PATH=arc150 SPARSECAM4D_VIRTUAL_SUPERVISION=consensus bash launch.sh ~/pp02-02-05 ~/pp02-consensus
+bash launch.sh 4DGS/pp_02_back_to_mat
+bash launch.sh ~/recordings ~/results
 ```
 
-`real` has no virtual cameras. The four virtual modes interpolate eight poses inside each of three gaps:
-**4 real + 24 virtual**, or 2,736 virtual images for 114 frames. This is
-an open arc, not a 360° orbit. The wrapper reports the horizontal span
-estimated from the current calibration. It interpolates azimuth, elevation,
-framing and apparent scale relative to the estimated focus, never adds coverage past
-the endpoints and rejects an unsupported rig or a span above 150°. The input
-folder determines the camera selection; the launcher never silently drops a view.
-The [PP02 holdout](#pp02-camera-03-holdout-no-training) found too little
-overlap for `direct` or either Wan mode. Do not lower their coverage gate.
+The first example uses all five bundled recordings and writes
+`~/4DGS-results/pp_02_back_to_mat/model/chkpnt30000.pth`. The second
+accepts either a single camera folder or a parent with one folder per scene.
+Do not mix layouts. It is equivalent to `python3 run.py ~/recordings --batch
+--output ~/results` after host setup. The shell wrapper can use apt with
+root or sudo for missing Ubuntu prerequisites. It never changes the driver.
+All inputs are checked and extracted before model setup. Scenes then train
+in name order, sharing dependencies and pretrained weights, not learned
+parameters. The launcher stops on the first error.
 
-For a short input check and a separate reduced-video trial:
+### Preparation and training
+
+Frames fit inside 1280×720 without cropping or stretching. For 16:9 sources
+the training resolution is 1280×720. Higher-resolution inputs can help;
+upscaling does not recover missing detail.
+
+1. One joint VGGT-1B prediction on the first synchronized frames establishes
+   a common scale, camera poses, intrinsics and depth. It runs in FP32 on one
+   T4. A separate depth estimator is not used.
+2. The rig check uses static tracks at 15–20 sampled times with separate
+   validation frames and locations. Each adjacent pair needs at least 24
+   distributed fitting tracks and 10 validation tracks. The median error must
+   fall by at least 0.25 pixel and 10%, without a median or p90 regression
+   above 0.1 pixel overall, per camera or per pair. Short clips and weak fits
+   keep the VGGT rig. Inspect `calibration.json` for the decision. Training
+   photos are not photometrically corrected.
+3. Independent camera unprojections share the two cards on CUDA. Up to
+   120,000 points initialize the scene. The same worker writes transforms
+   for every real frame and `train.yaml`, then exits before training.
+4. The native trainer runs 30,000 iterations with two real views per batch,
+   pose optimization, density control and a 600,000-point budget. On two T4s
+   each card renders and backpropagates one view. Gradients feed **one Adam
+   optimizer on GPU 0**. Each card budgets its own RGB/SSIM cache and
+   workspace. The log reports per-device counts, peaks and cache use.
+
+See [preprocessing](preprocess/README.md) for the data layout. There are no
+virtual training targets, distortion fields or LPIPS/AlexNet loss in this
+path. Training saves checkpoints, not encoded videos.
+
+| Environment variable | Default | Purpose |
+|---|---|---|
+| `SPARSECAM4D_GPU_PROFILE` | `single` | `dual-t4` enables the paired profile. Keep it on resume. |
+| `SPARSECAM4D_CAMERA_PATH` | `linear` | Interpolate camera centers and rotations for feedback. `arc150` checks a subject-centered open arc for exactly four ordered inputs, up to 150°. Neither adds training cameras. |
+| `SPARSECAM4D_VGGT_EDGE` | `518` | `672` uses more memory for a denser initialization grid; training size is unchanged. |
+| `SPARSECAM4D_PROJECTION` | `auto` | Use CUDA for unprojection with at least 1 GiB free, otherwise CPU. `cpu` and `cuda` force a path; VGGT still needs CUDA. |
+| `SPARSECAM4D_PREFETCH` | `1` | Stage the next training batch when memory permits. `0` loads on demand. |
+| `SPARSECAM4D_CONCURRENT_VIEWS` | `0` | On one GPU, `1` can overlap frozen SSIM target computation. Two T4s already render concurrently. |
+
+### Checkpoints and resume
+
+Repeat the original command with `--resume`, keeping the paths, recordings,
+GPU profile, `--frames` limit and scene files. Omit geometry overrides to
+reuse their recorded values. Examples:
 
 ```bash
-python3 run.py ~/pp02-02-05 --check-input --frames 20
-SPARSECAM4D_CAMERA_PATH=arc150 python3 run.py ~/pp02-02-05 --frames 20 --output ~/pp02-trial
+SPARSECAM4D_GPU_PROFILE=dual-t4 python3 run.py ~/pp02-02-05 --output ~/pp02-t4 --resume
+bash launch.sh ~/recordings ~/results --resume
 ```
 
-Only the first command is CPU-only. The second uses 20 real frames per
-camera and still runs all 30,000 training steps. Check `calibration.json`,
-camera order, overlap, actual action timing and sharpness. A short prefix
-may miss later motion.
+`capture.json` binds the input files and configuration. The launcher verifies
+`extracted.sha256`, `projected.sha256` or `prepared.sha256` for the latest
+completed stage. A verified geometry stage can finish transforms and
+configuration without rerunning VGGT. A prepared scene resumes directly into
+training. Completed scenes are skipped.
 
-**Your own videos:** upload them to `~/4DGS` and run from the checkout:
+Keep `model/chkpnt7000.pth`, `chkpnt15000.pth`, `chkpnt30000.pth` and their
+`.sha256` receipts. The newest valid save restores poses, optimizer, sampler
+and random states. Matching older rolling saves are still recognized. With
+no save, training restarts at step one; if saves exist but none validate,
+the launcher stops. No saves are pruned. GPU results need not be bit-identical.
+
+**Compatibility.** `SPARSECAM4D_VIRTUAL_SUPERVISION` must be unset or `real`
+for production. Existing matching real captures keep their hashes, including
+older manifests with unused model pins. `consensus`, `direct`, Wan2.2 5B
+and its LoRA, `wan-enhanced`, `--views-per-gap` and the virtual `--smoke`
+pipeline are retired from the launcher. Virtual, unmarked, lower-resolution,
+smoke and evaluation captures are not converted. Keep the original checkout
+for those runs or start a fresh scene. Never edit a saved manifest to change
+its mode.
+
+### Model downloads
+
+Training fetches only [VGGT-1B](https://huggingface.co/facebook/VGGT-1B)
+(5.03 GB). To prefetch or inspect the model lists without training:
 
 ```bash
-bash launch.sh ~/4DGS
+python3 download_models.py --list
+python3 download_models.py
+python3 download_models.py --artifixer --list
 ```
 
-**Without a checkout:** use this command **only after the reconstruction-first
-launcher is on `main`**. An older `main` can still start Wan by default.
-Until then, run `bash launch.sh` from the checkout containing these changes.
+`--vggt-only` is an alias for the default. `--alexnet` is a separate preset
+for optional benchmark perceptual loss. The downloader uses HTTPS, resumes
+partial files where supported and checks sizes and SHA-256 before reuse.
+Use the same `~/.cache/sparsecam4d/models` or set `SPARSECAM4D_MODEL_DIR`
+to the same absolute persistent directory for all commands. Move a reported
+corrupt file aside before retrying.
 
-```bash
-(f=$(mktemp) && trap 'rm -f "$f"' EXIT && curl -fsSL https://raw.githubusercontent.com/jiaweit2/sparse-cam4d/main/launch.sh -o "$f" && bash "$f" ~/4DGS)
-```
+## ArtiFixer feedback
 
-**Results:** `~/4DGS-results/<scene>/model/chkpnt30000.pth` for each scene.
-No manual clone, Conda activation, separate validation command or trial training run is needed.
+**Noncommercial research and development only.** Review
+[NVIDIA's model terms](https://huggingface.co/nvidia/ArtiFixer#licenseterms-of-use)
+before downloading. The separate **90.90 GB** preset verifies the
+[pinned source](https://github.com/nv-tlabs/ArtiFixer/tree/753543c2b39090c54517b8ed59f7f7c72fffbd6d),
+[distilled `artifixer-14b.pt`](https://huggingface.co/nvidia/ArtiFixer/tree/4d82a1472e8cae0e7b40a96c7fdda6c35cc2f5fc)
+(67.64 GB) and [Wan2.1 14B](https://huggingface.co/Wan-AI/Wan2.1-T2V-14B-Diffusers)
+configuration, tokenizer, UMT5 and VAE. This is the camera-conditioned
+ArtiFixer checkpoint, not plain Wan. No separate reconstruction or captioning
+model is used.
 
-* **Multiple scenes:** `~/4DGS/take01/01.mp4` through `05.mp4`, then the same
-  layout for `take02`, `take03`, etc. Five folders give five independent models,
-  not one 25-camera scene. Each immediate non-hidden folder must be a scene.
-* **One scene:** put the videos directly in `~/4DGS` (scene name `4DGS`), or
-  replace `~/4DGS` in the command with a single scene folder. Don't mix layouts.
-
-Use **3–6 synchronized videos per scene**, one per fixed camera, with substantial
-overlap. Number files in physical rig order (lexicographic, so zero-pad numbers).
-The launcher checks and extracts **all frames of all scenes** before loading
-the models, then calibrates, optionally projects views and trains each scene in folder
-name order for **30,000 iterations**. It shares the environment and pretrained
-weights, not the trained scenes. It stops on the first error, never edits the
-recordings and refuses existing scene outputs unless you pass `--resume`. To use
-a fresh results parent, append a second path, e.g. `bash launch.sh ~/4DGS ~/new-results`.
-
-### Two T4 GPUs: PP02 smoke and production
-
-Use a checkout containing the native dual profile on Linux with exactly two
-visible Tesla T4s (SM 7.5). Each must report at least 14 GiB total and 13.5 GiB
-free. Memory is **not pooled**. Use the four-camera `~/pp02-02-05` directory
-staged above, and put the checkout, model cache and scene outputs on disks with
-room for the [model downloads](#download-models-only-optional), build and
-intermediate images. The model cache takes 5.03 GB without Wan, 40.12 GB
-for the full Wan preset. The native entry
-point requires Python with pip, Git, GCC/G++ 9–13 and an NVIDIA driver compatible
-with CUDA 12.4. It installs a private Python environment and CUDA toolkit;
-it does not change the notebook environment.
+Start from a **completed dual-T4 real scene** with the prepared data, fitted
+poses and verified final checkpoint. `--left` is the zero-based index of the
+first of two adjacent cameras in sorted filename order. For the four-input
+example above, `--left 0` selects recordings 02 and 03. Supply their **measured
+optical-center separation in meters**; VGGT coordinates are not metric.
+Provide a short, factual caption.
 
 ```bash
 export SPARSECAM4D_GPU_PROFILE=dual-t4
-export SPARSECAM4D_CAMERA_PATH=arc150
-unset SPARSECAM4D_VIRTUAL_SUPERVISION
-python3 run.py ~/pp02-02-05 --check-input --frames 17
+unset SPARSECAM4D_VIRTUAL_SUPERVISION SPARSECAM4D_CAMERA_PATH
+python3 download_models.py --artifixer 14b
+read -r -p 'Measured baseline in meters: ' baseline_m
+python3 -m scripts.artifixer ~/pp02-t4 --frame 49 --count 1 \
+  --left 0 --baseline-m "$baseline_m" --caption "A dog near a mat."
 ```
 
-This checks decoding and timestamps on CPU. For a **short real-only training
-and render check**, use the [PP02 reconstruction baseline](#pp02-real-only-reconstruction-baseline)
-below, not `--frames` (which still trains for 30,000 steps).
+`--model 14b` is the default for new rounds. `--frame` is zero-based;
+`--count` can span any consecutive interior range with a real frame on
+**each** side. For example, `--frame 45 --count 9` evaluates 45–53 using
+44–54 for context. Use a new round or an unused output scene for a different
+request. For **surface repair instead of color**, add `--repair-surfaces`
+to the chosen feedback command before starting it.
 
-**Optional Wan smoke only:**
-`--smoke` requires explicit `wan-enhanced`, not `real`, `consensus` or
-`direct`. It is not a prerequisite for training. Expect the current PP02
-rig to stop at the [coverage gate](#pp02-camera-03-holdout-no-training)
-before generation. The inline override below does not change subsequent runs.
+### What runs and what can change
+
+- The fitted scene renders a 25-pose sweep between the real cameras at each
+  instant. Native rendering and visibility checks distribute independent
+  cameras across the cards. A sliding three-instant check looks for geometric
+  support and a possible improvement **before loading the generator**. A
+  skipped center can still supply context for a neighbor. If no window
+  qualifies the command stops without inference or a new checkpoint.
+- Each model input contains all 25 native RGB/opacity views, calibrated rays
+  and both real photos from that same instant, center-cropped to 512×288.
+  The model never sees motion as camera travel. The launcher stages UMT5
+  layer by layer and reuses verified prompt embeddings for identical captions,
+  assets and runtime versions. It memory-maps the checkpoint, packs each
+  block projection once with `bitsandbytes==0.47.0` (NF4, 64 weights per scale)
+  and copies packed data with independent quantization state to each T4.
+- The replicas process different instants concurrently. Each keeps its
+  seven-latent sequence intact, with FP32 VAE and four steps of FP16
+  memory-efficient attention. An odd last instant runs once. Models are
+  reused across batches. Native scenes and diffusion replicas are released
+  between phases; real-camera training never competes with inference for VRAM.
+- Seven interior probes are checked against real projections, adjacent
+  tested angles and both neighboring instants. Static points require stable
+  visibility and correspondence. Moving color candidates require matching
+  real and generated motion tracks and receive lower weight. Conflicts veto
+  admission. All real cameras in the window participate in the final checks,
+  not just the two model references.
+
+**Color (default):** four bounded updates affect only base color (DC), by
+at most four RGB levels per round. Real and masked repair derivatives run on
+separate cards; one update rejects opposing gradients. Empty rays cannot
+gain coverage in this mode. A nonzero generated contribution, better repair
+RGB error and no increase in aggregate real RGB error are required.
+
+**Surfaces (`--repair-surfaces`):** add at most 32 time-local Gaussians per
+requested instant for small gaps with opacity below 0.75, including zero.
+The original real scene must supply stable depth, both real projections must
+agree and no visible photograph may contradict the result. Positions come
+from that geometry, never from generated RGB or previous additions. Color
+weights real observations 3:1 over the generator. Peak opacity is at most
+0.5. Zero velocity and a quarter-frame temporal scale keep additions out
+of adjacent recorded frames. Existing splats and poses stay fixed.
+
+The parent and reloaded surface candidate render concurrently. Every selected
+ray must gain coverage and improve RGB agreement. No real frame may have a
+higher RGB RMSE, and no real pixel's error may increase by more than two
+levels. These are fitting checks, **not held-out quality measurements**.
+Neither mode guarantees better detail, recovers unseen backsides or corrects
+arbitrary moving shapes. Missing assets, invalid hardware or a failed check
+stop the round rather than substituting a model or publishing a false success.
+
+### Repair outputs, storage and resume
+
+Results go to `~/pp02-t4/artifixer/round-0001/`. Keep the following files:
+
+- `request.json` binds the base and parent checkpoints, cameras, times, model,
+  revision, quantization, seed and options. `sweep-*.npz` and `.sha256`
+  receipts keep native RGB/opacity/depth for the two endpoints and seven
+  probes, the seven predictions and both photos. This is **18,579,456 raw
+  bytes per generated instant**, including context instants, instead of
+  52,494,336 for a full sweep cache. Existing verified full sweeps are readable.
+- `support.json` and `confidence.npz` record skipped windows, accepted and
+  rejected pixels, confidence and, for surface repair, selected additions.
+  Allow another 4.13 MB per requested instant for confidence. RAM use is
+  bounded by sliding windows and inference pairs; temporary full model inputs
+  on disk can reach about 32 MB per needed instant before inference.
+- Successful rounds add `scene.pth` and `result.json` with hashes, fitting
+  errors and changed DC entries or added splats and opacity. These two files
+  can render without the generator or its weights. This is **not** an Adam
+  recovery checkpoint.
+
+Repeat the **identical** feedback command with `--resume` to reuse verified
+sweeps. For an existing 1.3B round only, use `--model 1.3b --resume` and
+its matching `python3 download_models.py --artifixer 1.3b` assets if needed.
+A different model cannot resume the request. To retry rejected work with
+new options, move the failed round aside first; do not change its manifest.
 
 ```bash
-SPARSECAM4D_VIRTUAL_SUPERVISION=wan-enhanced python3 run.py ~/pp02-02-05 --smoke --output ~/pp02-t4-smoke
+SPARSECAM4D_GPU_PROFILE=dual-t4 python3 -m scripts.artifixer \
+  ~/pp02-t4/artifixer/round-0001/scene.pth --frame 49 --render-to ~/pp02-frame49-round1
 ```
 
-This runs the **actual** 17-frame Enhanced pipeline (24 virtual poses, 408 virtual
-images, no camera downsampling), then four trainer iterations with a one-step
-warmup. Step two pairs a real frame with a same-time virtual view containing
-**both measured pixels and admitted Wan texture**. It prefers moving texture,
-falling back to static texture. If none qualifies, smoke fails rather than
-reporting success on measured pixels alone. The trainer isolates the generated
-pixels' contribution to the Gaussian base-color (DC) gradient and requires it
-to be finite and nonzero. It also checks a distortion-field gradient, finite
-losses and gradients, and three actual Adam updates.
+This renders RGB only, writing `00.png` through `24.png` in pose order to a
+new directory. To refine the updated scene, run feedback against `~/pp02-t4`
+with `--round 2` instead of `--resume`. Each round requires the previous
+accepted checkpoint and writes a new directory. The original `model/` and
+production recovery state remain unchanged.
 
-The launcher checks `model/smoke.json` for the prepared scene digest, step
-count, finite results, both GPUs' peak allocations and the step-two `wan`
-counts (`measured_pixels`, `static_pixels`, `moving_pixels`,
-`generated_dc_nonzero`). Receipts without this proof do not pass. This
-exercises both generation passes and the training path; it is **not** a
-quality evaluation or a trained checkpoint. Smoke refuses `--batch`, `--resume`, `--check-input`
-and frame limits other than 17. Repeat in a new directory, not the old one.
-
-To train on the real cameras, keep `dual-t4` and `arc150` as above. Only
-use the second command to recover a production run:
-
-```bash
-python3 run.py ~/pp02-02-05 --output ~/pp02-t4
-python3 run.py ~/pp02-02-05 --output ~/pp02-t4 --resume
-```
-
-This uses every input frame and the normal 30,000 steps. The final checkpoint
-is `~/pp02-t4/model/chkpnt30000.pth`. For a matched control, set
-`SPARSECAM4D_VIRTUAL_SUPERVISION=consensus` and use a separate output
-directory. Do not change the GPU profile
-on resume. Existing captures without a profile are single-GPU captures.
-
-FP32 VGGT runs on both cards over contiguous timestamp ranges. They use one
-time-zero scale reference, one fixed calibration and one virtual color model.
-Each worker reads a neighboring frame across the split for depth checks but
-only writes its own timestamps. `real` needs only the first VGGT prediction.
-Only for Wan generation, one process keeps the checked FP16 Wan transformer on
-GPU 0 and the FP32 VAE on GPU 1. It streams UMT5 blocks in FP32 before loading
-those models, probes memory-efficient attention and preserves full attention
-context. Neither card needs to hold all model weights at once.
-
-During training, GPU 0 renders a real anchor while GPU 1 renders its real or
-same-time virtual partner. Both views contribute to **one** optimizer on GPU 0;
-only real views supply densification statistics. The batch size and step count
-do not double. Each GPU budgets its own image cache and transient workspace.
-Check the per-device view counts, peak allocations and cache reports in the log.
+## PP02 controls
 
 ### PP02 real-only reconstruction baseline
 
@@ -242,25 +316,23 @@ SPARSECAM4D_CAMERA_PATH=linear SPARSECAM4D_VGGT_EDGE=518 SPARSECAM4D_PROJECTION=
 python3 -m scripts.pp02_real ~/pp02-real-eval
 ```
 
-This installs the native core runtime and fetches only VGGT weights. The
-four-camera rig uses frames **0–43** and the same early calibration checks
-as the projection holdout. If the fit is rejected, the original VGGT poses
-remain in use; check `calibration.accepted`, `reason` and `pair_counts` in
-`control.json`. Camera 03 is absent from both the frame-45 initialization
-cloud and all 27 training images (02, 04 and 05 at **45–53**). There is no
-virtual trajectory, generation, appearance transfer or coverage requirement.
-The 20% gate for `direct` and Wan is unchanged.
+This installs the native core runtime and fetches only VGGT. The four-camera
+rig uses frames **0–43** for calibration. If the fit is rejected, the original
+VGGT poses remain in use; inspect `calibration.accepted`, `reason` and
+`pair_counts` in `control.json`. Camera 03 is absent from the frame-45
+initialization cloud and all 27 training images (02, 04 and 05 at **45–53**).
+There is no virtual trajectory, generation, repair or coverage requirement.
 
 The native trainer runs **401 real pairs, 400 Adam updates** before any
 densification or pose optimization. It renders the fixed camera-03 pose at
 all nine matching times before and after fitting. This is a short baseline,
-not convergence, a Wan smoke test or a resumable checkpoint.
+not convergence or a resumable checkpoint.
 
-* `control.json` records the initial point cloud hash, real/virtual view
+- `control.json` records the initial point cloud hash, real/virtual view
   counts, nonzero finite DC gradients before reduction and peak memory per
   GPU, Adam updates, changed base colors and per-frame opaque pixel counts
   (alpha at least 0.95, **not** corroboration).
-* `predictions.npz` contains both RGB clips. Only after they are saved does
+- `predictions.npz` contains both RGB clips. Only after they are saved does
   the scorer decode the withheld action. `report.json` compares `initial` and
   `trained` against uncorrected camera-03 RGB over **all pixels**, moving
   subject and quiet background, including edge, drift and timing controls.
@@ -295,23 +367,21 @@ subject matched the next truth frame slightly better than the correct one
 (34.40 vs. 34.92 MAE). This does not establish a timing offset. Calibration
 retained the original VGGT poses: cameras 02–03 had only 7 fitting and
 2 validation tracks, below the respective minimums of 24 and 10. This is
-a short reconstruction baseline, not a comparison against Wan or direct
-texture.
+a short reconstruction baseline, not evidence for or against ArtiFixer.
 
 ### PP02 camera-03 holdout (no training)
 
-Use [the bounded diagnostic](scripts/pp02_holdout.py) to screen projection
-support **before** a training run. It reads the bundled recordings directly.
-For a standalone `direct` check on a two-T4 host (Torch 2.6.0 / CUDA 12.4),
-without Wan or the training extensions:
+Use [the standalone diagnostic](scripts/pp02_holdout.py) to count projection
+support on two T4s without the training extensions. `direct` below applies
+**only to this diagnostic**, not to `run.py`.
 
 ```bash
 git submodule update --init --checkout -- preprocess/submodules/VGGT
 uv venv --python 3.11.13 .sparsecam4d/holdout
 uv pip install --python .sparsecam4d/holdout/bin/python -r preprocess/video-core.in -c preprocess/video.lock
-export PYTHONPATH="$PWD/preprocess/submodules/VGGT"
-export SPARSECAM4D_GPU_PROFILE=dual-t4 SPARSECAM4D_CAMERA_PATH=arc150
-export SPARSECAM4D_VGGT_EDGE=518 SPARSECAM4D_PROJECTION=auto
+PYTHONPATH="$PWD/preprocess/submodules/VGGT" \
+SPARSECAM4D_GPU_PROFILE=dual-t4 SPARSECAM4D_CAMERA_PATH=arc150 \
+SPARSECAM4D_VGGT_EDGE=518 SPARSECAM4D_PROJECTION=auto \
 SPARSECAM4D_VIRTUAL_SUPERVISION=direct \
 .sparsecam4d/holdout/bin/python -m scripts.pp02_holdout \
   ~/pp02-holdout-work ~/pp02-holdout-report --download
@@ -335,496 +405,12 @@ and 5,035,168 were unsupported. Even the subject support upper bound allowed
 only 90 consecutive-frame pairs, below 512. This is a **projection diagnostic**,
 not a held-out render or evidence of a quality gain.
 
-To test Wan separately, install `-r preprocess/video.lock` in the same
-environment, use `SPARSECAM4D_VIRTUAL_SUPERVISION=wan-enhanced` with
-`HF_ENABLE_PARALLEL_LOADING=0 DIFFUSERS_ATTN_BACKEND=native`, and add `--wan`.
-Before downloading or running Wan (at most 21 calls), `three_source.subject_support_upper_bound`
-in `report.json` must allow at least 512 subject pixels in five frames,
-512 spatial edge pairs and 512 same-pixel consecutive-frame pairs. This
-counts potentially verifiable static **or** moving hints in the fixed region,
-not guaranteed admissions or measured improvements.
+## Original benchmark workflow
 
-Read `report.json` and the support sheets, not just the exit status. With
-`--wan`, the evaluator compares accepted texture and its projected reference
-on the same pixels against camera 03. It checks RGB, edges and temporal drift
-on the moving subject and quiet background, plus one-frame timing offsets on
-the subject. `NO-GO` includes insufficient evidence and geometry-only runs;
-inspect `reason` and the rejected poses. Even `REVIEW ONLY` is a short
-generation check, not a rendered 4DGS quality comparison or training approval.
-
-### Geometry and training options
-
-The usual command enables **automatic CUDA projection and next-batch
-read-ahead**. To try the higher-detail geometry grid and concurrent target
-computation on a **new** scene:
-
-```bash
-SPARSECAM4D_VGGT_EDGE=672 SPARSECAM4D_CONCURRENT_VIEWS=1 \
-  bash launch.sh ~/4DGS ~/new-results
-```
-
-| Variable | Default | Behavior |
-|---|---|---|
-| `SPARSECAM4D_GPU_PROFILE` | `single` | Use `dual-t4` only for the [two-T4 workflow](#two-t4-gpus-pp02-smoke-and-production). Both cards must remain visible throughout. |
-| `SPARSECAM4D_VIRTUAL_SUPERVISION` | `real` | `real` skips virtual views and distortion fields. `consensus` adds measured projections; `direct` adds a final verified real-color pass. `wan` generates temporal completions; `wan-enhanced` adds spatial generation and motion checks. |
-| `SPARSECAM4D_CAMERA_PATH` | `linear` | `arc150` uses a calibrated, subject-centered open arc for four ordered inputs. `linear` interpolates centers and rotations between adjacent cameras. |
-| `SPARSECAM4D_PROJECTION` | `auto` | Back-project and depth-test on CUDA in bounded batches when at least 1 GiB is free after VGGT, otherwise use the CPU reference. Set `cpu` or `cuda` to force either path. VGGT and Wan still require CUDA. |
-| `SPARSECAM4D_VGGT_EDGE` | `518` | For 16:9 footage, `672` changes VGGT's grid from 518×294 to 672×378. It costs more memory and may improve depth detail; Wan and training still use 1280×720. |
-| `SPARSECAM4D_PREFETCH` | `1` | Decode misses in CPU threads and, when memory permits, upload the next batch from pinned RAM on a separate CUDA stream. Set `0` to load on demand. |
-| `SPARSECAM4D_CONCURRENT_VIEWS` | `0` | Single GPU only: set `1` to overlap the second view's uncached, frozen SSIM or (legacy Wan resumes only) AlexNet targets with the first view on a separate CUDA stream when memory permits. Dual T4 already renders the pair concurrently. |
-| `SPARSECAM4D_COMPILE` | `0` | Legacy Wan resumes only: set `1` to compile the spatial AlexNet LPIPS loss head. The first use checks outputs and gradients against eager execution and logs a fallback if compilation or parity fails. |
-
-`capture.json` records `gpu_profile`, `virtual_supervision`, `trajectory`, `views_per_gap`,
-`vggt_edge`, `projection` and the new `video_policy: matched-v2`.
-Keep the same GPU profile and leave geometry and supervision overrides unset
-on `--resume` to reuse each scene's settings.
-Conflicting overrides stop the launcher. You can change the three training
-switches on resume. Compilation adds startup cost; compare the logged steps/s
-and peak memory on your own hardware.
-
-**Recovery:** `wan-enhanced` records `"wan_refinement": "spatiotemporal-v1"`;
-explicit `wan` uses `appearance-v1`. Omitting the mode on resume always reuses
-the saved policy, not the current default. Binary and graded masks are not interchangeable.
-Existing scenes without `video_policy` keep their original trajectory, sampling,
-normalization and initialization. `matched-v1` keeps its first-frame calibration
-and uncorrected colors, including on interrupted preprocessing. `consensus-v1` keeps its binary mask only,
-without the texture loss. Already prepared 720p scenes without `wan_refinement` in Wan
-mode (including those without `virtual_supervision`) keep their original RGB
-targets, LPIPS and checkpoint hashes on resume. Missing geometry fields mean
-518 and CPU projection. Incomplete legacy Wan preprocessing cannot establish
-multi-camera mask provenance and will not resume. To get masked Wan targets
-or change modes, use a **fresh results directory** without `--resume`. Do not
-edit the manifest or reuse old projections.
-
-### Checkpoints and resume
-
-**Moving from a lower-resolution run:** start in a new results directory, e.g.
-`bash launch.sh ~/4DGS ~/4DGS-results-720p` without `--resume`. The launcher
-preserves the input dimensions in `capture.json` as `size` and records the
-fitting box as `"capture_size": [1280, 720]`. It rejects missing or different
-profiles on resume, including old 480p scenes. It does not convert or
-overwrite those images or checkpoints. Pretrained model files are reusable.
-
-Training saves model checkpoints **without encoding video**. Only `direct`
-adds frozen verification renders before the final save. Neither training nor
-resume invokes the separate [render.py](render.py) tool.
-
-To continue, rerun the same command with **`--resume` last**:
-
-```bash
-bash launch.sh 4DGS/pp_02_back_to_mat --resume
-```
-
-For a batch with a custom results parent, use `bash launch.sh ~/4DGS ~/new-results --resume`.
-Keep the original paths, recordings, options, and complete scene folders on persistent
-disk. The launcher checks the recording and prepared data hashes, skips completed
-scenes and finished preprocessing stages, and starts any remaining scenes in the
-batch. An interrupted single-GPU pass restarts **that pass**, not an individual window.
-Enhanced mode hashes the original temporal completions separately from the
-spatial proposals' selected targets and confidence. An interrupted spatial
-pass reuses the temporal outputs. Once `spatial.sha256` validates, resuming
-verification or rechecking masks needs no VGGT checkout, VGGT weights or Wan
-weights. The launcher still runs `refine` to verify masks and finalize the
-scene, then trains. As on a training-only resume, appearance supervision
-still needs AlexNet. A mixed batch also loads any models its other scenes need.
-
-For `wan-enhanced`, `prepared.sha256` distinguishes the combined verifier from
-both original and motion-only masks, even when the PNGs are identical. Neither
-older verifier compared temporal RGB directly to the camera hint; the original
-also let generated holes affect motion scores. With no `model/` directory,
-`--resume` rechecks either older version from the verified spatial stage
-without rerunning Wan. Keep `spatial.sha256` and its inputs, including `temporal/`.
-With an existing `model/`, the launcher warns and retains the saved masks and
-checkpoint identity. Use a fresh output to apply both checks to such runs.
-
-For **dual-T4 Enhanced production** keep `preprocess/wan-progress/` with the
-scene. Within an interrupted generation pass, verified camera/window jobs
-(temporal) or complete timestamps (spatial) restore the corresponding noise
-generator state. A missing or corrupt receipt or output reruns that job.
-Changed completed-stage inputs or calibration still fail the scene hash check.
-
-The video trainer writes only **`chkpnt7000.pth`, `chkpnt15000.pth` and the
-final `chkpnt30000.pth`** under each scene's `model/`. Keep their `.sha256`
-receipts. Each file is published atomically. No rolling checkpoints are
-created or pruned. Existing `recovery-<step>.pth` files from matching 720p
-runs remain eligible for resume.
-
-`--resume` skips corrupt or incomplete saves and continues after the newest
-verified one, restoring the optimizer, distortion fields, poses, sampler and
-random states. Work since that save is repeated. If a new run stops before
-7,000 with no save, training restarts at step 1 using the prepared scene.
-If saves exist but none validate, the launcher stops rather than silently
-restarting. Legacy runs without recovery metadata require a fresh output
-path; GPU kernels need not reproduce bit-identical results.
-
-**Single-GPU host requirements.** Use x86-64 Ubuntu 22.04 or 24.04 with a working
-NVIDIA driver for CUDA 12.4 (550.54.15 or newer recommended), Bash, curl, HTTPS access
-and a free 24 GB GPU with BF16 support. The launcher targets hosts with about
-15 GiB of system RAM by mapping checkpoints from disk and limiting the training
-image cache. **Peak RAM, VRAM and runtime have not been measured on a 4090.**
-Leave headroom for CUDA builds, model activations and Gaussian growth. Store
-models and results on disk, not a RAM-backed filesystem. Budget **at least
-80 GB free** for the environment, caches and full Wan preset
-(45 GB for `real`, `consensus` or `direct`),
-**plus space for all scenes' images, projections and checkpoints**.
-For example, 210 frames from five cameras with four virtual views at 720p
-represent about 5.59 GiB of uncompressed RGB and RGBA training targets.
-PNG sizes vary with content. `direct` also stores compressed source
-correspondences, hint RGB and depth per virtual image. Wan keeps projected and completed RGBA, guidance
-images, sparse correspondence arrays, appearance masks and real-frame copies.
-Enhanced mode also retains temporal RGBA and spatial agreement scores.
-The four-camera preset generates six times as many virtual images as the
-five-camera virtual preset. Budget extra disk and inference time accordingly.
-
-The [launcher](launch.sh) uses apt as root or via sudo **only for missing** `git`, `python3`,
-`python3-venv`, `build-essential` and `ca-certificates`. It starts with
-`/usr/bin/python3` even if Conda is active. The standalone download maintains
-a dedicated clone of this fork's `main` at `~/.sparsecam4d-launcher-wan22-5b`,
-only fast-forwards a clean managed clone and leaves earlier launcher caches alone.
-Use a writable checkout path without spaces for CUDA builds.
-
-No preinstalled CUDA toolkit, Conda, FFmpeg CLI or COLMAP is required. The
-launcher does not install or change the driver. First run needs internet
-access to GitHub, PyPI, NVIDIA, Hugging Face and PyTorch's download host.
-The model downloader uses public HTTPS endpoints on Hugging Face and
-PyTorch's download host. Review the original
-project and weight licenses, including [VGGT's noncommercial terms](https://huggingface.co/facebook/VGGT-1B).
-
-**Recording requirements.** Use the same constant frame rate, start, frame
-count and displayed resolution, square pixels, and at least two frames.
-MP4, MOV, MKV, AVI, M4V and WebM containers with one decodable video stream
-are supported. Keep cameras, zoom and focus fixed; avoid fisheye distortion,
-digital stabilization and a blurry first frame. The wrapper checks decoded
-timing and dimensions, **not** whether the action is in sync. Trim or
-synchronize recordings before running. It will not guess offsets, drop
-frames to match the shortest clip, or switch generators on failure.
-
-### Experimental novel views
-
-**Matched training.** All five modes use the same fixed rig and first
-synchronized VGGT batch for initialization (up to 120,000 points), real-camera
-normalization, seeds, frame schedule, resolution, batch size two, 30,000 steps
-and 600,000 Gaussian budget. Constructing virtual distortion fields does not
-advance the Gaussian time RNG. First-frame real views supply the validation
-camera list; these are **not held out**. `real` needs no subsequent VGGT
-predictions, projections, Wan, AlexNet or distortion fields.
-
-**Fixed calibration (`matched-v2`).** Start from VGGT's first-frame rig. Use
-15–20 evenly spaced synchronized times (15 fit + 5 validation for a full
-PP02 recording). Require recurring mutual RootSIFT matches outside moving
-patches. Reserve different times **and** exclude tracks within six pixels
-of held-out locations across every pair. Fit one camera rig and triangulated
-landmarks with robust sparse bundle adjustment, fixing camera zero's pose,
-the first baseline length, principal points and focal aspect ratios.
-Keep VGGT's original scale reference for every depth map.
-
-Each adjacent pair needs at least 24 distributed fit and 10 held-out tracks.
-Reject weak parallax, nearly planar support, excessive pose/focal changes or
-an invalid requested arc. On the same unseen tracks the overall median
-reprojection error must fall by at least 0.25 pixel **and** 10%; neither
-median nor p90 may worsen by over 0.1 pixel overall, per pair or per camera.
-Otherwise, including for clips shorter than 15 frames, retain the VGGT rig.
-The selected rig stays fixed during generation. This check measures geometry,
-not render quality. `calibration.json` records the original and selected
-rigs, sample times, pair counts, decisions and any compared [median, p90]
-errors in fitted-image pixels. Camera indices in this report start at zero.
-
-Separate held-out checks can approve fixed RGB gains and offsets for the
-virtual projection sources and spatial sweep endpoints. Only static
-patches reprojecting within two pixels are eligible. Weak coverage, clipping,
-unsafe changes or insufficient independent color improvement keep identity.
-VGGT inputs, first-frame point colors, real training targets and recordings
-are always uncorrected. The calibration report is included in recovery hashes.
-
-**Consensus (also used by `direct` and both Wan modes).** VGGT supplies the initial rig and
-predicts depth from all real cameras **at each timestamp**. The wrapper aligns
-depth scale to the original baselines before comparing three frames. In static
-neighborhoods (RGB spread at most 12/255, reliable neighboring depth within 2%),
-an isolated depth jump beyond 8% loses its vote. Motion, depth boundaries and
-unbracketed endpoints bypass this veto. No prior RGB or depth is copied forward.
-Only reliable, depth-continuous interiors get bilinear depth upsampling. A
-per-camera z-buffer locates the surface; back-projecting the target pixel
-center into each source gives subpixel RGB. Reject footprints crossing
-untrusted samples or depth edges rather than averaging through them.
-Each camera contributes at most one frontmost sample per pixel. Even an
-untrusted foreground blocks farther surfaces. At least two trusted samples
-must lie within 2% of the nearest depth. If their spread exceeds 24 levels
-in any 8-bit color channel, the pixel is rejected. Otherwise the target is
-their mean RGB. Agreement cannot rule out shared depth or calibration errors.
-
-Alpha in `preprocess/time_*/projected/*.png` is a training mask. Real views
-keep full-frame L1 and SSIM. The geometry-bearing virtual objective uses
-2% of the real L1 coefficient on measured pixels only, averaged over the
-**entire** image after masking. Sparse masks
-contribute proportionally less. The expected virtual fraction of all draws
-is **half the mean observed area** across virtual images, including zeros.
-Draws favor higher coverage, are spread along time and exclude empty masks.
-Each virtual draw is paired with a simultaneous real frame; spare batches are
-real-only. Epoch and offset replay the same pairs on resume. No generated area
-counts toward this quota. Progress shows `PSNR=-` for a virtual
-sample. `consensus` does not fill holes or download or run Wan, LoRA or AlexNet.
-
-**Direct real-camera texture (opt-in).** For a rig with sufficient overlap:
-
-```bash
-SPARSECAM4D_VIRTUAL_SUPERVISION=direct bash launch.sh ~/4DGS ~/4DGS-results-direct
-```
-
-`direct` requires at least 20% measured pixels in **every** virtual frame.
-Below that floor preprocessing stops. Use a fresh `real` or `consensus` run
-instead of loosening the gate. With sufficient coverage, the reconstruction
-is trained exactly as in `consensus`. Single-camera hints are separate from
-the training images and sampler. Both the projection and prepared scene
-hashes cover their `guidance/*.npz` files.
-
-After the last training step, `direct` renders the frozen reconstruction at
-the original virtual poses, without distortion. A same-time source hint needs
-rendered opacity of at least 95%, depth agreement within 2%, and matching
-RGB and local patches. Static hints must keep the same source point across
-three times; moving ones need synchronized forward/backward tracks as below.
-An adjacent virtual pose must agree on that point and motion class; a
-conflicting neighbor vetoes it. Endpoints and unsupported holes never supply
-targets. The **real hint**, not the rendered prediction, supplies the color.
-
-The trainer streams one view at a time on the optimizer GPU, accumulating
-confidence-weighted residuals before one capped adjustment to Gaussian base
-color (DC, at most three 8-bit levels per channel). No later optimizer step
-can feed this change into geometry, motion, pose, opacity, higher-order color
-or distortion. Zero admissions leave the model unchanged. The final
-checkpoint's `parameters[11]["sparsecam4d"]["direct_texture"]` records
-`hints`, `static`, `moving`, `rejected`, `changed_dc` and the exact
-`baseline_dc` tensor for comparison at identical poses and times. Resuming
-an earlier milestone repeats the terminal pass; a verified final checkpoint
-is not corrected twice.
-
-**Temporal pass (both Wan modes).** To run only this generator, without
-the enhanced spatial sweep or moving-texture supervision:
-
-```bash
-SPARSECAM4D_VIRTUAL_SUPERVISION=wan bash launch.sh ~/4DGS ~/4DGS-results-wan
-```
-
-Wan is not camera-aware: the same multi-camera projections define each
-view and its observation mask. Wan requires at least 20% corroborated
-coverage in every virtual frame. All views use the same source-frame windows
-(0–16, 12–28, 24–40, …), shortened at the end. Each window starts from
-the real projections at those timestamps, never a previous completion.
-The windows share five frames of context. The earlier window supplies the
-first three shared frames and the later window supplies the last two.
-No generated motion is carried into the next window as evidence.
-
-Only holes and low-confidence regions use generated RGB. A clean, single-camera
-projection can supply a same-frame hint (`guidance/`); other holes use neutral
-gray, not a nearest pixel from across an edge. Wan encodes the
-**entire projected clip for one camera**. It uses the adapter's four
-full-sequence Flow-UniPC steps (shift 5, scale 1, no classifier-free guidance).
-Fully observed patches stay fixed. Mixed regions get the projected latent
-back at every step in proportion to observed coverage plus one quarter of
-hint coverage. Hints never freeze patches or count as observations. The wrapper
-then restores every corroborated pixel exactly. Real anchors are never regenerated.
-
-Virtual `diffusion/*.png` files contain the completed RGB plus the original
-binary projection mask in alpha. To inspect generated detail, view the RGB
-channels without compositing alpha (e.g. Pillow's `image.convert("RGB")`).
-
-**Enhanced spatial pass (`wan-enhanced` only).** After the temporal pass, hold the source
-frame index fixed and generate intermediate views between consecutive real
-anchors, using their actual `images/` frames and each pose's same-time
-projections. A gap gets a second sweep in reverse if the real optical axes
-are over 60° apart or measured pixels plus hints cover less than half the
-intermediate images on average. Compare proposals to both the independent
-`temporal/` result and real hints, checking individual pixels and local
-5×5 patches. Rejected areas keep the temporal RGB for inspection. Save the
-selected RGB in `diffusion/`, with measured RGB and alpha restored exactly,
-and spatial confidence in `spatial/`. Wan gets camera information through
-the reprojected images and masks, not a learned camera-control input.
-
-The two enhanced prompts are encoded together once per scene:
-
-* **Temporal:** “Continuous real footage from a fixed camera. Preserve the subject's motion and timing, identity, clothing and background. Natural, stable fine detail.”
-* **Spatial:** “A smooth camera sweep around a scene frozen at a single instant. Only the viewpoint changes. The subject's pose, expression, clothing and lighting stay fixed. Natural fine detail and parallax.”
-
-Only a clean single-source hint can qualify generated detail. Before admitting
-static or moving texture, the Enhanced verifier also compares the saved temporal
-RGB **directly** to that same-time camera hint. The largest channel error must
-be below 32 and its RMS over hints in the local 5×5 patch below 24. A spatial
-proposal halfway between conflicting references cannot bypass this check.
-The veto affects only the final `appearance/` masks, not the saved proposals.
-
-Both neighboring timestamps and an adjacent virtual camera must support the
-generated detail. Static candidates use the stationarity checks below.
-For moving surfaces the verifier instead
-checks optical flow against the real-derived image sequence and the final
-generated sequence. Before estimating motion or comparing patches, it masks
-unsupported pixels in both sequences so generated content in holes cannot
-affect nearby motion scores. It needs textured support, at least 32 pixels
-on each image axis, and visible movement in both directions from the center frame.
-Forward/backward tracks and flow between the streams must agree within
-0.8 pixel. Matching velocity alone is insufficient: the verifier also checks
-the timing and the change in generated detail along each real track.
-At the center time, both poses must still agree on the same z-tested source
-point, color and motion class. First and last frames, padding, unsupported
-regions, detected occlusions and conflicting matches get no generated loss.
-These checks cannot guarantee that all hallucinations are rejected. Logs report
-proposal, static, moving and rejection counts. Zero admission is possible.
-
-Enhanced `appearance/` PNGs store two separate 8-bit confidence channels
-(`LA`: stationary, moving), **not** transparency. They are disjoint from
-the binary observation mask. After 3,000 steps the total L1 coefficients
-relative to real L1 are **10–20% measured** (by observed area), **5–10%
-static** and **2–5% moving** (by spatial, source-color and, for motion,
-flow confidence). The extra measured weight beyond 2% and all generated
-weights update only Gaussian base color. Generated pixels also use spatial
-LPIPS at 0.02 times their graded coefficient. Both inputs are neutralized
-outside the generated mask before feature extraction, and distances are
-weighted before averaging over the full image. Sparse regions never get
-renormalized to full strength.
-
-**Explicit `wan` (temporal only).** A separate binary mask (`appearance/`)
-marks only generated pixels on stationary, supported surfaces. The final
-RGB must stay within 24/255 of real hints over three timestamps. The same
-source camera pixel must win the depth test at all three times, with a
-supported 3×3 neighborhood. Both hints and completions must remain within
-12/255 of their center frame. An adjacent virtual pose must see the same
-source point at that timestamp; its hint must agree within 24/255 and its
-completion within 12/255. A conflicting match on either side vetoes the pixel.
-Conflicts, unsupported holes, detected motion, occlusions, first/last frames
-and padding get no generated loss. Logs report observed coverage per camera,
-admitted vs candidate pixels and the sampler quota. Zero passing pixels means
-no generated contribution, not permission to relax the checks.
-
-In this mode, after the 3,000-step warm-up, accepted pixels add weak full-frame L1 and
-spatial AlexNet LPIPS (0.002 each). Both inputs are neutralized outside
-the mask **before** feature extraction and distances are masked too. This
-extra backward pass, as in enhanced mode, uses the distortion-field render but can update only
-base Gaussian color (DC), not position, pose, opacity, time, motion, higher
-SH coefficients, distortion weights or density statistics. Color changes can
-still affect subsequent real-view optimization. Raw completed RGB outside
-the mask is for inspection only.
-
-**Relation to the [paper](https://arxiv.org/html/2603.26481v1)** (§§3.3–3.4,
-4.1.2, 9): 24 views are within its 20–25 range. This path uses the existing
-pose/time distortion field, real anchors, pose optimization through step 7,000
-and weak generated RGB/perceptual supervision. Unlike the paper's ViewCrafter
-and COLMAP setup, this uses VGGT calibration, masked Wan windows, a separate
-spatial sweep in enhanced mode, area-based sampling and stricter generation
-gates. The adaptive weights are engineering choices, not paper results. It is not a reproduction
-of the paper's reported metrics. Compare identical playback poses and times,
-especially subject boundaries, motion and flicker, before judging quality.
-
-**The adapter was published for text-to-video, not masked refinement or
-camera control.** The four-step schedule starts near pure noise, so unseen
-areas can contain invented content. Depth errors, thin objects, reflections and
-poor overlap can cause ghosts or incorrect occlusion. Shared frame indices
-do not synchronize a misaligned recording or guarantee that independently
-generated holes agree across cameras or clips.
-
-### Optional: Python entry point
-
-From a writable Git clone with the host prerequisites already installed,
-`python3 run.py 4DGS/pp_02_back_to_mat` writes to `output/pp_02_back_to_mat`; `--output`
-sets the **exact** new scene path. Add `--batch` to accept either layout
-and treat `--output` as the **parent** of the scene directories instead.
-`--check-input` performs only the CPU decode/timing check, with no model downloads.
-For recovery, repeat your training command with `--resume`, including the original
-`--frames` and output options if used.
-Quote video and results paths with spaces.
-
-By default the wrapper processes **all frames**. `--views-per-gap` requires
-an explicit virtual mode on new runs. Virtual runs use `8` with four inputs
-and `1` otherwise. Explicit positive
-overrides take priority; omitting this flag on resume reuses the saved count.
-`--frames` selects an exact prefix, not a sampling interval.
-More frames also increase training memory and disk use.
-
-### What runs automatically
-
-1. Bootstrap a private Python 3.11 environment and PyAV decoder, validate and
-   extract the videos. Install the [core Linux dependencies](preprocess/video-core.in)
-   constrained by [the lock](preprocess/video.lock) or the full lock for Wan generation,
-   initialize only VGGT at its Git pin, verify local NVIDIA
-   compiler/runtime/header archives by SHA-256, and build `simple-knn` and the
-   project's JIT rasterizer. Existing installs and downloads are reused.
-   `.sparsecam4d/` holds the `wan22-5b-env` environment, toolkit and extension
-   cache. Model files live separately in the [shared cache](#download-models-only-optional).
-2. Verify or fetch only the required pinned models. Record the
-   [5B conversion](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B-Diffusers/tree/b8fff7315c768468a5333511427288870b2e9635)
-   and adapter revisions in `capture.json` for the Wan modes. Memory-map VGGT, transfer only the
-   model parts needed for pose and depth, and build `vggt.ply` from the first
-   synchronized images. Missing or incompatible assets stop the run.
-3. Scale VGGT intrinsics from its prediction grid to the fitted images,
-   then, for virtual modes, project the full RGB frames at the original capture cadence. For Wan
-   inference only, extend the right and bottom edges to multiples of 32
-   and repeat the final frame to reach `4k+1` frames. A 1280×720 frame
-   gets 16 extra rows, so Wan sees **1280×736**, not a 704-pixel crop.
-   Neither spatial nor temporal padding counts as observed. Remove padding
-   and restore trusted pixels before saving 1280×720 views.
-   The 48-channel VAE compresses space by 16 and time by 4.
-   Clips span at most 17 frames and advance by 12, writing each timestamp
-   once per camera. Wan loads one checkpoint shard
-   at a time onto the GPU. It encodes the prompts once per scene and releases
-   UMT5 before loading the transformer. It validates all 300 LoRA pairs and
-   fuses them one layer at a time on the GPU without changing the cached files.
-   The BF16 transformer and FP32 VAE stay on the GPU across clips and cameras.
-   To limit VRAM use at 720p, the decoder keeps attention full-frame and
-   runs its final local layers in overlapping strips. It discards the extra
-   context at each seam, without downscaling or blending the output.
-4. Write `capture.json`, `images/`, and, for virtual runs, `preprocess/time_*/projected/`
-   (`guidance/*.npz` for direct texture; `diffusion/` for consensus calibration copies and Wan targets; Wan also
-   writes `guidance/` and `appearance/`; enhanced adds `temporal/` and `spatial/`),
-   `sfm_transforms_extend.json` and `train.yaml` under the scene directory.
-   Run `train.py` with pose optimization and the selected supervision mode.
-   The trainer prioritizes the full Gaussian cloud. It adjusts GPU cache
-   space as training phases and point counts change, using free VRAM,
-   allocator usage, recent peaks and room for new Adam buffers and cloud
-   growth. It moves frozen camera Adam state to CPU after step 7,000,
-   distortion Adam state and densification statistics at step 15,000.
-   Resume maps checkpoints on CPU first; rendering weights
-   stay on the GPU. Both color parameter groups share one contiguous
-   buffer, avoiding per-view assembly without changing their learning rates.
-
-   The trainer caches RGB and consensus mask
-   bytes first to skip decoding and uploads. After warmup, spare VRAM
-   can also hold fixed FP32 targets: SSIM means and variances for real
-   views and, on legacy Wan resumes only, normalized AlexNet features for generated views. A hit skips
-   two SSIM convolutions or one LPIPS target pass. Predictions still use
-   normal backpropagation. Caches fill on demand and restart empty on resume.
-   Under pressure the trainer evicts loss targets before RGB, then can
-   recompute distortion activations in chunks. The CPU image cache stays
-   capped at 2.25 GiB. Uploads stage at most one batch (up to 32 MiB of
-   image data) ahead and fall back to on-demand copies under pressure.
-   These estimates do not guarantee a fit or reduce
-   the resolution, number of frames, points or training steps.
-   The **600,000 Gaussian budget** limits additions, not density control.
-   Real-view gradients and scheduled pruning stay active until step 15,000.
-   After pruning, clones and two-child splits compete for open slots by
-   average screen-space gradient. Healthy points are not evicted to make
-   room. If an older checkpoint exceeds the budget, the next scheduled
-   update removes only the lowest-opacity excess after normal pruning.
-   The trainer reuses real-view RGB gradients from normal backpropagation.
-   It computes grid smoothness once per batch with
-   the same weight per generated view and reuses it once the grids freeze.
-   Default video training skips depth, alpha and flow outputs and their
-   gradients, not depth sorting or RGB blending. Enabling depth, flow, motion
-   or lifespan losses keeps the full renderer. Training retains screen-space
-   gradients only for densification and computes camera gradients only while
-   poses are trainable. Opaque RGB targets skip all-ones mask operations;
-   actual alpha masks still weight the losses. Training covers the full scene.
-   The log reports steps/s, PyTorch peak allocated and reserved VRAM,
-   cache usage, budget and demand, staged uploads and RGB, SSIM and LPIPS hits and misses
-   over 50-step windows after warmup and periodically during training.
-   VGGT, Wan refinement and training run in separate processes. This workflow skips
-   RoMa and held-out benchmark evaluation.
-   Training logs and optimized poses are under `model/log/` and `model/pose/`.
-
-On failure, fix the reported error before resuming. To **start over** on just one
-scene, pass its folder and a new results parent to the launcher. The environment
-and model cache are independent of the scene.
-
-## Original benchmark workflow (legacy ViewCrafter data)
-
-The following instructions reproduce the upstream datasets and are **not**
-required by `run.py`.
+These upstream instructions use **already prepared benchmark data** and a
+separate environment. They are not required by `run.py`. This checkout no
+longer includes the ViewCrafter/RoMa/FlowFormer++/Video Depth Anything
+preparation stack. Existing benchmark data and metric paths remain usable.
 
 ### Environment
 
@@ -868,8 +454,6 @@ balloon1/
 
 **Pseudo-view images** under `preprocess/time_*/diffusion/` are synthesized by [ViewCrafter](https://github.com/Drexubery/ViewCrafter) from training cameras to cover additional viewpoints at each timestamp with sparse camera poses estimated by [VGGT](https://github.com/facebookresearch/vggt).
 
-> **Note:** For full data preparation pipeline, please refer to [preprocess](preprocess/README.md).
-
 ### Running
 
 **1. Training**
@@ -905,7 +489,7 @@ This project builds upon the following excellent works:
 
 - [4d-gaussian-splatting](https://github.com/fudan-zvg/4d-gaussian-splatting) — 4D Gaussian Splatting codebase
 - [4DGaussians](https://github.com/hustvl/4DGaussians) — HexPlane-based dynamic Gaussian representation
-- [Wan2.2](https://github.com/Wan-Video/Wan2.2) and [Diffusers](https://github.com/huggingface/diffusers) — temporal refinement of projected views
+- [NVIDIA ArtiFixer](https://github.com/nv-tlabs/ArtiFixer), [Wan2.1](https://github.com/Wan-Video/Wan2.1) and [Diffusers](https://github.com/huggingface/diffusers) — optional post-training repair
 - [ViewCrafter](https://github.com/Drexubery/ViewCrafter) — video diffusion model for novel-view synthesis used in pseudo-view generation
 - [VGGT](https://github.com/facebookresearch/vggt) — feed-forward 3D reconstruction for camera pose estimation
 - [Video Depth Anything](https://github.com/DepthAnything/Video-Depth-Anything) — temporally consistent monocular depth estimation

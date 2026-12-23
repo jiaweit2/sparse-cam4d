@@ -2,9 +2,6 @@ output/
 __pycache__/
 *.pyc
 *.pyo
-submodules/ViewCrafter/__pycache__/
-submodules/ViewCrafter/lvdm/**/__pycache__/
-submodules/ViewCrafter/utils/__pycache__/
-submodules/ViewCrafter/configs/__pycache__/
+# Keep local weights from retired checkouts out of Git.
 submodules/ViewCrafter/checkpoints
 *_test.yaml

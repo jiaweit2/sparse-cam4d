@@ -1,7 +1,7 @@
 # Regenerate using the command in video.lock.
 -r video-core.in
 
-# Optional Wan2.2 TI2V-5B inference
+# Optional NVIDIA ArtiFixer (Wan2.1) inference
 transformers==4.55.4
 diffusers==0.35.1
 sentencepiece==0.2.1

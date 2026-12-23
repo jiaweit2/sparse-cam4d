@@ -9,12 +9,12 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-from download_models import VGGT_REVISION, WAN_CAPTURE, WEIGHTS, check_wan_capture
-from preprocess.runtime import (CAPTURE_SIZE, CLIP_FRAMES, ROOT, RUNTIME, SMOKE_STEPS, TRAIN_ITERATIONS, check_capture_size,
+from download_models import VGGT_REVISION, WEIGHTS
+from preprocess.runtime import (CAPTURE_SIZE, ROOT, RUNTIME, TRAIN_ITERATIONS, check_capture_size,
                                 ensure_python, prepare_runtime)
-from utils.checkpoints import (EXTRACTED, PREPARED, PROJECTED, SPATIAL, TEMPORAL, checkpoint_path, finish_stage,
-                               latest_checkpoint, sha256, stage_digests)
-from utils.video_options import ENHANCED, VIDEO_POLICY, WAN_REFINEMENTS, geometry_options, gpu_profile, training_options
+from utils.checkpoints import (EXTRACTED, PREPARED, PROJECTED, checkpoint_path, finish_stage,
+                               latest_checkpoint, sha256, stage_digest)
+from utils.video_options import VIDEO_POLICY, gpu_profile, real_options, training_options
 
 
 VIDEO_TYPES = {".mp4", ".mov", ".mkv", ".avi", ".m4v", ".webm"}
@@ -133,37 +133,18 @@ def resume_scene(output, expected):
         raise ValueError("Smoke outputs cannot be resumed or converted into training; choose a fresh --output")
     if "evaluation" in capture:
         raise ValueError("Evaluation outputs cannot be resumed or converted into training; choose a fresh --output")
-    policy = geometry_options(capture, preparing=not (output / PREPARED).is_file())
-    check_wan_capture(capture, wan=policy["virtual_supervision"] in WAN_REFINEMENTS)
+    real_options(capture)
     if any(capture.get(k) != value for k, value in expected.items()):
         raise ValueError(f"Recordings, paths or settings changed for {output}; use a fresh --output path")
     model = output / "model"
-    stages = [(PREPARED, "train")]
-    if capture.get("virtual_supervision") == ENHANCED:
-        stages.extend([(SPATIAL, "refine"), (TEMPORAL, "refine")])
-    stages.extend([(PROJECTED, "refine"), (EXTRACTED, "project")])
+    stages = [(PREPARED, "train"), (PROJECTED, "finish"), (EXTRACTED, "project")]
     for marker, next_stage in stages:
         if not (output / marker).is_file():
             continue
         if marker != PREPARED and model.exists():
             raise ValueError(f"Missing prepared scene record in {output}; will not overwrite training data")
-        digest, legacy = stage_digests(output, marker)
-        saved = (output / marker).read_text().strip()
-        if saved in legacy:
-            masks = f"legacy Wan appearance masks ({legacy[saved]})"
-            if not model.exists():
-                if not (output / SPATIAL).is_file():
-                    raise ValueError(f"Cannot recheck {masks} without {output / SPATIAL}; "
-                                     "keep the scene and use a fresh --output path")
-                print(f"{output}: rechecking {masks} from the spatial stage", flush=True)
-                continue
-            missing = "the direct temporal-to-camera check"
-            if legacy[saved] == "original":
-                missing += " and generated-hole masking in motion scores"
-            print(f"{output}: retaining {masks} for the existing model. These masks lack {missing}. "
-                  "Use a fresh --output for corrected masks.", file=sys.stderr)
-            digest = saved
-        elif saved != digest:
+        digest = stage_digest(output, marker)
+        if (output / marker).read_text().strip() != digest:
             raise ValueError(f"Changed or corrupt scene files in {output} ({marker}); use a fresh --output path")
         if marker != PREPARED:
             return next_stage, None
@@ -177,13 +158,6 @@ def resume_scene(output, expected):
 
 def run(args):
     directory = args.videos.resolve()
-    if args.smoke:
-        if gpu_profile() != "dual-t4" or geometry_options()["virtual_supervision"] != ENHANCED:
-            raise ValueError("--smoke requires SPARSECAM4D_GPU_PROFILE=dual-t4 and "
-                             "SPARSECAM4D_VIRTUAL_SUPERVISION=wan-enhanced")
-        args.frames = CLIP_FRAMES
-        if args.output is None:
-            args.output = ROOT / "output" / f"{directory.name}-smoke"
     for cache in (RUNTIME, WEIGHTS):
         if cache == directory or directory in cache.parents or cache in directory.parents:
             raise ValueError(f"Keep recordings separate from the runtime and models at {cache}")
@@ -218,7 +192,7 @@ def run(args):
         raise ValueError("No scene to resume at this output path; omit --resume to start a fresh run")
     if not args.check_input:
         profile = gpu_profile()
-        geometry = geometry_options()
+        geometry = real_options()
         training_options()
     ensure_python(args.check_input)
     if args.check_input:
@@ -235,8 +209,6 @@ def run(args):
             expected = dict(video_format=1, output=str(output), videos=[str(p) for p in videos],
                             sha256=[sha256(p) for p in videos], frame_limit=args.frames,
                             capture_size=list(CAPTURE_SIZE), vggt_revision=VGGT_REVISION)
-            if args.views_per_gap is not None:
-                expected["views_per_gap"] = args.views_per_gap
             if args.resume and output.exists():
                 lock_scene(stack, output)
                 stage, checkpoint = resume_scene(output, expected)
@@ -245,9 +217,6 @@ def run(args):
                 continue
             if geometry["trajectory"] == "arc150" and len(videos) != 4:
                 raise ValueError("arc150 requires exactly four ordered input videos; select the four explicitly")
-            if geometry["virtual_supervision"] == "real" and args.views_per_gap is not None:
-                raise ValueError("--views-per-gap requires an explicit virtual supervision mode, e.g. "
-                                 "SPARSECAM4D_VIRTUAL_SUPERVISION=consensus")
             scene = Path(tmp) / str(i)
             (scene / "images").mkdir(parents=True)
             manifest = decode(videos, args.frames, scene / "images")
@@ -255,13 +224,7 @@ def run(args):
             manifest.update(geometry)
             manifest["video_policy"] = VIDEO_POLICY
             manifest["gpu_profile"] = profile
-            if args.smoke:
-                manifest["smoke"] = True
-            manifest.setdefault("views_per_gap", 0 if geometry["virtual_supervision"] == "real"
-                                else 8 if len(videos) == 4 else 1)
-            if geometry["virtual_supervision"] in WAN_REFINEMENTS:
-                manifest.update(WAN_CAPTURE)
-                manifest["wan_refinement"] = WAN_REFINEMENTS[geometry["virtual_supervision"]]
+            manifest["views_per_gap"] = 0
             (scene / "capture.json").write_text(json.dumps(manifest, indent=2))
             finish_stage(scene, EXTRACTED)
             lock_scene(stack, scene)
@@ -269,75 +232,26 @@ def run(args):
 
         if not staged:
             return
-        need_vggt = need_wan = need_lpips = False
-        for output, scene, stage, _ in staged:
-            capture = json.loads(((scene or output) / "capture.json").read_text())
-            policy = geometry_options(capture)
-            print(f"{output}: virtual supervision = {policy['virtual_supervision']}", flush=True)
-            mode = policy["virtual_supervision"]
-            # After projection, non-Wan modes only assemble the training inputs.
-            # Enhanced can also verify masks without models once SPATIAL is complete.
-            verify_only = stage == "refine" and mode == ENHANCED and (output / SPATIAL).is_file()
-            if stage == "project" or (stage == "refine" and mode in WAN_REFINEMENTS and not verify_only):
-                need_vggt = True
-                need_wan |= mode in WAN_REFINEMENTS
-            if mode not in WAN_REFINEMENTS:
-                continue
-            if capture.get("wan_refinement") in WAN_REFINEMENTS.values():
-                need_lpips = True
-            elif "wan_refinement" not in capture:
-                need_lpips = True
-                print(f"{output}: resuming legacy Wan RGB targets including generated regions and LPIPS. "
-                      "Use a fresh results directory for masked supervision.", flush=True)
-        prepare_runtime(training_only=not need_vggt, wan=need_wan, lpips=need_lpips)
+        prepare_runtime(training_only=all(stage != "project" for _, _, stage, _ in staged))
         # Publish all validated extractions before the first long-running scene.
         for output, scene, _, _ in staged:
             if scene is not None:
                 scene.rename(output)
         for i, (output, _, stage, checkpoint) in enumerate(staged, 1):
             print(f"[{i}/{len(staged)}] {output}: starting {stage}", flush=True)
-            if args.smoke:
-                train_scene(output, stage, checkpoint, smoke=True)
-            else:
-                train_scene(output, stage, checkpoint)
+            train_scene(output, stage, checkpoint)
 
 
-def train_scene(output, start="project", checkpoint=None, *, smoke=False):
-    # Independent CUDA processes release all model allocations between stages.
-    stages = ("project", "refine", "train")
-    for stage in stages[stages.index(start):-1]:
-        subprocess.run([sys.executable, "-m", "preprocess.views", stage, output],
-                       cwd=ROOT, check=True)
+def train_scene(output, start="project", checkpoint=None):
+    # Finish the transforms in the VGGT worker, then release it before training.
+    if start != "train":
+        subprocess.run([sys.executable, "-m", "preprocess.views", start, output], cwd=ROOT, check=True)
     command = [sys.executable, "train.py", "--config", output / "train.yaml"]
     if checkpoint is not None:
         print(f"Resuming from {checkpoint}", flush=True)
         command.extend(["--start_checkpoint", checkpoint])
     subprocess.run(command, cwd=ROOT, check=True)
     model = output / "model"
-    if smoke:
-        receipt = model / "smoke.json"
-        if not receipt.is_file():
-            raise RuntimeError(f"Trainer exited without a dual-T4 smoke receipt: {receipt}")
-        result = json.loads(receipt.read_text())
-        peaks = result.get("peak_bytes") if isinstance(result, dict) else None
-        if (not isinstance(peaks, list) or len(peaks) != 2 or not all(type(n) is int and n > 0 for n in peaks)
-                or result.get("finite") is not True
-                or type(result.get("steps")) is not int or result["steps"] != SMOKE_STEPS
-                or result.get("scene") != (output / PREPARED).read_text().strip()):
-            raise RuntimeError(f"Invalid dual-T4 smoke receipt: {receipt}")
-        wan = result.get("wan")
-        pixels = ("measured_pixels", "static_pixels", "moving_pixels")
-        if (not isinstance(wan, dict)
-                or not all(type(wan.get(k)) is int and wan[k] >= 0 for k in (*pixels, "generated_dc_nonzero"))
-                or not wan["measured_pixels"] or not (wan["static_pixels"] or wan["moving_pixels"])
-                or sum(wan[k] for k in pixels) > CAPTURE_SIZE[0] * CAPTURE_SIZE[1]
-                or not wan["generated_dc_nonzero"]):
-            raise RuntimeError(f"Invalid dual-T4 smoke receipt: missing or invalid generated Wan proof in {receipt}")
-        print(f"Dual-T4 smoke passed ({SMOKE_STEPS} steps; peak MiB: {[n // 2**20 for n in peaks]}; "
-              f"step 2: {wan['measured_pixels']} measured, {wan['static_pixels']} static, "
-              f"{wan['moving_pixels']} moving pixels, {wan['generated_dc_nonzero']} nonzero generated DC entries). "
-              f"Not a trained checkpoint: {receipt}", flush=True)
-        return
     final = checkpoint_path(model, TRAIN_ITERATIONS)
     if not final.is_file() or latest_checkpoint(model, (output / PREPARED).read_text().strip()) != final:
         raise RuntimeError(f"Training exited without the final checkpoint: {final}")
@@ -351,27 +265,24 @@ def main():
     parser.add_argument("--output", type=Path, help="New scene directory, or results parent with --batch "
                         "(default: output/<video directory> per scene)")
     parser.add_argument("--check-input", action="store_true", help="CPU-only decode and timing check; no scene or models")
-    parser.add_argument("--smoke", action="store_true", help="Fresh dual-T4 Wan Enhanced trial: 17 frames, 4 training steps")
+    parser.add_argument("--smoke", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--resume", action="store_true", help="Reuse matching completed stages and resume the latest valid checkpoint")
     parser.add_argument("--frames", type=int, help="Use this many frames from the start (default: all)")
-    parser.add_argument("--views-per-gap", type=int, help="Only for explicit virtual modes (four inputs: 8, otherwise: 1; "
-                        "omit to reuse the recorded count on resume). New runs default to real cameras only.")
+    parser.add_argument("--views-per-gap", type=int, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.check_input and args.resume:
         parser.error("--check-input and --resume are mutually exclusive")
-    if args.smoke and (args.frames not in (None, CLIP_FRAMES) or args.batch or args.resume or args.check_input):
-        parser.error("--smoke requires one fresh 17-frame scene without --batch, --resume or --check-input")
+    if args.smoke or args.views_per_gap is not None:
+        parser.error("--smoke and --views-per-gap belonged to retired virtual preprocessing. "
+                     "Use python3 -m scripts.pp02_real for a bounded real-camera check.")
     if args.frames is not None and args.frames < 2:
         parser.error("--frames must be at least 2")
-    if args.views_per_gap is not None and args.views_per_gap < 1:
-        parser.error("--views-per-gap must be positive")
     try:
         run(args)
     except subprocess.CalledProcessError as error:
         if error.returncode == -9:
-            action = "retrying smoke in a fresh directory" if args.smoke else "retrying with --resume"
             sys.exit(f"SparseCam4D process killed: {error}. Check host/container memory limits and OOM logs; "
-                     f"free host RAM before {action}.")
+                     "free host RAM before retrying with --resume.")
         sys.exit(f"SparseCam4D stopped: {error}")
     except (OSError, ValueError, RuntimeError) as error:
         sys.exit(f"SparseCam4D stopped: {error}")

@@ -310,10 +310,8 @@ def _colors(poses, k, pairs):
     return colors
 
 
-def refine_rig(files, poses, k, size, *, subject_arc=False):
+def refine_rig(files, poses, k, size, *, subject_arc=False, photometric=False):
     """Use full-resolution OpenCV intrinsics. Never modify inputs or incorporate generated RGB."""
-    from .photometric import fit_photometric
-
     poses, k = np.asarray(poses, dtype=float), np.asarray(k, dtype=float)
     paths = list(files.values())
     frames = len(paths[0])
@@ -340,6 +338,11 @@ def refine_rig(files, poses, k, size, *, subject_arc=False):
         if candidate is not None:
             poses, k = candidate
             report["accepted"] = True
-    model, color_report = fit_photometric(_colors(poses, k, train), _colors(poses, k, valid), len(paths))
-    report.update(poses=poses.tolist(), intrinsics=k.tolist(), photometric=color_report, color_model=model.tolist())
+    report.update(poses=poses.tolist(), intrinsics=k.tolist())
+    model = None
+    if photometric:
+        from .photometric import fit_photometric
+
+        model, color_report = fit_photometric(_colors(poses, k, train), _colors(poses, k, valid), len(paths))
+        report.update(photometric=color_report, color_model=model.tolist())
     return poses, k, model, report

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Prefetch VGGT alone or the full SparseCam4D Wan preset. No GPU or pip required."""
+"""Prefetch SparseCam4D models. No GPU or pip required."""
 import argparse
 import fcntl
 import hashlib
@@ -14,22 +14,9 @@ from urllib.request import Request, urlopen
 
 WEIGHTS = Path(os.environ.get("SPARSECAM4D_MODEL_DIR") or "~/.cache/sparsecam4d/models").expanduser().resolve()
 TORCH_HOME = WEIGHTS / "torch"
-WAN_REPO = "Wan-AI/Wan2.2-TI2V-5B-Diffusers"
-WAN_REVISION = "b8fff7315c768468a5333511427288870b2e9635"
-WAN_DIR = WEIGHTS / WAN_REPO / WAN_REVISION
-LORA_REPO = "Perflow-Shuai/Wan2.2-5B-NonAR-DMD-4Step-LoRA-r64-iter1600"
-LORA_REVISION = "3e23ff0e949cec32c3dce7213fc55e182c9f142c"
-LORA_DIR = WEIGHTS / LORA_REPO / LORA_REVISION
-WAN_CAPTURE = dict(model=WAN_REPO, revision=WAN_REVISION, lora=LORA_REPO, lora_revision=LORA_REVISION)
 VGGT_REPO = "facebook/VGGT-1B"
 VGGT_REVISION = "860abec7937da0a4c03c41d3c269c366e82abdf9"
 VGGT_DIR = WEIGHTS / VGGT_REPO / VGGT_REVISION
-
-
-def check_wan_capture(capture, *, wan):
-    # Earlier real and consensus captures also pinned these revisions.
-    if (wan or WAN_CAPTURE.keys() & capture.keys()) and not WAN_CAPTURE.items() <= capture.items():
-        raise ValueError("Expected the pinned Wan2.2 TI2V-5B + NonAR DMD LoRA settings in capture.json")
 
 
 class Asset(NamedTuple):
@@ -46,45 +33,63 @@ def hub_files(repo, revision, files):
 
 
 ASSETS = (
-    *hub_files(LORA_REPO, LORA_REVISION, [
-        ("adapter_config.json", 9347, "f26cab5a61c597e236277b3c2fa3cc4ecda6c456ec8c9be3d9caed3d1099a781"),
-        ("inference_overrides.yaml", 343, "8297f559743987acdb1867f41675fc9a9ce1499e392f9709d1362c69a628db70"),
-        ("adapter_model.safetensors", 644949280, "da4a75094b4afdf5fbdf47a07530151b9ef47f2fffebc4c8675683ad049c32dc"),
+    *hub_files(VGGT_REPO, VGGT_REVISION, [
+        ("model.pt", 5026874952, "d15bf50a8615c8225ed48b51ea5cac673d82442ec0309036df555a053253afe0"),
     ]),
-    *hub_files(WAN_REPO, WAN_REVISION, [
-        ("model_index.json", 499, "6a72faeb564b0e894aea8fc4ef27241106eb739e8584e869b61589a65473add7"),
-        ("scheduler/scheduler_config.json", 820, "571a3eed68bcd943a61b9fea8efa9e141472216ada59f928c8b5128ce24b32e0"),
-        ("text_encoder/config.json", 855, "a2bcb24699f6c009a2427432bdd483ef8b2b42a712abc9503759cdc77d171f07"),
-        ("text_encoder/model.safetensors.index.json", 22476, "31c4c7bcce679eaa0dd4667462394ddb013dc2f748e0bffc893dc9146a320dab"),
-        ("text_encoder/model-00001-of-00003.safetensors", 4935812536, "a8e861969c7433e707cc5a74065d795d36cca07ec96eb6763eb4083df7248f58"),
-        ("text_encoder/model-00002-of-00003.safetensors", 4983103192, "d57d948ece4837d850b7a859a4415121d57cacf8b9ee1d4db200c67f592902d7"),
-        ("text_encoder/model-00003-of-00003.safetensors", 1442935480, "0da9ee284e21d1406df708788db1d502d95d75f69faa25cd26151bf8829b7c5f"),
+)
+ALEXNET = Asset(TORCH_HOME / "hub/checkpoints/alexnet-owt-7be5be79.pth",
+                "https://download.pytorch.org/models/alexnet-owt-7be5be79.pth", 244408911,
+                "7be5be791159472b1fbf3c69796f7cb30dca7ad8466c2df70058c37116cdee02")
+
+
+# Separate, opt-in post-training research assets.
+ARTIFIXER_CODE = "753543c2b39090c54517b8ed59f7f7c72fffbd6d"
+ARTIFIXER_REVISION = "4d82a1472e8cae0e7b40a96c7fdda6c35cc2f5fc"
+WAN21_REPO = "Wan-AI/Wan2.1-T2V-1.3B-Diffusers"
+WAN21_REVISION = "0fad780a534b6463e45facd96134c9f345acfa5b"
+WAN21_DIR = WEIGHTS / WAN21_REPO / WAN21_REVISION
+WAN21_14B_REPO = "Wan-AI/Wan2.1-T2V-14B-Diffusers"
+WAN21_14B_REVISION = "38ec498cb3208fb688890f8cc7e94ede2cbd7f68"
+WAN21_14B_DIR = WEIGHTS / WAN21_14B_REPO / WAN21_14B_REVISION
+ARTIFIXER_SOURCE = Asset(
+    WEIGHTS / "nv-tlabs/ArtiFixer" / ARTIFIXER_CODE / "source.tar.gz",
+    f"https://api.github.com/repos/nv-tlabs/ArtiFixer/tarball/{ARTIFIXER_CODE}",
+    1717662, "5f52be235d7983e8b5a292592114a3831ad98a14bda69627dd0e398c66bfbe33",
+)
+ARTIFIXER_CHECKPOINT, ARTIFIXER_14B_CHECKPOINT = hub_files("nvidia/ArtiFixer", ARTIFIXER_REVISION, [
+    ("artifixer-1.3b.pt", 6715346651, "23e909fb4232c6a74a1c59eaf0ebfd419dd188e601aa0ab0145b9aaea821e059"),
+    ("artifixer-14b.pt", 67644337412, "c1a6d31fb849211d4c682a28b40980549cd8f807ee309e7bc0141a336ffcd16b"),
+])
+
+
+def wan21_components(repo, revision, config_size, config_sha256):
+    # Both pinned bases use byte-identical UMT5, tokenizer and VAE exports.
+    return hub_files(repo, revision, [
+        ("transformer/config.json", config_size, config_sha256),
+        ("vae/config.json", 724, "f0c1cc1d7decb5badc384f54691746a27a9aeff49f7ebca974e583389342d527"),
+        ("vae/diffusion_pytorch_model.safetensors", 507591892, "d6e524b3fffede1787a74e81b30976dce5400c4439ba64222168e607ed19e793"),
         ("tokenizer/special_tokens_map.json", 7079, "456b58fd240a06c743a7c2cf8008bec501240d68ebd1fc4018ea569505fea270"),
         ("tokenizer/spiece.model", 4548313, "e3909a67b780650b35cf529ac782ad2b6b26e6d1f849d3fbb6a872905f452458"),
         ("tokenizer/tokenizer.json", 16837459, "20a46ac256746594ed7e1e3ef733b83fbc5a6f0922aa7480eda961743de080ef"),
         ("tokenizer/tokenizer_config.json", 61758, "1d8d2a216bf8e70ac15b7ddcea566c4dd0433c024b39a58ca5e4c66bd78defbd"),
-        ("transformer/config.json", 495, "dc00d9866e72cf77db6b531aaa33be4dc7148fef9338442bd0ae9181f7075e9b"),
-        ("transformer/diffusion_pytorch_model.safetensors.index.json", 73297,
-         "d6c1f72d86fbddef8fb5ef1c03f5b56b2bfdb6ae58032db98c6019fd1dae9021"),
-        ("transformer/diffusion_pytorch_model-00001-of-00005.safetensors", 4978254344,
-         "511bec832a201caa410d09c5ce7dbbf8ad2708c345d82038f684fc74cce982be"),
-        ("transformer/diffusion_pytorch_model-00002-of-00005.safetensors", 4846784976,
-         "7c42724912b1911429125dc50c0e9a49ccbada5a601b657d4ed2e15e7597c193"),
-        ("transformer/diffusion_pytorch_model-00003-of-00005.safetensors", 4972658392,
-         "e9c3d0c76de786566382f8258101fea973ae37681c6e9fe0e5fe1fb93b806424"),
-        ("transformer/diffusion_pytorch_model-00004-of-00005.safetensors", 4846785080,
-         "a331121771790939678db6f585553fd5184609f7d02593c699a4d241b0d834c5"),
-        ("transformer/diffusion_pytorch_model-00005-of-00005.safetensors", 354751840,
-         "78b655685c47efdb2349f36826bb101264e9f212a16325d584aeb5f53c88e719"),
-        ("vae/config.json", 1701, "d996c340fe9a7df5d7371f76a7d8d6956f6c98256080074d8434fa5eeac11360"),
-        ("vae/diffusion_pytorch_model.safetensors", 2818777808, "62cd18f19438e35b32ac63020e2852f566e9b02f46b6cdbd87972a356e3c6f4b"),
-    ]),
-    *hub_files(VGGT_REPO, VGGT_REVISION, [
-        ("model.pt", 5026874952, "d15bf50a8615c8225ed48b51ea5cac673d82442ec0309036df555a053253afe0"),
-    ]),
-    Asset(TORCH_HOME / "hub/checkpoints/alexnet-owt-7be5be79.pth",
-          "https://download.pytorch.org/models/alexnet-owt-7be5be79.pth", 244408911,
-          "7be5be791159472b1fbf3c69796f7cb30dca7ad8466c2df70058c37116cdee02"),
+        ("text_encoder/config.json", 854, "4087b6192155a4643f6d29fd326c4610103130674011ef4d0a53f8bce5de967d"),
+        ("text_encoder/model.safetensors.index.json", 22476, "8af791f24a6447aa30c95786f40adf23d3c9df97470d2f36159c8f1113f120b4"),
+        ("text_encoder/model-00001-of-00005.safetensors", 4972389712, "c0ef3a140898e228a3520c9adec60743d2e8e5b3d229651bb37f1a3921919f99"),
+        ("text_encoder/model-00002-of-00005.safetensors", 4899225672, "481c7b2b39771c44df6dd8d13ee12ed072d731b4a650bd092885d4d52db229ad"),
+        ("text_encoder/model-00003-of-00005.safetensors", 4966309504, "f93148bcc04052a169e1e49bfcf6125df6cf9bf243cb9c627da75266cf8e35c3"),
+        ("text_encoder/model-00004-of-00005.safetensors", 4999880704, "a451792c739c05bca4606190cc2dd16731411bac03b4cf6aacc5767321f857c9"),
+        ("text_encoder/model-00005-of-00005.safetensors", 2885866152, "7e76e18d224531b8197a46231cb53daf7f2f6ca707130252becf933026ac4eea"),
+    ])
+
+
+ARTIFIXER_ASSETS = (
+    ARTIFIXER_SOURCE, ARTIFIXER_CHECKPOINT,
+    *wan21_components(WAN21_REPO, WAN21_REVISION, 465, "0b093fa072e9ff28763febe9b964ee582f566733a6d6709deb9dfba1bde16b81"),
+)
+ARTIFIXER_14B_ASSETS = (
+    ARTIFIXER_SOURCE, ARTIFIXER_14B_CHECKPOINT,
+    *wan21_components(WAN21_14B_REPO, WAN21_14B_REVISION, 466,
+                      "2992fe554957b20824172ebcb91070286fa4a35d94bd9a1c806cee136539719c"),
 )
 
 
@@ -100,7 +105,7 @@ def verify(asset, path):
 
 
 def fetch(asset, partial, offset):
-    request = Request(asset.url, headers={"User-Agent": "SparseCam4D/wan22-5b"})
+    request = Request(asset.url, headers={"User-Agent": "SparseCam4D"})
     if offset:
         request.add_header("Range", f"bytes={offset}-")
     with urlopen(request, timeout=120) as response:
@@ -122,17 +127,11 @@ def fetch(asset, partial, offset):
         raise RuntimeError(f"Incomplete download: {partial}. Rerun to resume.")
 
 
-def required_assets(*, training_only=False, wan=True, lpips=True):
-    for asset in ASSETS:
-        if TORCH_HOME in asset.path.parents:
-            if lpips:
-                yield asset
-        elif not training_only and (wan or VGGT_DIR in asset.path.parents):
-            yield asset
+def download_weights():
+    download_assets(ASSETS)
 
 
-def download_weights(*, training_only=False, wan=True, lpips=True):
-    assets = list(required_assets(training_only=training_only, wan=wan, lpips=lpips))
+def download_assets(assets):
     if not assets:
         return
     print(f"SparseCam4D model cache: {WEIGHTS}", flush=True)
@@ -172,16 +171,23 @@ def download_weights(*, training_only=False, wan=True, lpips=True):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--list", action="store_true", help="Show the cache paths and sizes without downloading")
-    parser.add_argument("--vggt-only", action="store_true", help="Only the geometry model for real, consensus or direct runs")
+    preset = parser.add_mutually_exclusive_group()
+    preset.add_argument("--vggt-only", action="store_true", help="Only VGGT for real-camera training (default)")
+    preset.add_argument("--alexnet", action="store_true", help="Only AlexNet for optional benchmark LPIPS")
+    preset.add_argument("--artifixer", nargs="?", const="14b", choices=("1.3b", "14b"),
+                        help="NVIDIA ArtiFixer and Wan2.1 components (default 14b; 1.3b for legacy runs; R&D only)")
     args = parser.parse_args()
+    if args.artifixer:
+        assets = ARTIFIXER_14B_ASSETS if args.artifixer == "14b" else ARTIFIXER_ASSETS
+    else:
+        assets = (ALEXNET,) if args.alexnet else ASSETS
     if args.list:
-        assets = list(required_assets(wan=not args.vggt_only, lpips=not args.vggt_only))
         for file in assets:
             print(f"{file.size:>14,}  {file.path}")
         print(f"Total: {sum(file.size for file in assets):,} bytes")
     else:
         try:
-            download_weights(wan=not args.vggt_only, lpips=not args.vggt_only)
+            download_assets(assets)
         except (OSError, RuntimeError) as error:
             sys.exit(f"SparseCam4D stopped: {error}")
         except KeyboardInterrupt:

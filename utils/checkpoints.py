@@ -13,8 +13,6 @@ from utils.video_options import DIRECT, ENHANCED, VIDEO_POLICY, WAN_REFINEMENTS,
 MILESTONES = (7_000, 15_000, 30_000)
 EXTRACTED = "extracted.sha256"
 PROJECTED = "projected.sha256"
-TEMPORAL = "temporal.sha256"
-SPATIAL = "spatial.sha256"
 PREPARED = "prepared.sha256"
 CALIBRATION = "calibration.json"
 
@@ -46,11 +44,9 @@ def sha256(path):
 
 
 def stage_digest(scene, stage):
-    return stage_digests(scene, stage)[0]
-
-
-def stage_digests(scene, stage):
-    """Return the current ID and legacy verifier names keyed by ID in one pass."""
+    """Retain legacy prepared-data hashes for the native trainer, not virtual generation."""
+    if stage not in (EXTRACTED, PROJECTED, PREPARED):
+        raise ValueError(f"Unknown video stage: {stage}")
     capture = scene / "capture.json"
     manifest = json.loads(capture.read_text())
     appearance = manifest.get("wan_refinement") in WAN_REFINEMENTS.values()
@@ -77,41 +73,20 @@ def stage_digests(scene, stage):
         frames = range(manifest["frames"])
         paths.extend(scene / f"images/cam{i:02d}_{t:04d}.png"
                      for i in range(len(manifest["videos"])) for t in frames)
-        if stage in (PROJECTED, TEMPORAL, SPATIAL):
+        if stage == PROJECTED:
             anchor = scene / "preprocess/time_0000/sfm_transforms.json"
             paths.extend([scene / "vggt.ply", anchor])
-            try:
-                for cam in json.loads(anchor.read_text()):
-                    if cam["is_true_image"]:
-                        continue
-                    name = Path(cam["file_path"]).name
-                    for t in frames:
-                        folder = scene / f"preprocess/time_{t:04d}"
-                        paths.append(folder / "projected" / name)
-                        if appearance:
-                            guidance = folder / "guidance" / name
-                            paths.extend([guidance, guidance.with_suffix(".npy")])
-                        if direct:
-                            paths.append(direct_path(folder / "projected" / name))
-                        if stage in (TEMPORAL, SPATIAL):
-                            paths.append(folder / "temporal" / name)
-                        if stage == SPATIAL:
-                            paths.extend([folder / "diffusion" / name, folder / "spatial" / name])
-            except (KeyError, TypeError) as error:
-                raise ValueError(f"Invalid camera path in {anchor}") from error
+            if manifest.get("virtual_supervision") != "real":
+                raise ValueError("Virtual preprocessing stages require the original checkout")
     digest = hashlib.sha256()
     for path in paths:
         if path.resolve() != path or not path.is_relative_to(scene) or not path.is_file() or not path.stat().st_size:
             raise ValueError(f"Missing or unsafe prepared scene file: {path}")
         digest.update(bytes.fromhex(sha256(path)))
-    legacy = {}
     if stage == PREPARED and manifest.get("virtual_supervision") == ENHANCED:
-        # Only the verifier changed; the saved Wan passes are still reusable.
-        legacy[digest.hexdigest()] = "original"
         digest.update(b"wan-enhanced:masked-motion-v1")
-        legacy[digest.hexdigest()] = "motion-only"
         digest.update(b":temporal-hint-agreement-v1")
-    return digest.hexdigest(), legacy
+    return digest.hexdigest()
 
 
 def finish_stage(scene, stage):
