@@ -1,5 +1,7 @@
 """Local ArtiFixer contracts; no downloads, CUDA, recording or production training required."""
 from contextlib import nullcontext
+from importlib.util import find_spec
+import io
 import json
 import os
 from pathlib import Path
@@ -9,6 +11,7 @@ from threading import Barrier
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
+from weakref import WeakSet
 
 from diffusers import AutoencoderKLWan, WanPipeline, WanTransformer3DModel
 import numpy as np
@@ -17,8 +20,8 @@ import torch
 from tokenizers import Tokenizer, models
 from transformers import T5TokenizerFast, UMT5Config, UMT5EncoderModel
 
-from download_models import ARTIFIXER_14B_CHECKPOINT, ARTIFIXER_SOURCE, WAN21_14B_REVISION
-from preprocess import artifixer, artifixer_14b, feedback, metric_scale, views
+from download_models import ARTIFIXER_14B_CHECKPOINT, ARTIFIXER_NF4_IDENTITY, ARTIFIXER_SOURCE, WAN21_14B_REVISION
+from preprocess import artifixer, artifixer_14b, artifixer_nf4, feedback, metric_scale, views
 from scripts import artifixer as job
 from utils import checkpoints
 from utils.sh_utils import C0, RGB2SH, SH2RGB
@@ -87,6 +90,25 @@ class FeedbackTests(unittest.TestCase):
               self.assertRaisesRegex(FileNotFoundError, "--artifixer")):
             artifixer.ArtiFixer(path(), 2., "Test scene.")
 
+    def test_only_14b_can_start_or_resume_feedback(self):
+        (self.root / "capture.json").write_text("{}")
+        argv = ["artifixer", str(self.root), "--frame", "1", "--left", "0", "--caption", "Test.", "--worker"]
+        with (patch.dict(os.environ, SPARSECAM4D_GPU_PROFILE="dual-t4"),
+              patch.object(job.runtime, "preflight_cuda") as preflight, patch.object(job, "refine") as refine):
+            for options in ([], ["--model", "14b"]):
+                with patch.object(sys, "argv", argv + options):
+                    job.main()
+                self.assertEqual(refine.call_args.args[0].model, "14b")
+            for options in ([], ["--resume", "--baseline-m", "2"]):
+                with (patch.object(sys, "argv", argv + ["--model", "1.3b"] + options),
+                      patch.object(sys, "stderr", io.StringIO()) as stderr, self.assertRaises(SystemExit) as error):
+                    job.main()
+                self.assertEqual(error.exception.code, 2)
+                self.assertIn("14b", stderr.getvalue())
+            self.assertEqual(preflight.call_count, 2)
+        with self.assertRaisesRegex(ValueError, "only 14b"):
+            artifixer.ArtiFixer(path(), 2., "Test.", model="1.3b")
+
     def _save_text(self):
         tokenizer = T5TokenizerFast(
             tokenizer_object=Tokenizer(models.WordLevel({"<pad>": 0, "<unk>": 1, "</s>": 2}, unk_token="<unk>")),
@@ -112,24 +134,27 @@ class FeedbackTests(unittest.TestCase):
     def test_prompt_cache_reuses_only_identical_verified_conditions(self):
         self._save_text()
 
-        def read(caption="scene", model="14b", asset=ARTIFIXER_SOURCE):
-            return artifixer.cached_prompt(self.root, caption, torch.device("cpu"), model, [asset])
+        def read(caption="scene", asset=ARTIFIXER_SOURCE):
+            return artifixer.cached_prompt(self.root, caption, torch.device("cpu"), [asset])
 
         with patch.object(artifixer, "encode_prompt", wraps=artifixer.encode_prompt) as encode:
             expected = read()
             file, = (self.root / "prompts").iterdir()
             torch.testing.assert_close(read(), expected, rtol=0, atol=0)
+            with patch.dict(os.environ, SPARSECAM4D_PROMPT_CACHE=str(file.parent)):
+                torch.testing.assert_close(read(), expected, rtol=0, atol=0)
+                with self.assertRaisesRegex(FileNotFoundError, "No matching verified prompt"):
+                    read("new caption")
             self.assertEqual(encode.call_count, 1)
             read(caption="other scene")
-            read(model="1.3b")
             read(asset=ARTIFIXER_14B_CHECKPOINT)
-            self.assertEqual(encode.call_count, 4)
+            self.assertEqual(encode.call_count, 3)
             contents = bytearray(file.read_bytes())
             contents[-4] ^= 1
             file.write_bytes(contents)
             with self.assertRaisesRegex(ValueError, "Changed ArtiFixer prompt"):
                 read()
-            self.assertEqual(encode.call_count, 4)
+            self.assertEqual(encode.call_count, 3)
 
     def test_four_bit_loader_rejects_wrong_checkpoint_before_cuda(self):
         wrong = self.root / "wrong.pt"
@@ -161,7 +186,7 @@ class FeedbackTests(unittest.TestCase):
             self.assertTrue(stats.pop("packed"))
             weight = torch.nn.Parameter(data.to(device, copy=True), requires_grad=False)
             weight.quant_state = module.quant_state = SimpleNamespace(
-                blocksize=64, quant_type="nf4", nested=False, absmax=torch.ones(1), code=torch.ones(16))
+                blocksize=64, quant_type="nf4", shape=(8, 8), nested=False, absmax=torch.ones(1), code=torch.ones(16))
             return weight
 
         def linear(i, o, bias, device, **kw):
@@ -178,37 +203,133 @@ class FeedbackTests(unittest.TestCase):
             torch.testing.assert_close(a.weight, b.weight)
             torch.testing.assert_close(a.bias, dense.bias.half())
 
-    @unittest.skipUnless(ARCHIVE.is_file(), "set SPARSECAM4D_ARTIFIXER_TEST_ARCHIVE to the pinned source archive")
-    def test_released_loader_kv_cache_and_wan21_vae_on_miniature_weights(self):
-        vae = AutoencoderKLWan(base_dim=8, decoder_base_dim=8, num_res_blocks=1)
-        transformer = WanTransformer3DModel(num_attention_heads=2, attention_head_dim=32, in_channels=16,
-                                            out_channels=16, num_layers=1, ffn_dim=64, text_dim=32, freq_dim=16)
+    @unittest.skipUnless(ARCHIVE.is_file() and find_spec("bitsandbytes"),
+                         "requires the pinned source archive and bitsandbytes for miniature CPU NF4")
+    @torch.no_grad()
+    def test_private_nf4_cold_export_and_warm_replicas_without_originals(self):
+        import bitsandbytes as bnb
+
+        cpu = torch.device("cpu")
+        config = dict(num_attention_heads=1, attention_head_dim=32, in_channels=16,
+                      out_channels=16, num_layers=40, ffn_dim=32, text_dim=32, freq_dim=16)
         self._save_text()
+        vae = AutoencoderKLWan(base_dim=8, decoder_base_dim=8, num_res_blocks=1)
         vae.save_pretrained(self.root / "vae")
-        transformer.save_config(self.root / "transformer")
-        pipeline, _, _ = artifixer.release(ARCHIVE)
-        tiny = pipeline(vae, transformer, None, None, 7, 21, 7, False, 1, False)
-        # The upstream training initializer zeros this branch until it learns to use photos.
-        cross = tiny.transformer.blocks[0].attn2
-        with torch.no_grad():
-            cross.add_v_proj.weight.copy_(cross.to_v.weight)
+        pipeline, _ = artifixer.release(ARCHIVE)
+        tiny = pipeline(vae, WanTransformer3DModel(**config), None, None, 7, 21, 7, False, 1, False)
         checkpoint = self.root / "tiny.pt"
         torch.save(tiny.transformer.state_dict(), checkpoint)
         source = ARTIFIXER_SOURCE._replace(path=ARCHIVE)
-        weights = artifixer.ARTIFIXER_CHECKPOINT._replace(path=checkpoint, size=checkpoint.stat().st_size,
-                                                          sha256=checkpoints.sha256(checkpoint))
+        weights = ARTIFIXER_14B_CHECKPOINT._replace(path=checkpoint, size=checkpoint.stat().st_size,
+                                                   sha256=checkpoints.sha256(checkpoint))
+        cache = self.root / "packed"
+        with (patch.dict(os.environ, SPARSECAM4D_NF4_CACHE=str(cache)),
+              patch.dict(ARTIFIXER_NF4_IDENTITY, weights_sha256=weights.sha256),
+              patch.object(artifixer.wan_t4, "devices", return_value=(cpu, cpu)),
+              patch.multiple(artifixer, WAN21_14B_DIR=self.root, ARTIFIXER_SOURCE=source,
+                             ARTIFIXER_14B_CHECKPOINT=weights, ARTIFIXER_14B_ASSETS=(source, weights)),
+              patch.object(torch.cuda, "device", return_value=nullcontext()),
+              patch.object(WanTransformer3DModel, "load_config",
+                           return_value=dict(num_layers=40, num_attention_heads=40, attention_head_dim=128)),
+              patch.object(WanTransformer3DModel, "from_config", side_effect=lambda _: WanTransformer3DModel(**config))):
+            cold = artifixer.ArtiFixer(path(), 2., "Test scene.")
+            packed = cold.replicas[0].transformer
+            manifest = cache / "manifest.json"
+            digest = checkpoints.sha256(manifest)
+            self.assertEqual(len(json.loads(manifest.read_text())["shards"]), 41)
+            with self.assertRaises(FileExistsError):
+                artifixer_nf4.save_packed(cache, packed, ARTIFIXER_NF4_IDENTITY)
+            checkpoint.unlink()
+            os.environ["SPARSECAM4D_NF4_SHA256"] = digest
+            os.environ["SPARSECAM4D_PROMPT_CACHE"] = str(self.root / "prompts")
+            with (patch.object(torch, "load", side_effect=AssertionError("read original checkpoint")),
+                  patch.object(bnb.functional, "quantize_4bit", side_effect=AssertionError("re-quantized")),
+                  patch.object(artifixer, "encode_prompt", side_effect=AssertionError("re-encoded prompt"))):
+                warm = artifixer.ArtiFixer(path(), 2., "Test scene.")
+                torch.testing.assert_close(warm.prompt, cold.prompt, rtol=0, atol=0)
+                a, b = (p.transformer for p in warm.replicas)
+                for replica in (a, b):
+                    torch.testing.assert_close(replica.state_dict(), packed.state_dict(), rtol=0, atol=0)
+                    torch.testing.assert_close(replica.rope.freqs_cos, packed.rope.freqs_cos, rtol=0, atol=0)
+                first, second = a.blocks[0].attn1.to_q, b.blocks[0].attn1.to_q
+                self.assertIsNot(first.quant_state, second.quant_state)
+                for x, y in ((first.weight, second.weight), (first.quant_state.absmax, second.quant_state.absmax),
+                             (first.quant_state.code, second.quant_state.code)):
+                    self.assertNotEqual(x.data_ptr(), y.data_ptr())
+
+                def sweep(model, rank):
+                    pipe = model.replicas[rank]
+                    rgb = np.full((25, 32, 64, 3), 125, np.uint8)
+                    photos = rgb[[0, -1]]
+                    photos[0], photos[1] = 61, 205
+                    job = (model.controls, rgb, np.full(rgb.shape[:-1], .7, np.float32), photos, 43)
+                    inputs = artifixer_14b.encode_sweep(pipe, job)
+                    z = artifixer_14b.denoise_sweep(pipe, job, model.prompt, inputs, [])
+                    return artifixer_14b.decode_sweep(pipe, job, z)
+
+                expected = sweep(cold, 0)
+                self.assertGreater(np.ptp(expected), 0)
+                np.testing.assert_array_equal(sweep(warm, 1), expected)
+                with (patch.object(artifixer_nf4, "BNB_VERSION", "different"),
+                      self.assertRaisesRegex(ValueError, "bitsandbytes")):
+                    artifixer.ArtiFixer(path(), 2., "Test scene.")
+                shard = cache / "block-00.safetensors"
+                changed = bytearray(shard.read_bytes())
+                changed[-1] ^= 1
+                shard.write_bytes(changed)
+                with self.assertRaisesRegex(ValueError, "shard SHA-256 mismatch"):
+                    artifixer.ArtiFixer(path(), 2., "Test scene.")
+            self.assertEqual(checkpoints.sha256(manifest), digest)
+
+    @unittest.skipUnless(ARCHIVE.is_file(), "set SPARSECAM4D_ARTIFIXER_TEST_ARCHIVE to the pinned source archive")
+    @torch.no_grad()
+    def test_released_14b_loader_kv_cache_and_wan21_vae_on_miniature_weights(self):
+        vae = AutoencoderKLWan(base_dim=8, decoder_base_dim=8, num_res_blocks=1)
+        config = dict(num_attention_heads=2, attention_head_dim=32, in_channels=16,
+                      out_channels=16, num_layers=1, ffn_dim=64, text_dim=32, freq_dim=16)
+        self._save_text()
+        vae.save_pretrained(self.root / "vae")
+        pipeline, _ = artifixer.release(ARCHIVE)
+        tiny = pipeline(vae, WanTransformer3DModel(**config), None, None, 7, 21, 7, False, 1, False)
+        # The upstream training initializer zeros this branch until it learns to use photos.
+        cross = tiny.transformer.blocks[0].attn2
+        cross.add_v_proj.weight.copy_(cross.to_v.weight)
+        checkpoint = self.root / "tiny.pt"
+        torch.save(tiny.transformer.state_dict(), checkpoint)
+        source = ARTIFIXER_SOURCE._replace(path=ARCHIVE)
+        weights = ARTIFIXER_14B_CHECKPOINT._replace(path=checkpoint, size=checkpoint.stat().st_size,
+                                                   sha256=checkpoints.sha256(checkpoint))
+
+        # Substitute tiny dense CPU projections for the production NF4 packer.
+        def load_dense(nets, devices, file, keep_fp32):
+            for net in nets:
+                net.load_state_dict(torch.load(file, weights_only=True), strict=True, assign=True)
+                for name, param in net.named_parameters():
+                    if keep_fp32.isdisjoint(name.split(".")):
+                        param.data = param.half()
+            return 560
+
         cpu = torch.device("cpu")
         with (patch.object(artifixer.wan_t4, "devices", return_value=(cpu, cpu)),
-              patch.multiple(artifixer, WAN21_DIR=self.root, ARTIFIXER_SOURCE=source,
-                             ARTIFIXER_CHECKPOINT=weights, ARTIFIXER_ASSETS=(source, weights))):
-            model = artifixer.ArtiFixer(path(), 2., "A test scene.", model="1.3b")
-        pipe = model.pipe
+              patch.multiple(artifixer, WAN21_14B_DIR=self.root, ARTIFIXER_SOURCE=source,
+                             ARTIFIXER_14B_CHECKPOINT=weights, ARTIFIXER_14B_ASSETS=(source, weights)),
+              patch.object(torch.cuda, "device", return_value=nullcontext()),
+              patch.object(WanTransformer3DModel, "load_config",
+                           return_value=dict(num_layers=40, num_attention_heads=40, attention_head_dim=128)),
+              patch.object(WanTransformer3DModel, "from_config", side_effect=lambda _: WanTransformer3DModel(**config)),
+              patch.object(artifixer_14b, "pack_blocks", side_effect=load_dense)):
+            model = artifixer.ArtiFixer(path(), 2., "A test scene.")
+        pipe, peer = model.replicas
+        self.assertIsNot(pipe, peer)
         rgb = np.full((25, 32, 64, 3), 102, np.uint8)
         photos = rgb[[0, -1]]
         photos[0], photos[1] = 63, 197
         alpha = np.full(rgb.shape[:-1], .6, np.float32)
+        sweep = (model.controls, rgb, alpha, photos, 42)
+        inputs = artifixer_14b.encode_sweep(pipe, sweep)
         with patch.object(pipe.transformer, "forward", wraps=pipe.transformer.forward) as steps:
-            decoded = model(rgb, alpha, photos, 42)
+            z = artifixer_14b.denoise_sweep(pipe, sweep, model.prompt, inputs, [])
+        decoded = artifixer_14b.decode_sweep(pipe, sweep, z)
         self.assertEqual((decoded.shape, decoded.dtype, steps.call_count), (rgb.shape, np.uint8, 4))
         self.assertGreater(np.ptp(decoded), 0)
         first = steps.call_args_list[0].kwargs
@@ -218,27 +339,25 @@ class FeedbackTests(unittest.TestCase):
         self.assertEqual(first["hidden_states"].dtype, torch.float16)
         self.assertEqual(first["w2cs"].dtype, torch.float32)
         self.assertEqual(first["opacity"].shape, (1, 25, 32, 64))
-        # The paired implementation stages both VAEs outside the efficient-SDPA section.
-        with torch.inference_mode():
-            for count in (1, 2):
-                controls = {k: v[:, :count] if k.startswith("neighbor_") else v for k, v in model.controls.items()}
-                sweep = (controls, rgb, alpha, photos[:count], 42)
-                inputs = artifixer_14b.encode_sweep(pipe, sweep)
-                self.assertEqual(inputs[1].shape[2], count)
-                z = artifixer_14b.denoise_sweep(pipe, sweep, model.prompt, inputs, [])
-                result = artifixer_14b.decode_sweep(pipe, sweep, z)
-                if count == 1:
-                    self.assertFalse(np.array_equal(result, decoded))
-                    with self.assertRaisesRegex(ValueError, "reference"):
-                        artifixer_14b.encode_sweep(pipe, (controls, rgb, alpha, photos, 42))
-                else:
-                    np.testing.assert_array_equal(result, decoded)
+        for count in (1, 2):
+            controls = {k: v[:, :count] if k.startswith("neighbor_") else v for k, v in model.controls.items()}
+            other = (controls, rgb, alpha, photos[:count], 42)
+            encoded = artifixer_14b.encode_sweep(peer, other)
+            self.assertEqual(encoded[1].shape[2], count)
+            z = artifixer_14b.denoise_sweep(peer, other, model.prompt, encoded, [])
+            result = artifixer_14b.decode_sweep(peer, other, z)
+            if count == 1:
+                self.assertFalse(np.array_equal(result, decoded))
+                with self.assertRaisesRegex(ValueError, "reference"):
+                    artifixer_14b.encode_sweep(peer, (controls, rgb, alpha, photos, 42))
+            else:
+                np.testing.assert_array_equal(result, decoded)
         with (pipe.vae.decoder.conv_out.register_forward_hook(lambda module, args, result: result.fill_(torch.inf)),
-              self.assertRaisesRegex(FloatingPointError, "before clipping")):
+              self.assertRaisesRegex(FloatingPointError, "unclipped VAE")):
             pipe.decode_latents_to_video(torch.zeros(1, 16, 7, 4, 8))
         model.prompt.fill_(1e6)
         with self.assertRaisesRegex(FloatingPointError, "encoder_hidden_states"):
-            model(rgb, alpha, photos, 42)
+            artifixer_14b.denoise_sweep(pipe, sweep, model.prompt, inputs, [])
 
     @unittest.skipUnless(os.getenv("SPARSECAM4D_ARTIFIXER_T4_SMOKE") == "1", "requires two T4s and released weights")
     def test_released_sweep_on_two_t4s(self):
@@ -388,7 +507,7 @@ class FeedbackTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Insufficient"):
             metric_scale.fit(z[:1], trusted[:1], predictions[:1])
 
-    def _real_scene(self, *, surfaces=False, third_rgb=None, frames=4, metric=False):
+    def _real_scene(self, *, surfaces=False, third_rgb=None, frames=4, metric=False, name="real"):
         """Exercise the native model, pose transforms and renderer up to the CUDA boundary."""
         self.enterContext(patch.dict(os.environ, SPARSECAM4D_GPU_PROFILE="dual-t4",
                                      SPARSECAM4D_VIRTUAL_SUPERVISION="real"))
@@ -416,14 +535,14 @@ class FeedbackTests(unittest.TestCase):
                           GaussianRasterizer=static_rasterizer if surfaces else rasterizer)}
         # Both scene models bind distCUDA2 at import time. Don't leave the
         # restore-only stub in the trainer, or unload Torch's lazy operators.
-        for name in [*extensions, "gaussian_renderer", "scene", "scene.gaussian_model", "scene.mix_gaussian_model",
-                     "scene.dataset_readers"]:
-            if name in sys.modules:
-                self.addCleanup(sys.modules.__setitem__, name, sys.modules.pop(name))
+        for module in [*extensions, "gaussian_renderer", "scene", "scene.gaussian_model", "scene.mix_gaussian_model",
+                       "scene.dataset_readers"]:
+            if module in sys.modules:
+                self.addCleanup(sys.modules.__setitem__, module, sys.modules.pop(module))
             else:
-                self.addCleanup(sys.modules.pop, name, None)
+                self.addCleanup(sys.modules.pop, module, None)
         sys.modules.update(extensions)
-        scene = self.root / "real"
+        scene = self.root / name
         (scene / "images").mkdir(parents=True)
         (scene / "model").mkdir()
         anchors = [dict(path()[0], id=i, width=128, height=96, fx=120., fy=120., cx=64., cy=47.) for i in range(3)]
@@ -609,7 +728,7 @@ class FeedbackTests(unittest.TestCase):
                 job.refine(args, "cpu")
             self.assertEqual(load.call_args.kwargs["model"], "14b")
             args.resume = True
-            with patch.object(args, "model", "1.3b"), self.assertRaisesRegex(ValueError, "different"):
+            with patch.object(args, "model", "1.3b"), self.assertRaisesRegex(ValueError, "only 14b"):
                 job.refine(args, "cpu")
             job.refine(args, "cpu")
             self.assertEqual(seen, [[42, 43], [44], [44]])
@@ -618,6 +737,76 @@ class FeedbackTests(unittest.TestCase):
         self.assertEqual(request["weights_sha256"], ARTIFIXER_14B_CHECKPOINT.sha256)
         self.assertEqual(request["wan21"], WAN21_14B_REVISION)
         self.assertEqual(request["quantization"]["type"], "nf4")
+
+    def test_next_shares_one_wan_pair_but_not_scene_inputs_or_receipts(self):
+        a, base_a, _ = self._real_scene(name="first")
+        b, base_b, _ = self._real_scene(name="second", frames=6)
+        originals = [checkpoints.sha256(base) for base in (base_a, base_b)]
+        native, replicas = WeakSet(), WeakSet()
+        make_native, refine = feedback.NativeScene, job.refine
+        cpu = torch.device("cpu")
+        batches, prompts, loads = [], [], []
+
+        def native_scene(*args):
+            self.assertFalse(replicas)
+            instance = make_native(*args)
+            native.add(instance)
+            return instance
+
+        def prompt(folder, text, *args, **kwargs):
+            self.assertFalse(native or replicas)
+            prompts.append(text)
+            return torch.tensor(len(prompts))
+
+        def load(folder, checkpoint, devices, **kwargs):
+            self.assertFalse(native)
+            loads.append(devices)
+            pair = [torch.nn.Module(), torch.nn.Module()]
+            replicas.update(pair)
+            return pair
+
+        def generate(pair, embedding, jobs):
+            self.assertFalse(native)
+            self.assertEqual(set(pair), set(replicas))
+            batches.append([seed for *_, seed in jobs])
+            for controls, _, _, photos, seed in jobs:
+                second = embedding.item() == 2
+                self.assertAlmostEqual(float(controls["neighbor_w2cs"][0, 1, 0, 3]), -.015 if second else -.02)
+                self.assertEqual(photos[:, 0, 0, 2].tolist(), [100, 101] if second else [101, 102])
+                self.assertEqual(photos[0, 0, 0, 0], 98 + seed - 42)
+            return [np.full_like(rgb, 102) for _, rgb, *_ in jobs], []
+
+        def on_cpu(args, device, *, following):
+            return refine(args, "cpu", following=following)
+
+        one = [str(a.source), "--frame", "1", "--left", "1", "--caption", "First.", "--baseline-m", "2"]
+        two = [str(b.source), "--frame", "2", "--count", "2", "--left", "0", "--caption", "Second.",
+               "--baseline-m", "1.5", "--model", "14b"]
+        with (patch.object(job.runtime, "preflight_cuda"), patch.object(job, "refine", on_cpu),
+              patch.object(feedback, "NativeScene", native_scene),
+              patch.object(artifixer.wan_t4, "devices", return_value=(cpu, cpu)),
+              patch.object(artifixer.wan_t4, "memory", return_value="cpu"),
+              patch.object(artifixer, "_verify_asset"), patch.object(artifixer, "cached_prompt", prompt),
+              patch.object(artifixer, "release", return_value=(None, lambda *args, **kwargs: None)),
+              patch.object(artifixer_14b, "load_14b", load), patch.object(artifixer_14b, "run_14b", generate)):
+            with (patch.object(sys, "argv", ["artifixer", *one, "--next", *one, "--worker"]),
+                  patch.object(sys, "stderr", io.StringIO()), self.assertRaises(SystemExit)):
+                job.main()
+            for resume in ([], ["--resume"]):
+                argv = ["artifixer", *one, *resume, "--next", *two, *resume, "--worker"]
+                with patch.object(sys, "argv", argv):
+                    job.main()
+        self.assertFalse(native or replicas)
+        self.assertEqual(loads, [(cpu, cpu)])
+        self.assertEqual(prompts, ["First.", "Second."])
+        self.assertEqual(batches, [[42, 43], [44], [43, 44], [45, 46]])
+        for args, original, caption in zip((a, b), originals, prompts, strict=True):
+            folder = args.source / "artifixer/round-0001"
+            saved, receipt = job.load_round(folder / "scene.pth")
+            request = saved[11]["artifixer"]
+            self.assertEqual((request["base_sha256"], request["caption"]), (original, caption))
+            self.assertEqual(checkpoints.sha256(folder / "request.json"), receipt["request_sha256"])
+            self.assertFalse(list(folder.glob(".native-*")))
 
     def test_unsupported_windows_do_not_load_the_model(self):
         args, base, _ = self._real_scene()
@@ -790,6 +979,28 @@ class FeedbackTests(unittest.TestCase):
         self.assertFalse((folder / "result.json").exists())
         self.assertEqual(checkpoints.sha256(base), original)
 
+    def test_resume_refuses_unmarked_or_other_model_requests_without_rewriting_them(self):
+        args, _, _ = self._real_scene()
+        with (patch.object(job, "_stage", side_effect=RuntimeError("before inference")),
+              self.assertRaisesRegex(RuntimeError, "before inference")):
+            job.refine(args, "cpu")
+        manifest = args.source / "artifixer/round-0001/request.json"
+        old = json.loads(manifest.read_text())
+        for field in ("model", "wan21_repo", "weights", "weights_sha256", "quantization"):
+            del old[field]
+        old["wan21"] = "0fad780a534b6463e45facd96134c9f345acfa5b"
+        args.resume = True
+        with patch.object(job, "_load") as load:
+            for request in (old, dict(old, model="1.3b")):
+                text = job._json(request)
+                manifest.write_text(text)
+                for model, baseline in ((None, None), ("14b", 2.)):
+                    with (patch.multiple(args, model=model, baseline_m=baseline),
+                          self.assertRaisesRegex(ValueError, "Incompatible ArtiFixer request.*14b")):
+                        job.refine(args, "cpu")
+                self.assertEqual(manifest.read_text(), text)
+            load.assert_not_called()
+
     def test_round_resume_and_independent_render_preserve_real_checkpoint(self):
         args, base, calls = self._real_scene()
         original = checkpoints.sha256(base)
@@ -809,29 +1020,17 @@ class FeedbackTests(unittest.TestCase):
             return np.full_like(rgb, 102)
 
         model.batch.side_effect = lambda jobs: [repair(*j) for j in jobs]
-        with (patch.object(job, "_stage", side_effect=RuntimeError("before inference")),
-              self.assertRaisesRegex(RuntimeError, "before inference")):
-            job.refine(args, "cpu")
-        # A prior 1.3B manifest had only the base revision, no 14B fields.
-        manifest = folder / "request.json"
-        old = json.loads(manifest.read_text())
-        for field in ("model", "wan21_repo", "weights", "weights_sha256", "quantization"):
-            del old[field]
-        old["wan21"] = job.WAN21_REVISION
-        manifest.write_text(job._json(old))
-        args.model = "1.3b"
-        with self.assertRaisesRegex(ValueError, "New rounds"):
-            job.refine(args, "cpu")
-        args.resume = True
         with self.assertRaisesRegex(RuntimeError, "interrupted"):
             job.refine(args, "cpu")
         self.assertFalse((folder / "scene.pth").exists())
+        args.resume = True
+        args.model = "14b"
         with patch.object(args, "caption", "Changed"), self.assertRaisesRegex(ValueError, "different"):
             job.refine(args, "cpu")
-        with patch.object(args, "model", "14b"), self.assertRaisesRegex(ValueError, "different"):
+        with patch.object(job, "BNB_VERSION", "changed"), self.assertRaisesRegex(ValueError, "different"):
             job.refine(args, "cpu")
         job.refine(args, "cpu")
-        self.assertEqual(seen, [42, 43, 43, 44, 45])
+        self.assertEqual(seen, [42, 43, 42, 43, 44, 45])
         self.assertEqual([ts for ts, _, _ in calls[:25]], [0.] * 25)
         np.testing.assert_allclose([x for _, x, _ in calls[:25]], np.linspace(.25, .5, 25), rtol=1e-6)
         self.assertEqual({ts for ts, _, _ in calls}, {0., 2.5, 5., 7.5})
@@ -850,7 +1049,7 @@ class FeedbackTests(unittest.TestCase):
             self.assertEqual(saved["weights"].shape, (2, 7, 32, 64))
             self.assertTrue(saved["weights"].any())
         job.refine(args, "cpu")
-        self.assertEqual(len(seen), 5)
+        self.assertEqual(len(seen), 6)
         link = self.root / "linked.pth"
         link.hardlink_to(first)
         with self.assertRaisesRegex(ValueError, "unsafe ArtiFixer"):
@@ -880,10 +1079,14 @@ class FeedbackTests(unittest.TestCase):
 
     def test_no_admissible_repair_never_publishes_a_checkpoint(self):
         args, base, _ = self._real_scene()
+        other, _, _ = self._real_scene(name="supported")
         with patch.object(artifixer, "ArtiFixer") as load:
-            load.return_value.batch.side_effect = lambda jobs: [np.full_like(rgb, 248) for rgb, *_ in jobs]
+            model = load.return_value
+            model.batch.side_effect = lambda jobs: [np.full_like(rgb, 102 if model.set_scene.called else 248)
+                                                    for rgb, *_ in jobs]
             with self.assertRaisesRegex(RuntimeError, "No verified"):
-                job.refine(args, "cpu")
+                job.refine(args, "cpu", following=[other])
+        job.load_round(other.source / "artifixer/round-0001/scene.pth")
         folder = args.source / "artifixer/round-0001"
         self.assertTrue((folder / "support.json").is_file())
         self.assertFalse((folder / "scene.pth").exists())

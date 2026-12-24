@@ -1,4 +1,5 @@
 """One real-only metric calibration for ArtiFixer camera conditioning."""
+from contextlib import contextmanager
 import math
 from pathlib import Path
 import sys
@@ -36,14 +37,28 @@ def source(scene_id, base_sha256, frames, real):
                 assets_sha256=[asset.sha256 for asset in MOGE_ASSETS])
 
 
+@contextmanager
+def _private_imports():
+    """A later scene must not import modules from a prior, now-removed extraction."""
+    def owned(name):
+        return name.partition(".")[0] in ("moge", "utils3d")
+
+    if any(map(owned, sys.modules)):
+        raise RuntimeError("Run automatic scale in a fresh process without other moge or utils3d packages")
+    try:
+        yield
+    finally:
+        for name in tuple(sys.modules):
+            if owned(name):
+                del sys.modules[name]
+
+
 def predict(cameras, photos, workers):
     """Load only the verified inference modules, not the demo or training stack."""
     from accelerate import init_empty_weights
 
-    if "moge" in sys.modules or "utils3d" in sys.modules:
-        raise RuntimeError("Run automatic scale in a fresh process without other moge or utils3d packages")
-    download_assets(MOGE_ASSETS)
-    with TemporaryDirectory() as tmp:
+    with _private_imports(), TemporaryDirectory() as tmp:
+        download_assets(MOGE_ASSETS)
         for asset in (MOGE_SOURCE, UTILS3D_SOURCE):
             with tarfile.open(asset.path) as archive:
                 archive.extractall(tmp, filter="data")

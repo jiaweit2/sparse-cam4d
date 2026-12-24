@@ -36,7 +36,9 @@ on a supported single GPU. The second command runs the full training schedule;
 Only [VGGT](submodules/VGGT) is required as a preprocessing submodule.
 [runtime.py](runtime.py) installs [the core dependencies](video-core.in)
 constrained by [video.lock](video.lock); `python3 download_models.py` can
-prefetch VGGT. The optional repair runtime adds [video.in](video.in) and
+prefetch VGGT. `run.py --prefetch-artifixer` optionally overlaps the
+standalone repair downloader with full dual-T4 training, never inference.
+The optional repair runtime adds [video.in](video.in) and
 the 14B loader uses `bitsandbytes==0.47.0`. LPIPS, AlexNet and the
 TorchMetrics benchmark metrics are not needed for reconstruction, repair
 or native sweep export.
@@ -59,7 +61,9 @@ to `run.py` or repeats the full optimization.
   overlapping three-instant windows for necessary real support. It stages
   only needed full sweeps on disk and releases native GPU scenes before
   loading diffusion. A neighboring instant can be context without being
-  eligible for an update itself.
+  eligible for an update itself. With [`--next`](../README.md#reuse-wan-across-clips-and-sessions)
+  it stages each distinct scene before sharing the replicas, then releases
+  them before verifying each round against its own inputs.
 - Without `--baseline-m`, [metric_scale.py](metric_scale.py) renders the
   **original training checkpoint** at the fitted cameras at `frames // 2`.
   It compares opacity-normalized camera Z with [MoGe-2](../README.md#artifixer-feedback)
@@ -84,6 +88,17 @@ to `run.py` or repeats the full optimization.
   inference still sees all 25 poses. Checksummed resume files keep both
   native endpoints, the seven tested poses, their predictions and both
   photographs (18,579,456 raw bytes per instant at 512×288).
+- The portable [NF4 cache helper](artifixer_nf4.py) needs Python 3.11,
+  PyTorch, safetensors and bitsandbytes, not repository imports.
+  `save_packed(directory, net, identity)` takes one already verified,
+  packed transformer and returns the manifest digest to keep separately.
+  `load_packed(directory, nets, devices, keep_fp32, identity, manifest_sha256)`
+  fills two fresh meta transformers, one shard at a time. Use the set of
+  Wan core FP32 module names and `download_models.ARTIFIXER_NF4_IDENTITY`
+  for the pinned release. The manifest binds source, checkpoint and Wan
+  revisions, original weight and config hashes, quantization and runtime.
+  Every shard is hashed before decoding, including non-quantized parameters
+  and rotary buffers. The original 14B request and prompt identities do not change.
 - [feedback.py](feedback.py) checks real reprojections, neighboring poses
   and stationary or tracked temporal support. After releasing diffusion,
   the native renderer fits bounded base color or verifies time-local surface

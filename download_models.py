@@ -4,6 +4,7 @@ import argparse
 import fcntl
 import hashlib
 from http.client import HTTPException
+import json
 import os
 from pathlib import Path
 import shutil
@@ -43,11 +44,9 @@ ALEXNET = Asset(TORCH_HOME / "hub/checkpoints/alexnet-owt-7be5be79.pth",
 
 
 # Separate, opt-in post-training research assets.
+ARTIFIXER_MODEL = "14b"
 ARTIFIXER_CODE = "753543c2b39090c54517b8ed59f7f7c72fffbd6d"
 ARTIFIXER_REVISION = "4d82a1472e8cae0e7b40a96c7fdda6c35cc2f5fc"
-WAN21_REPO = "Wan-AI/Wan2.1-T2V-1.3B-Diffusers"
-WAN21_REVISION = "0fad780a534b6463e45facd96134c9f345acfa5b"
-WAN21_DIR = WEIGHTS / WAN21_REPO / WAN21_REVISION
 WAN21_14B_REPO = "Wan-AI/Wan2.1-T2V-14B-Diffusers"
 WAN21_14B_REVISION = "38ec498cb3208fb688890f8cc7e94ede2cbd7f68"
 WAN21_14B_DIR = WEIGHTS / WAN21_14B_REPO / WAN21_14B_REVISION
@@ -56,16 +55,17 @@ ARTIFIXER_SOURCE = Asset(
     f"https://api.github.com/repos/nv-tlabs/ArtiFixer/tarball/{ARTIFIXER_CODE}",
     1717662, "5f52be235d7983e8b5a292592114a3831ad98a14bda69627dd0e398c66bfbe33",
 )
-ARTIFIXER_CHECKPOINT, ARTIFIXER_14B_CHECKPOINT = hub_files("nvidia/ArtiFixer", ARTIFIXER_REVISION, [
-    ("artifixer-1.3b.pt", 6715346651, "23e909fb4232c6a74a1c59eaf0ebfd419dd188e601aa0ab0145b9aaea821e059"),
+ARTIFIXER_14B_CHECKPOINT, = hub_files("nvidia/ArtiFixer", ARTIFIXER_REVISION, [
     ("artifixer-14b.pt", 67644337412, "c1a6d31fb849211d4c682a28b40980549cd8f807ee309e7bc0141a336ffcd16b"),
 ])
-
-
-def wan21_components(repo, revision, config_size, config_sha256):
-    # Both pinned bases use byte-identical UMT5, tokenizer and VAE exports.
-    return hub_files(repo, revision, [
-        ("transformer/config.json", config_size, config_sha256),
+WAN21_14B_CONFIG, = hub_files(WAN21_14B_REPO, WAN21_14B_REVISION, [
+    ("transformer/config.json", 466, "2992fe554957b20824172ebcb91070286fa4a35d94bd9a1c806cee136539719c"),
+])
+ARTIFIXER_NF4_IDENTITY = dict(source=ARTIFIXER_CODE, checkpoint=ARTIFIXER_REVISION, wan21=WAN21_14B_REVISION,
+                             weights_sha256=ARTIFIXER_14B_CHECKPOINT.sha256, config_sha256=WAN21_14B_CONFIG.sha256)
+ARTIFIXER_14B_ASSETS = (
+    ARTIFIXER_SOURCE, ARTIFIXER_14B_CHECKPOINT, WAN21_14B_CONFIG,
+    *hub_files(WAN21_14B_REPO, WAN21_14B_REVISION, [
         ("vae/config.json", 724, "f0c1cc1d7decb5badc384f54691746a27a9aeff49f7ebca974e583389342d527"),
         ("vae/diffusion_pytorch_model.safetensors", 507591892, "d6e524b3fffede1787a74e81b30976dce5400c4439ba64222168e607ed19e793"),
         ("tokenizer/special_tokens_map.json", 7079, "456b58fd240a06c743a7c2cf8008bec501240d68ebd1fc4018ea569505fea270"),
@@ -79,18 +79,11 @@ def wan21_components(repo, revision, config_size, config_sha256):
         ("text_encoder/model-00003-of-00005.safetensors", 4966309504, "f93148bcc04052a169e1e49bfcf6125df6cf9bf243cb9c627da75266cf8e35c3"),
         ("text_encoder/model-00004-of-00005.safetensors", 4999880704, "a451792c739c05bca4606190cc2dd16731411bac03b4cf6aacc5767321f857c9"),
         ("text_encoder/model-00005-of-00005.safetensors", 2885866152, "7e76e18d224531b8197a46231cb53daf7f2f6ca707130252becf933026ac4eea"),
-    ])
-
-
-ARTIFIXER_ASSETS = (
-    ARTIFIXER_SOURCE, ARTIFIXER_CHECKPOINT,
-    *wan21_components(WAN21_REPO, WAN21_REVISION, 465, "0b093fa072e9ff28763febe9b964ee582f566733a6d6709deb9dfba1bde16b81"),
+    ]),
 )
-ARTIFIXER_14B_ASSETS = (
-    ARTIFIXER_SOURCE, ARTIFIXER_14B_CHECKPOINT,
-    *wan21_components(WAN21_14B_REPO, WAN21_14B_REVISION, 466,
-                      "2992fe554957b20824172ebcb91070286fa4a35d94bd9a1c806cee136539719c"),
-)
+# The small UMT5 config still authenticates the expected embedding width on a cache hit.
+ARTIFIXER_TEXT_ASSETS = tuple(a for a in ARTIFIXER_14B_ASSETS if a.path.parent.name == "tokenizer"
+                              or (a.path.parent.name == "text_encoder" and a.path.name != "config.json"))
 
 # NVIDIA's MoGe-2 inference revision and its utils3d dependency. The original
 # Ruicheng weight repository has moved to Microsoft's Hugging Face account.
@@ -112,6 +105,64 @@ MOGE_CHECKPOINT, = hub_files(MOGE_REPO, MOGE_REVISION, [
     ("model.pt", 1323815904, "280741fd09bc3f403ccff9967784c2a391b52d2c0742ae3efdb21d9f90cc1a01"),
 ])
 MOGE_ASSETS = (MOGE_SOURCE, UTILS3D_SOURCE, MOGE_CHECKPOINT)
+
+
+def nf4_cache():
+    """No cache by default. A new export and a pinned read-only import are mutually exclusive."""
+    path = os.environ.get("SPARSECAM4D_NF4_CACHE")
+    digest = os.environ.get("SPARSECAM4D_NF4_SHA256")
+    if not path:
+        if digest is not None:
+            raise ValueError("Set SPARSECAM4D_NF4_CACHE with SPARSECAM4D_NF4_SHA256")
+        return None, None
+    directory = Path(path).expanduser()
+    if not directory.is_absolute() or directory.is_symlink():
+        raise ValueError("Use an absolute, unlinked SPARSECAM4D_NF4_CACHE directory")
+    if digest is None:
+        if directory.exists():
+            raise ValueError("For an existing private cache supply its trusted SPARSECAM4D_NF4_SHA256")
+    else:
+        manifest = directory / "manifest.json"
+        if (manifest.is_symlink() or not manifest.is_file() or manifest.stat().st_nlink != 1
+                or manifest.stat().st_size > 1024**2):
+            raise ValueError(f"Missing or invalid private NF4 manifest: {manifest}")
+        raw = manifest.read_bytes()
+        if hashlib.sha256(raw).hexdigest() != digest:
+            raise ValueError(f"ArtiFixer NF4 manifest SHA-256 mismatch: {manifest}")
+        info = json.loads(raw)
+        if (not isinstance(info, dict) or info.get("format") != "artifixer-14b-nf4-v1"
+                or info.get("identity") != ARTIFIXER_NF4_IDENTITY):
+            raise ValueError(f"Different ArtiFixer model in {manifest}")
+        # The loader checks the full runtime contract and hashes each shard as it is consumed.
+        shards = info.get("shards")
+        names = {"core.safetensors", *(f"block-{i:02d}.safetensors" for i in range(40))}
+        if (not isinstance(shards, dict) or shards.keys() != names
+                or {p.name for p in directory.iterdir()} != {"manifest.json", *names}):
+            raise ValueError(f"Incomplete or unexpected ArtiFixer NF4 shards: {directory}")
+        for name, receipt in shards.items():
+            file = directory / name
+            if (not isinstance(receipt, dict) or file.is_symlink() or not file.is_file()
+                    or file.stat().st_nlink != 1 or not file.stat().st_size
+                    or file.stat().st_size != receipt.get("size")):
+                raise ValueError(f"Missing, linked or incomplete ArtiFixer NF4 shard: {file}")
+    return directory, digest
+
+
+def prompt_cache():
+    path = os.environ.get("SPARSECAM4D_PROMPT_CACHE")
+    if not path:
+        return None
+    directory = Path(path).expanduser()
+    if not directory.is_absolute() or directory.is_symlink() or not directory.is_dir():
+        raise ValueError("Use an existing absolute, unlinked SPARSECAM4D_PROMPT_CACHE directory")
+    return directory
+
+
+def artifixer_assets():
+    _, digest = nf4_cache()
+    prompts = prompt_cache()
+    return tuple(a for a in ARTIFIXER_14B_ASSETS if not (
+        (digest is not None and a == ARTIFIXER_14B_CHECKPOINT) or (prompts is not None and a in ARTIFIXER_TEXT_ASSETS)))
 
 
 def verify(asset, path):
@@ -197,11 +248,14 @@ if __name__ == "__main__":
     preset.add_argument("--alexnet", action="store_true", help="Only AlexNet for optional benchmark LPIPS")
     preset.add_argument("--moge", action="store_true",
                         help="Only MoGe-2 for automatic ArtiFixer camera scale (CC BY-NC-SA 4.0)")
-    preset.add_argument("--artifixer", nargs="?", const="14b", choices=("1.3b", "14b"),
-                        help="NVIDIA ArtiFixer and Wan2.1 components (default 14b; 1.3b for legacy runs; R&D only)")
+    preset.add_argument("--artifixer", nargs="?", const=ARTIFIXER_MODEL, choices=(ARTIFIXER_MODEL,),
+                        help="NVIDIA ArtiFixer and Wan2.1 14B components (noncommercial R&D only)")
     args = parser.parse_args()
     if args.artifixer:
-        assets = ARTIFIXER_14B_ASSETS if args.artifixer == "14b" else ARTIFIXER_ASSETS
+        try:
+            assets = artifixer_assets()
+        except (OSError, ValueError) as error:
+            parser.error(str(error))
     elif args.moge:
         assets = MOGE_ASSETS
     else:

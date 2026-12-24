@@ -165,7 +165,7 @@ its mode.
 
 ### Model downloads
 
-Training fetches only [VGGT-1B](https://huggingface.co/facebook/VGGT-1B)
+By default, training fetches only [VGGT-1B](https://huggingface.co/facebook/VGGT-1B)
 (5.03 GB). To prefetch or inspect the model lists without training:
 
 ```bash
@@ -231,12 +231,83 @@ the measurement rather than guessing. Renderer, model and checkpoint errors
 are reported separately; a baseline is not a fix for those errors. All
 repair checks still apply.
 
-`--model 14b` is the default for new rounds. `--frame` is zero-based;
+Wan2.1 14B with NF4 is the only supported ArtiFixer model. The download
+commands `--artifixer` and `--artifixer 14b` select the same assets.
+For feedback, `--model 14b` is optional. `--frame` is zero-based;
 `--count` can span any consecutive interior range with a real frame on
 **each** side. For example, `--frame 45 --count 9` evaluates 45–53 using
 44–54 for context. Use a new round or an unused output scene for a different
 request. For **surface repair instead of color**, add `--repair-surfaces`
 to the chosen feedback command before starting it.
+
+### Reuse Wan across clips and sessions
+
+**During full training**, optionally add `--prefetch-artifixer` to `run.py`
+on dual T4s, for example:
+
+```bash
+export SPARSECAM4D_GPU_PROFILE=dual-t4
+python3 run.py ~/recordings --batch --output ~/results --prefetch-artifixer
+```
+
+After the first scene's preparation, one CPU-only downloader starts alongside
+`train.py`. It fetches and checks the `--artifixer 14b` preset, not MoGe. It
+does **not** load Wan, reserve VRAM or start repair. The launcher waits for
+the downloader after training. A failed download reports an error without
+invalidating completed scenes; retry `python3 download_models.py --artifixer`.
+An already finished `--resume` does not start a download.
+
+**Within one process**, use `--next` for each additional, distinct trained
+scene. Repeat the options, including `--resume` where needed, for each scene:
+
+```bash
+python3 -m scripts.artifixer ~/results/take-a --frame 45 --count 9 \
+  --left 0 --caption "A dog near a mat." \
+  --next ~/results/take-b --frame 20 --count 5 \
+  --left 1 --caption "A dog picking up a ball."
+```
+
+The launcher stages supported windows for all scenes on disk before loading
+**one pair** of 14B replicas. Each scene keeps its own cameras, scale, photos,
+caption, seeds and receipts. Wan is released before native verification and
+fitting. Budget temporary space for all staged scenes together. A round with
+no verified support still reports failure but does not discard another
+scene's results. Use `--render-to` separately.
+
+**Across fresh sessions**, optionally export a private NF4 cache on the first
+eligible repair. Before the download and feedback commands above, set:
+
+```bash
+export SPARSECAM4D_NF4_CACHE="$HOME/private/wan14b-nf4"
+unset SPARSECAM4D_NF4_SHA256 SPARSECAM4D_PROMPT_CACHE
+```
+
+Use a **new** directory outside the scene and allow space for both the dense
+weights and the packed copy. The first actual Wan load writes `manifest.json`
+and 41 safetensors shards. Save the printed `SPARSECAM4D_NF4_SHA256` separately
+from those files. Keep the weights and derived caches private and follow
+the model terms above. Nothing is uploaded automatically.
+
+In a later session, mount the complete directory read-only and set these
+variables **before** downloading, prefetching or running repair:
+
+```bash
+export SPARSECAM4D_NF4_CACHE=/kaggle/input/my-private-cache/wan14b-nf4
+export SPARSECAM4D_NF4_SHA256='<trusted digest printed at export>'
+# Optional: only when this directory contains every requested prompt.
+export SPARSECAM4D_PROMPT_CACHE=/kaggle/input/my-private-cache/prompts
+python3 download_models.py --artifixer --list
+python3 download_models.py --artifixer
+```
+
+The packed path skips the 67.64 GB checkpoint and re-quantization. The
+remaining preset is 23.25 GB, or **509 MB** with a matching prompt cache
+(excluding the private files and optional MoGe). The prompt directory is
+`Wan-AI/Wan2.1-T2V-14B-Diffusers/<revision>/prompts` under the original
+model cache. For a new caption, unset `SPARSECAM4D_PROMPT_CACHE` and fetch
+the text assets again. Never take a replacement digest from an untrusted
+mount. Wrong pins, partial files, changed shards or incompatible runtime
+versions stop repair rather than silently switching models.
 
 ### What runs and what can change
 
@@ -250,7 +321,7 @@ to the chosen feedback command before starting it.
   and both real photos from that same instant, center-cropped to 512×288.
   The model never sees motion as camera travel. The launcher stages UMT5
   layer by layer and reuses verified prompt embeddings for identical captions,
-  assets and runtime versions. It memory-maps the checkpoint, packs each
+  assets and runtime versions. On a cold load it memory-maps the checkpoint, packs each
   block projection once with `bitsandbytes==0.47.0` (NF4, 64 weights per scale)
   and copies packed data with independent quantization state to each T4.
 - The replicas process different instants concurrently. Each keeps its
@@ -317,11 +388,10 @@ Results go to `~/pp02-t4/artifixer/round-0001/`. Keep the following files:
 
 Repeat the **identical** feedback command with `--resume` to reuse verified
 sweeps. Keep `--baseline-m` omitted for automatic runs, or repeat the original
-measurement for manual runs. For an existing 1.3B round only, use
-`--model 1.3b --resume` with its original `--baseline-m` and matching
-`python3 download_models.py --artifixer 1.3b` assets if needed.
-A different model cannot resume the request. To retry rejected work with
-new options, move the failed round aside first; do not change its manifest.
+measurement for manual runs. Rounds with a missing or different model
+cannot be resumed or extended. You can still render an accepted native
+checkpoint without loading ArtiFixer. To retry rejected work with new
+options, move the failed round aside first; do not change its manifest.
 
 ```bash
 SPARSECAM4D_GPU_PROFILE=dual-t4 python3 -m scripts.artifixer \

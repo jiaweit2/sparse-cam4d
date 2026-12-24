@@ -1,6 +1,6 @@
 """One-command fixed-rig video input for SparseCam4D."""
 import argparse
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import fcntl
 from itertools import islice, zip_longest
 import json
@@ -9,7 +9,7 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-from download_models import VGGT_REVISION, WEIGHTS
+from download_models import VGGT_REVISION, WEIGHTS, artifixer_assets
 from preprocess.runtime import (CAPTURE_SIZE, ROOT, RUNTIME, TRAIN_ITERATIONS, check_capture_size,
                                 ensure_python, prepare_runtime)
 from utils.checkpoints import (EXTRACTED, PREPARED, PROJECTED, checkpoint_path, finish_stage,
@@ -156,6 +156,21 @@ def resume_scene(output, expected):
     raise ValueError(f"Not a resumable SparseCam4D video scene: {output}")
 
 
+@contextmanager
+def _prefetch_artifixer():
+    # The standalone downloader needs neither site packages nor a CUDA context.
+    command = [sys.executable, "-S", "download_models.py", "--artifixer", "14b"]
+    with subprocess.Popen(command, cwd=ROOT) as download:
+        try:
+            yield
+            if download.wait():
+                raise RuntimeError("ArtiFixer prefetch failed; real checkpoints are intact. "
+                                   "Retry python3 download_models.py --artifixer 14b")
+        finally:
+            if download.poll() is None:
+                download.terminate()
+
+
 def run(args):
     directory = args.videos.resolve()
     for cache in (RUNTIME, WEIGHTS):
@@ -194,6 +209,10 @@ def run(args):
         profile = gpu_profile()
         geometry = real_options()
         training_options()
+        if args.prefetch_artifixer:
+            if profile != "dual-t4":
+                raise ValueError("--prefetch-artifixer requires SPARSECAM4D_GPU_PROFILE=dual-t4")
+            artifixer_assets()  # Reject invalid cache settings before training.
     ensure_python(args.check_input)
     if args.check_input:
         for _, videos in scenes:
@@ -239,10 +258,13 @@ def run(args):
                 scene.rename(output)
         for i, (output, _, stage, checkpoint) in enumerate(staged, 1):
             print(f"[{i}/{len(staged)}] {output}: starting {stage}", flush=True)
-            train_scene(output, stage, checkpoint)
+            if i == 1 and args.prefetch_artifixer:
+                train_scene(output, stage, checkpoint, prefetch_stack=stack)
+            else:
+                train_scene(output, stage, checkpoint)
 
 
-def train_scene(output, start="project", checkpoint=None):
+def train_scene(output, start="project", checkpoint=None, *, prefetch_stack=None):
     # Finish the transforms in the VGGT worker, then release it before training.
     if start != "train":
         subprocess.run([sys.executable, "-m", "preprocess.views", start, output], cwd=ROOT, check=True)
@@ -250,6 +272,8 @@ def train_scene(output, start="project", checkpoint=None):
     if checkpoint is not None:
         print(f"Resuming from {checkpoint}", flush=True)
         command.extend(["--start_checkpoint", checkpoint])
+    if prefetch_stack is not None:
+        prefetch_stack.enter_context(_prefetch_artifixer())
     subprocess.run(command, cwd=ROOT, check=True)
     model = output / "model"
     final = checkpoint_path(model, TRAIN_ITERATIONS)
@@ -265,6 +289,8 @@ def main():
     parser.add_argument("--output", type=Path, help="New scene directory, or results parent with --batch "
                         "(default: output/<video directory> per scene)")
     parser.add_argument("--check-input", action="store_true", help="CPU-only decode and timing check; no scene or models")
+    parser.add_argument("--prefetch-artifixer", action="store_true",
+                        help="Download optional 14B repair assets during dual-T4 training (noncommercial R&D only)")
     parser.add_argument("--smoke", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--resume", action="store_true", help="Reuse matching completed stages and resume the latest valid checkpoint")
     parser.add_argument("--frames", type=int, help="Use this many frames from the start (default: all)")
@@ -272,6 +298,8 @@ def main():
     args = parser.parse_args()
     if args.check_input and args.resume:
         parser.error("--check-input and --resume are mutually exclusive")
+    if args.check_input and args.prefetch_artifixer:
+        parser.error("--check-input cannot download ArtiFixer assets")
     if args.smoke or args.views_per_gap is not None:
         parser.error("--smoke and --views-per-gap belonged to retired virtual preprocessing. "
                      "Use python3 -m scripts.pp02_real for a bounded real-camera check.")

@@ -47,6 +47,19 @@ def geometry(model, rgb):
     return poses, k, depth, confidence
 
 
+def trained_output(output):
+    (output / "model").mkdir()
+    (output / "train.yaml").write_text("fixture")
+    (output / "vggt.ply").write_text("fixture")
+    (output / views.CALIBRATION).write_text("{}")
+    (output / views.TRANSFORMS_FILE).write_text('[{"file_path":"images/cam00_0000.png","is_true_image":1}]')
+    run.finish_stage(output, run.PREPARED)
+    digest = (output / run.PREPARED).read_text().strip()
+    final = output / "model/chkpnt30000.pth"
+    final.write_bytes(b"fixture")
+    final.with_suffix(".sha256").write_text(f"{digest} 30000 {run.sha256(final)}\n")
+
+
 class VideoTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -161,6 +174,54 @@ class VideoTests(unittest.TestCase):
             ensure.assert_called_once_with(False)
             prepare.assert_not_called()
 
+    def test_artifixer_prefetch_overlaps_training_and_failure_preserves_completed_scene(self):
+        args = ["run.py", str(self.videos), "--output", str(self.scene), "--prefetch-artifixer"]
+
+        def launch(command, *, cwd, check):
+            if command[1] == "train.py":
+                start.assert_called_once_with([sys.executable, "-S", "download_models.py", "--artifixer", "14b"],
+                                              cwd=run.ROOT)
+                download.wait.assert_not_called()
+                trained_output(command[-1].parent)
+            else:
+                self.assertEqual(command[2], "preprocess.views")
+                start.assert_not_called()
+
+        with (patch.object(sys, "argv", args), patch.object(run, "ensure_python"),
+              patch.object(run, "prepare_runtime") as prepare, patch.object(run.subprocess, "run", launch),
+              patch.object(run.subprocess, "Popen") as start, patch.dict(os.environ, SPARSECAM4D_GPU_PROFILE="single")):
+            download = start.return_value.__enter__.return_value
+            download.wait.return_value = download.poll.return_value = 1
+            with self.assertRaisesRegex(SystemExit, "dual-t4"):
+                run.main()
+            os.environ["SPARSECAM4D_GPU_PROFILE"] = "dual-t4"
+            with (patch.object(sys, "argv", [*args, "--check-input"]), patch.object(sys, "stderr"),
+                  self.assertRaises(SystemExit)):
+                run.main()
+            prepare.assert_not_called()
+            start.assert_not_called()
+            with self.assertRaisesRegex(SystemExit, "prefetch failed"):
+                run.main()
+            download.wait.assert_called_once()
+            download.terminate.assert_not_called()
+            self.assertEqual(run.resume_scene(self.scene, {})[0], "done")
+            args.append("--resume")
+            run.main()
+            start.assert_called_once()
+            prepare.assert_called_once_with(training_only=False)
+
+    def test_interrupted_training_stops_the_optional_downloader(self):
+        args = ["run.py", str(self.videos), "--output", str(self.scene), "--prefetch-artifixer"]
+        with (patch.object(sys, "argv", args), patch.object(run, "ensure_python"), patch.object(run, "prepare_runtime"),
+              patch.dict(os.environ, SPARSECAM4D_GPU_PROFILE="dual-t4"), patch.object(run.subprocess, "Popen") as start,
+              patch.object(run.subprocess, "run", side_effect=[None, KeyboardInterrupt])):
+            download = start.return_value.__enter__.return_value
+            download.poll.return_value = None
+            with self.assertRaises(KeyboardInterrupt):
+                run.main()
+            download.terminate.assert_called_once()
+            download.wait.assert_not_called()
+
     def test_five_independent_scenes_share_one_runtime(self):
         root = self.videos.parent.resolve() / "4DGS"
         root.mkdir()
@@ -177,21 +238,13 @@ class VideoTests(unittest.TestCase):
             if cmd[1] == "train.py":
                 output = cmd[-1].parent
                 stages.append((output, "train"))
-                (output / "model").mkdir()
-                (output / "train.yaml").write_text("fixture")
-                (output / "vggt.ply").write_text("fixture")
-                (output / views.CALIBRATION).write_text("{}")
-                (output / "sfm_transforms_extend.json").write_text('[{"file_path":"images/cam00_0000.png","is_true_image":1}]')
-                run.finish_stage(output, run.PREPARED)
-                digest = (output / run.PREPARED).read_text().strip()
-                final = output / "model/chkpnt30000.pth"
-                final.write_bytes(b"fixture")
-                final.with_suffix(".sha256").write_text(f"{digest} 30000 {run.sha256(final)}\n")
+                trained_output(output)
             else:
                 stages.append((cmd[-1], cmd[3]))
 
         args = ["run.py", str(root), "--batch", "--output", str(self.scene)]
         with (patch.object(sys, "argv", args), patch.object(run, "ensure_python"),
+              patch.object(run.subprocess, "Popen", side_effect=AssertionError("unexpected prefetch")),
               patch.object(run, "prepare_runtime") as prepare, patch.object(run.subprocess, "run", launch)):
             with (patch.object(run, "train_scene", side_effect=KeyboardInterrupt), self.assertRaises(KeyboardInterrupt)):
                 run.main()

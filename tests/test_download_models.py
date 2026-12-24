@@ -1,6 +1,7 @@
 """Exercise the standalone Python download path without a GPU or large files."""
 import hashlib
 import io
+import json
 import os
 from pathlib import Path
 import shutil
@@ -46,18 +47,21 @@ class DownloadTests(unittest.TestCase):
             self.assertEqual(result.stdout, core.stdout)
             self.assertIn(str(cache / models.VGGT_REPO / models.VGGT_REVISION / "model.pt"), core.stdout)
             self.assertEqual(len(core.stdout.splitlines()), 2)
-            repair = subprocess.run([sys.executable, "-S", script, "--artifixer", "1.3b", "--list"], cwd=self.root,
+            repair = subprocess.run([sys.executable, "-S", script, "--artifixer", "--list"], cwd=self.root,
                                     env=env, capture_output=True, text=True, check=True)
-            self.assertIn("artifixer-1.3b.pt", repair.stdout)
-            self.assertIn(models.WAN21_REPO, repair.stdout)
+            explicit = subprocess.run([sys.executable, "-S", script, "--artifixer", "14b", "--list"], cwd=self.root,
+                                      env=env, capture_output=True, text=True, check=True)
+            self.assertEqual(repair.stdout, explicit.stdout)
+            self.assertIn("artifixer-14b.pt", repair.stdout)
+            self.assertIn(f"{models.WAN21_14B_REPO}/{models.WAN21_14B_REVISION}/transformer/config.json", repair.stdout)
+            self.assertNotIn("1.3b", repair.stdout.lower())
+            self.assertNotIn("transformer/diffusion_pytorch_model", repair.stdout)
             self.assertNotIn(models.VGGT_REPO, repair.stdout)
-            large = subprocess.run([sys.executable, "-S", script, "--artifixer", "--list"], cwd=self.root,
-                                   env=env, capture_output=True, text=True, check=True)
-            self.assertIn("artifixer-14b.pt", large.stdout)
-            self.assertIn(f"{models.WAN21_14B_REPO}/{models.WAN21_14B_REVISION}/transformer/config.json", large.stdout)
-            self.assertNotIn("artifixer-1.3b.pt", large.stdout)
-            self.assertNotIn("transformer/diffusion_pytorch_model", large.stdout)
-            self.assertNotIn("artifixer-14b.pt", repair.stdout)
+            legacy = subprocess.run([sys.executable, "-S", script, "--artifixer", "1.3b", "--list"], cwd=self.root,
+                                    env=env, capture_output=True, text=True)
+            self.assertEqual(legacy.returncode, 2)
+            self.assertIn("14b", legacy.stderr)
+            self.assertFalse(legacy.stdout)
             self.assertNotIn("ArtiFixer", result.stdout + core.stdout)
             calibration = subprocess.run([sys.executable, "-S", script, "--moge", "--list"], cwd=self.root,
                                          env=env, capture_output=True, text=True, check=True)
@@ -65,9 +69,50 @@ class DownloadTests(unittest.TestCase):
             self.assertIn(models.MOGE_CODE, calibration.stdout)
             self.assertIn(models.UTILS3D_CODE, calibration.stdout)
             self.assertNotIn("ArtiFixer", calibration.stdout)
-            self.assertNotIn(models.MOGE_REPO, result.stdout + repair.stdout + large.stdout)
+            self.assertNotIn(models.MOGE_REPO, result.stdout + repair.stdout)
             self.assertFalse(cache.exists())
             env["SPARSECAM4D_MODEL_DIR"] = str(self.root / "other path")
+
+    def test_private_cache_pins_skip_originals_and_reject_incomplete_or_wrong_inputs(self):
+        cache = self.root / "packed"
+        manifest = cache / "manifest.json"
+        prompts = self.root / "prompts"
+        prompts.mkdir()
+        with patch.dict(os.environ, SPARSECAM4D_NF4_CACHE=str(cache)):
+            self.assertIn(models.ARTIFIXER_14B_CHECKPOINT, models.artifixer_assets())
+            cache.mkdir()
+            with self.assertRaisesRegex(ValueError, "trusted"):
+                models.artifixer_assets()
+            shards = {}
+            for name in ["core", *(f"block-{i:02d}" for i in range(40))]:
+                file = cache / f"{name}.safetensors"
+                file.write_bytes(b"test")
+                shards[file.name] = dict(size=4, sha256=hashlib.sha256(b"test").hexdigest())
+            info = dict(format="artifixer-14b-nf4-v1", identity=models.ARTIFIXER_NF4_IDENTITY, shards=shards)
+            manifest.write_text(json.dumps(info))
+            os.environ["SPARSECAM4D_NF4_SHA256"] = "0" * 64
+            with self.assertRaisesRegex(ValueError, "manifest SHA-256 mismatch"):
+                models.artifixer_assets()
+            os.environ["SPARSECAM4D_NF4_SHA256"] = hashlib.sha256(manifest.read_bytes()).hexdigest()
+            self.assertNotIn(models.ARTIFIXER_14B_CHECKPOINT, models.artifixer_assets())
+            self.assertTrue(set(models.ARTIFIXER_TEXT_ASSETS).issubset(models.artifixer_assets()))
+            os.environ["SPARSECAM4D_PROMPT_CACHE"] = str(prompts)
+            warm = subprocess.run([sys.executable, "-S", models.__file__, "--artifixer", "--list"],
+                                  cwd=self.root, capture_output=True, text=True, check=True)
+            self.assertIn("vae/diffusion_pytorch_model.safetensors", warm.stdout)
+            self.assertIn("text_encoder/config.json", warm.stdout)
+            self.assertNotIn("artifixer-14b.pt", warm.stdout)
+            self.assertNotIn("text_encoder/model", warm.stdout)
+            self.assertNotIn("tokenizer/", warm.stdout)
+            with patch.dict(models.ARTIFIXER_NF4_IDENTITY, checkpoint="1" * 40):
+                with self.assertRaisesRegex(ValueError, "Different ArtiFixer model"):
+                    models.artifixer_assets()
+            file.write_bytes(b"t")
+            with self.assertRaisesRegex(ValueError, "incomplete"):
+                models.artifixer_assets()
+            file.unlink()
+            with self.assertRaisesRegex(ValueError, "Incomplete"):
+                models.artifixer_assets()
 
     def test_interrupted_file_resumes_then_valid_cache_needs_no_network(self):
         with patch.object(models, "urlopen", side_effect=[response(b"abc"), response(b"def", "bytes 3-5/6")]) as get:

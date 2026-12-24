@@ -2,6 +2,9 @@
 from concurrent.futures import ThreadPoolExecutor
 import time
 
+from download_models import ARTIFIXER_NF4_IDENTITY
+from . import artifixer_nf4
+
 
 def checked_value(x, name):
     import torch
@@ -50,25 +53,12 @@ def pack_blocks(nets, devices, checkpoint, keep_fp32):
         for net, device in zip(nets, devices, strict=True):
             with torch.cuda.device(device):
                 layer = net.get_submodule(name)
-                q = bnb.nn.Linear4bit(layer.in_features, layer.out_features, bias=layer.bias is not None,
-                                     device="meta", compute_dtype=torch.float16, quant_type="nf4",
-                                     compress_statistics=False)
-                # Params4bit.to mutates its QuantState in place. Rehydrate a
-                # separate state per device, including the layer's own reference.
-                q.weight = bnb.nn.Params4bit.from_prequantized(
-                    data, state.as_dict(packed=True), device=device, module=q)
-                q.bias = layer.bias
-                if (q.weight.dtype != torch.uint8 or q.weight.device != device
-                        or q.quant_state is not q.weight.quant_state or q.quant_state.absmax.device != device
-                        or q.quant_state.code.device != device or q.quant_state.quant_type != "nf4"
-                        or q.quant_state.blocksize != 64 or q.quant_state.nested
-                        or 2 * q.weight.numel() != layer.weight.numel()):
-                    raise RuntimeError(f"NF4 packing failed at {name} on {device}")
-                net.set_submodule(name, q.eval())
+                q = artifixer_nf4.bind_projection(name, layer, device, data, state.as_dict(packed=True))
+                net.set_submodule(name, q)
     return len(projections)
 
 
-def load_14b(folder, checkpoint, devices):
+def load_14b(folder, checkpoint, devices, *, cache=None, manifest_sha256=None):
     import torch
     from accelerate import init_empty_weights
     from diffusers import AutoencoderKLWan, WanTransformer3DModel
@@ -94,9 +84,19 @@ def load_14b(folder, checkpoint, devices):
                     gradient_checkpointing=False, checkpoint_every_n_blocks=1, expand_timesteps=False,
                     attention_backend="native", flow_shift=5., recompute_neighbor_kv=True)
             pipes.append(pipe.eval().requires_grad_(False))
-    count = pack_blocks([p.transformer for p in pipes], devices, checkpoint, set(core._keep_in_fp32_modules))
-    if count != 560:
+    nets = [p.transformer for p in pipes]
+    keep_fp32 = set(core._keep_in_fp32_modules)
+    if manifest_sha256 is not None:
+        count = artifixer_nf4.load_packed(cache, nets, devices, keep_fp32, ARTIFIXER_NF4_IDENTITY, manifest_sha256)
+        print(f"Restored private NF4 replicas from {cache}", flush=True)
+    else:
+        count = pack_blocks(nets, devices, checkpoint, keep_fp32)
+    if count != artifixer_nf4.PROJECTIONS:
         raise RuntimeError(f"Unexpected number of quantized ArtiFixer projections: {count}")
+    if cache is not None and manifest_sha256 is None:
+        digest = artifixer_nf4.save_packed(cache, nets[0], ARTIFIXER_NF4_IDENTITY)
+        print(f"Saved private NF4 cache at {cache}; keep this digest separately: "
+              f"SPARSECAM4D_NF4_SHA256={digest}", flush=True)
     torch.cuda.empty_cache()
     return pipes
 
