@@ -164,7 +164,10 @@ def prepare_runtime(training_only=False, *, artifixer=False):
     lock = ROOT / "preprocess/video.lock"
     install = [UV, "pip", "install", "--python", sys.executable]
     if artifixer:
+        from .artifixer_nf4 import BNB_VERSION
+
         command(*install, "-r", lock)
+        command(*install, "--no-deps", f"bitsandbytes=={BNB_VERSION}")
     else:
         command(*install, "-r", lock.with_name("video-core.in"), "-c", lock)
     dual = gpu_profile() == "dual-t4"

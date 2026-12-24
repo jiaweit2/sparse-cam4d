@@ -1,8 +1,9 @@
 # SparseCam4D preprocessing
 
 Use the [video launcher](../README.md#train-from-videos) from the repository
-root. It trains on **synchronized real cameras only**. There is no pseudo-video
-generation, separate depth estimator or color correction of the recordings.
+root. A new `dual-t4` scene uses **ArtiFixer before the only 4DGS training
+run**. Review the [noncommercial model terms](../README.md#artifixer-feedback)
+before starting. No 4DGS checkpoint is needed for generation.
 
 ```bash
 python3 run.py ~/recordings --check-input
@@ -10,8 +11,9 @@ SPARSECAM4D_GPU_PROFILE=dual-t4 python3 run.py ~/recordings --output ~/scene
 ```
 
 Use a new scene directory, not the recordings directory. Omit the GPU profile
-on a supported single GPU. The second command runs the full training schedule;
-`--frames` limits the input prefix, not the number of optimizer steps.
+on a supported single GPU, or set `SPARSECAM4D_VIRTUAL_SUPERVISION=real`
+on dual T4s for real-only training. `--frames` limits the input prefix, not
+the number of optimizer steps.
 
 ## From recordings to training
 
@@ -22,33 +24,74 @@ on a supported single GPU. The second command runs the full training schedule;
    on T4. [calibration.py](calibration.py) checks the rig against independent
    static tracks; see `calibration.json` for the selected cameras, decisions
    and errors. Only the separate projection diagnostic requests a photometric fit.
-3. Independent camera unprojections can run on both T4s. The ordered cloud is
-   sampled once, with up to 120,000 points. `vggt.ply` and
-   `preprocess/time_0000/sfm_transforms.json` describe the initialization.
-   `projected.sha256` is the recovery boundary for this geometry, not a set of
-   virtual training images.
-4. The **same preparation process** extends the fixed rig in camera-major
-   order, with time `frame_index / frame_count`, then writes
-   `sfm_transforms_extend.json`, `train.yaml` and `prepared.sha256`. The
-   trainer starts after this process exits. On two T4s the two real renders
-   contribute to one optimizer, not two independent scenes.
+3. Up to 120,000 points from the real cameras initialize `vggt.ply`.
+   `preprocess/time_0000/sfm_transforms.json` contains only the real rig.
+   Real-only runs write `projected.sha256` here and skip to step 6.
+4. [novel_views.py](novel_views.py) aligns each synchronized VGGT prediction
+   to that rig using adjacent baselines. It rejects isolated depth spikes
+   in stable regions and stores cropped RGB, camera Z and trusted masks in
+   `preprocess/depth-TTTT.npz`. After releasing VGGT, it compares middle-frame
+   Z with MoGe-2 on the same crop, or uses `--baseline-m` for cameras 0 and 1.
+   `preprocess/controls.json` records the calibrated path, scale evidence
+   and distances for all adjacent pairs. Only ArtiFixer conditioning uses
+   meters. `projected.sha256` covers these files and the real inputs.
+5. A separate process runs one pair of **Wan2.1 14B NF4** replicas across
+   the batch. Each job uses both endpoint photos from one instant and
+   25 poses with projected RGB, opacity and camera controls. An optional
+   `--caption` replaces the neutral description. The midpoint prediction
+   at pose index 12 becomes `generated/camNN_TTTT.png`; alpha is binary
+   support, **not** transparency. The matching `.npy` stores real-derived
+   camera Z in scene units, zero outside support. `generated/support.json`
+   lists accepted pixels per camera and frame. `generated.sha256` binds
+   these outputs and per-target receipts to the projection inputs.
+6. [views.py](views.py) writes `sfm_transforms_extend.json`, `train.yaml`
+   and `prepared.sha256`. Each camera keeps one ID across time; generated
+   IDs start after the last real camera. All records use the same
+   `frame_index / frame_count` clock. The original photos stay intact.
+   The launcher starts [train.py](../train.py) only after preprocessing
+   and diffusion have exited.
+
+### What counts as a training target
+
+A single visible source can condition ArtiFixer but cannot supervise 4DGS.
+At the midpoint, two depth-tested bilinear footprints must agree on the
+visible surface (2% depth tolerance) and color (24 levels per channel).
+The prediction must agree with their mean at that pixel and over the
+supported part of a 5×5 patch. Reject endpoint copies and predictions
+matching less than half of the **corroborated pixels**, not half the image.
+Empty masks are not sampled. A completely unsupported gap stops the run
+instead of silently falling back to real-only training. Sparse agreement
+does not establish accuracy on the moving subject or unseen surfaces.
+
+Each mixed epoch pairs every real photo on GPU 0 with one same-time view
+on GPU 1. All supported midpoints occur once, even for one-pixel masks;
+other partners are real. Real photos retain RGB/SSIM and density control.
+The [masked objective](../utils/loss_utils.py) uses generated RGB (0.10)
+and opacity-weighted relative Z error (0.02), with a normalization floor
+of 1% of the image area. Only position and base color receive these gradients.
+Poses are fixed. Both cards feed one optimizer on GPU 0. Check the
+`ArtiFixer peer contributions` log and `sparsecam4d.artifixer` checkpoint
+state for virtual steps, nonzero color and position gradients and nonzero
+depth losses. Missing color or position contributions block publication.
 
 Only [VGGT](submodules/VGGT) is required as a preprocessing submodule.
 [runtime.py](runtime.py) installs [the core dependencies](video-core.in)
 constrained by [video.lock](video.lock); `python3 download_models.py` can
-prefetch VGGT. `run.py --prefetch-artifixer` optionally overlaps the
-standalone repair downloader with full dual-T4 training, never inference.
-The optional repair runtime adds [video.in](video.in) and
-the 14B loader uses `bitsandbytes==0.47.0`. LPIPS, AlexNet and the
-TorchMetrics benchmark metrics are not needed for reconstruction, repair
-or native sweep export.
+prefetch VGGT. Generation and optional repair use [video.in](video.in)
+and `bitsandbytes==0.47.0`. Mixed runs fetch missing assets automatically;
+see [private NF4 and prompt reuse](../README.md#reuse-wan-across-clips-and-sessions).
+`--prefetch-artifixer` is only useful for later repair of real-only runs.
+LPIPS, AlexNet and the TorchMetrics benchmark metrics are not needed for
+reconstruction, repair or native sweep export.
 
 Repeat the training command with `--resume` to verify the saved input,
-geometry, prepared data and checkpoints. A valid `projected.sha256` permits
-finishing transforms and configuration without VGGT. Virtual, unmarked,
-smoke and evaluation captures are **not** converted to real runs. Use the
-original checkout for retired workflows. Keep existing checkpoints, model
-caches and [third-party notices](NOTICE).
+geometry, generated targets, prepared data and checkpoints. A verified
+projection skips VGGT and scale estimation. Interrupted inference skips
+checksummed midpoint RGB/depth pairs; a verified generated stage skips Wan.
+Prepared scenes go straight to training. Existing verified real scenes
+keep their original mode and receipts. Use a fresh output to change modes,
+caption or baseline. Use the original checkout for retired workflows.
+Keep existing checkpoints, model caches and [third-party notices](NOTICE).
 
 ## Optional post-training repair
 

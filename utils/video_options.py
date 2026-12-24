@@ -1,4 +1,5 @@
 """Video-only controls, also validated by the launcher before GPU setup."""
+import math
 import os
 from pathlib import Path
 
@@ -14,7 +15,11 @@ ENHANCED = "wan-enhanced"
 WAN_REFINEMENTS = {"wan": WAN_REFINEMENT, ENHANCED: "spatiotemporal-v1"}
 VIDEO_POLICY = "matched-v2"
 DIRECT = "direct"
-SUPERVISION_MODES = ("real", "consensus", DIRECT, *WAN_REFINEMENTS)
+ARTIFIXER = "artifixer"
+ARTIFIXER_SIZE = (512, 288)
+ARTIFIXER_VIEWS = 25
+DEFAULT_CAPTION = "The same subjects and surroundings as in the reference photographs, seen from another camera."
+SUPERVISION_MODES = ("real", ARTIFIXER, "consensus", DIRECT, *WAN_REFINEMENTS)
 
 
 def gpu_profile():
@@ -34,20 +39,72 @@ def direct_path(image):
     return image.parent.parent / "guidance" / image.with_suffix(".npz").name
 
 
+def generated_path(camera_id, frame):
+    return f"generated/cam{camera_id:02d}_{frame:04d}.png"
+
+
 def real_options(capture=None):
-    """Production is real-only. A missing saved mode used to mean Wan, never real."""
+    """A missing saved mode used to mean Wan, never real."""
     if capture is not None:
         if (capture.get("virtual_supervision") != "real" or capture.get("views_per_gap") != 0
-                or "wan_refinement" in capture):
+                or "wan_refinement" in capture or ARTIFIXER in capture):
             raise ValueError("Cannot resume a virtual or unmarked capture as real. Use its original checkout "
                              "or start in a fresh --output directory without --resume.")
         if LEGACY_PINS.keys() & capture.keys() and not LEGACY_PINS.items() <= capture.items():
             raise ValueError("Changed or incomplete pinned Wan metadata in an older real capture")
     options = geometry_options(capture)
     if options["virtual_supervision"] != "real":
-        raise ValueError("Production accepts only SPARSECAM4D_VIRTUAL_SUPERVISION=real. "
-                         "Use scripts.artifixer after real-camera training for repair.")
+        raise ValueError("Use SPARSECAM4D_VIRTUAL_SUPERVISION=real for a real-only run, "
+                         "or artifixer for a new dual-T4 scene. Legacy virtual modes are retired.")
     return options
+
+
+def production_options(capture=None, *, caption=None, baseline_m=None):
+    """Choose a default only for a new capture. Never migrate a saved scene in place."""
+    if capture is None:
+        mode = os.getenv("SPARSECAM4D_VIRTUAL_SUPERVISION", ARTIFIXER if gpu_profile() == "dual-t4" else "real")
+    else:
+        mode = capture.get("virtual_supervision")
+    if mode != ARTIFIXER:
+        options = real_options(capture)
+        if caption is not None or baseline_m is not None:
+            raise ValueError("--caption and --baseline-m require ArtiFixer on dual-t4")
+        return dict(options, views_per_gap=0)
+
+    from download_models import (ARTIFIXER_14B_ASSETS, ARTIFIXER_MODEL, ARTIFIXER_NF4_IDENTITY,
+                                 MOGE_ASSETS, MOGE_REVISION, WAN21_14B_REPO)
+    from preprocess.artifixer_nf4 import BNB_VERSION
+
+    options = geometry_options(capture)
+    if gpu_profile() != "dual-t4":
+        raise ValueError("ArtiFixer view generation requires SPARSECAM4D_GPU_PROFILE=dual-t4")
+    if capture is not None:
+        saved = capture.get(ARTIFIXER)
+        if (not isinstance(saved, dict) or capture.get("views_per_gap") != 1
+                or LEGACY_PINS.keys() & capture.keys() or "wan_refinement" in capture):
+            raise ValueError("Invalid ArtiFixer capture; use a fresh --output")
+        if caption is None:
+            caption = saved.get("caption")
+        if baseline_m is None:
+            baseline_m = saved.get("baseline_m")
+    elif caption is None:
+        caption = DEFAULT_CAPTION
+    if not isinstance(caption, str) or not caption.strip():
+        raise ValueError("Provide a nonempty --caption for ArtiFixer")
+    if baseline_m is not None and (type(baseline_m) not in (float, int) or not math.isfinite(baseline_m)
+                                   or baseline_m <= 0):
+        raise ValueError("--baseline-m must be finite and positive (cameras 0 and 1)")
+    request = dict(format="artifixer-midpoint-v1", caption=caption, baseline_m=baseline_m,
+                   model=ARTIFIXER_MODEL, wan21_repo=WAN21_14B_REPO, **ARTIFIXER_NF4_IDENTITY,
+                   quantization=dict(type="nf4", blocksize=64, double_quant=False, bitsandbytes=BNB_VERSION),
+                   assets_sha256=[a.sha256 for a in ARTIFIXER_14B_ASSETS],
+                   size=list(ARTIFIXER_SIZE), poses=ARTIFIXER_VIEWS, seed=42)
+    if baseline_m is None:
+        request["scale"] = dict(method="moge2-vggt-z-v1", revision=MOGE_REVISION,
+                                assets_sha256=[a.sha256 for a in MOGE_ASSETS])
+    if capture is not None and saved != request:
+        raise ValueError("Changed ArtiFixer caption, baseline or model settings; use a fresh --output")
+    return dict(options, virtual_supervision=ARTIFIXER, views_per_gap=1, artifixer=request)
 
 
 def geometry_options(capture=None):

@@ -64,6 +64,7 @@ class ModelParams(ParamGroup):
         self.video_recovery = False
         self.consensus_views = False
         self.matched_video = False
+        self.artifixer_views = False
         self.wan_appearance = False
         self.wan_enhanced = False
 

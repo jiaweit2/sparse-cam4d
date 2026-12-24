@@ -43,7 +43,7 @@ ALEXNET = Asset(TORCH_HOME / "hub/checkpoints/alexnet-owt-7be5be79.pth",
                 "7be5be791159472b1fbf3c69796f7cb30dca7ad8466c2df70058c37116cdee02")
 
 
-# Separate, opt-in post-training research assets.
+# Shared by dual-T4 training view generation and opt-in post-training repair.
 ARTIFIXER_MODEL = "14b"
 ARTIFIXER_CODE = "753543c2b39090c54517b8ed59f7f7c72fffbd6d"
 ARTIFIXER_REVISION = "4d82a1472e8cae0e7b40a96c7fdda6c35cc2f5fc"

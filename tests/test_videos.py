@@ -18,15 +18,15 @@ import torch
 
 import run
 from preprocess import runtime, views
-from utils.video_options import LEGACY_PINS
+from utils.video_options import LEGACY_PINS, real_options
 
 
-def record(path, camera, length=3, rate=6, size=(72, 128)):
+def record(path, camera, length=3, rate=6, size=(72, 128), color_step=80):
     with av.open(str(path), "w") as container:
         stream = container.add_stream("mpeg4", rate=rate)
         stream.width, stream.height = size
         for t in range(length):
-            image = Image.new("RGB", size, (camera * 80, t * 80, 25))
+            image = Image.new("RGB", size, (camera * color_step, t * 80, 25))
             if size == (1280, 720):
                 # Single-pixel texture at the bottom detects a crop or a lower-resolution round trip.
                 for x in range(0, 1280, 2):
@@ -45,6 +45,43 @@ def geometry(model, rgb):
     confidence = np.ones_like(depth)
     confidence[:, :h // 8] = 0
     return poses, k, depth, confidence
+
+
+def offline_artifixer(case):
+    """Keep the native camera path and real reprojections; replace only model inference and CUDA setup."""
+    from preprocess import artifixer, feedback, novel_views
+    from utils import video_options
+
+    case.enterContext(patch.dict(os.environ, SPARSECAM4D_GPU_PROFILE="dual-t4", SPARSECAM4D_PROJECTION="cpu"))
+    os.environ.pop("SPARSECAM4D_VIRTUAL_SUPERVISION", None)
+    for module in (runtime, run):
+        case.enterContext(patch.object(module, "CAPTURE_SIZE", (96, 64)))
+    case.enterContext(patch.object(feedback, "SIZE", (64, 32)))
+    case.enterContext(patch.object(video_options, "ARTIFIXER_SIZE", feedback.SIZE))
+    case.enterContext(patch.object(run, "ensure_python"))
+    case.enterContext(patch.object(run, "prepare_runtime"))
+    case.enterContext(patch.object(novel_views, "devices", return_value=(torch.device("cpu"),)))
+    case.enterContext(patch.object(novel_views, "download_assets"))
+    case.enterContext(patch.object(views, "load_vggt"))
+    case.enterContext(patch.object(views, "predict_geometry", side_effect=geometry))
+    factory = case.enterContext(patch.object(artifixer, "ArtiFixer"))
+
+    def generate(jobs):
+        results = []
+        for rgb, opacity, refs, seed in jobs:
+            case.assertEqual(rgb.shape, (25, 32, 64, 3))
+            case.assertEqual(opacity.shape, rgb.shape[:3])
+            case.assertEqual(opacity.dtype, np.float32)
+            np.testing.assert_array_equal(rgb[[0, -1]], refs)
+            case.assertTrue(opacity[12].any())
+            result = np.full_like(rgb, 255)
+            result[12] = np.minimum(rgb[12].astype(int) + 6, 255)
+            result[12, :, :8] = 255
+            results.append(result)
+        return results
+
+    factory.return_value.batch.side_effect = generate
+    return factory
 
 
 def trained_output(output):
@@ -108,8 +145,9 @@ class VideoTests(unittest.TestCase):
         args = ["run.py", str(self.videos), "--output", str(self.scene)]
         with (patch.object(run, "ensure_python"), patch.object(run, "prepare_runtime") as prepare,
               patch.object(run, "train_scene"), patch.object(sys, "argv", args),
-              patch.dict(os.environ, SPARSECAM4D_GPU_PROFILE="dual-t4")):
+              patch.dict(os.environ, SPARSECAM4D_GPU_PROFILE="dual-t4", SPARSECAM4D_VIRTUAL_SUPERVISION="real")):
             run.main()
+            os.environ.pop("SPARSECAM4D_VIRTUAL_SUPERVISION")
             self.assertEqual(run.resume_scene(self.scene, {}), ("project", None))
             args.append("--resume")
             os.environ["SPARSECAM4D_GPU_PROFILE"] = "single"
@@ -189,7 +227,8 @@ class VideoTests(unittest.TestCase):
 
         with (patch.object(sys, "argv", args), patch.object(run, "ensure_python"),
               patch.object(run, "prepare_runtime") as prepare, patch.object(run.subprocess, "run", launch),
-              patch.object(run.subprocess, "Popen") as start, patch.dict(os.environ, SPARSECAM4D_GPU_PROFILE="single")):
+              patch.object(run.subprocess, "Popen") as start,
+              patch.dict(os.environ, SPARSECAM4D_GPU_PROFILE="single", SPARSECAM4D_VIRTUAL_SUPERVISION="real")):
             download = start.return_value.__enter__.return_value
             download.wait.return_value = download.poll.return_value = 1
             with self.assertRaisesRegex(SystemExit, "dual-t4"):
@@ -213,7 +252,8 @@ class VideoTests(unittest.TestCase):
     def test_interrupted_training_stops_the_optional_downloader(self):
         args = ["run.py", str(self.videos), "--output", str(self.scene), "--prefetch-artifixer"]
         with (patch.object(sys, "argv", args), patch.object(run, "ensure_python"), patch.object(run, "prepare_runtime"),
-              patch.dict(os.environ, SPARSECAM4D_GPU_PROFILE="dual-t4"), patch.object(run.subprocess, "Popen") as start,
+              patch.dict(os.environ, SPARSECAM4D_GPU_PROFILE="dual-t4", SPARSECAM4D_VIRTUAL_SUPERVISION="real"),
+              patch.object(run.subprocess, "Popen") as start,
               patch.object(run.subprocess, "run", side_effect=[None, KeyboardInterrupt])):
             download = start.return_value.__enter__.return_value
             download.poll.return_value = None
@@ -334,7 +374,7 @@ class VideoTests(unittest.TestCase):
             args.append("--resume")
             run.main()
             train.assert_called_with(self.scene, "project", None)
-            self.assertEqual(run.real_options(json.loads(original)),
+            self.assertEqual(real_options(json.loads(original)),
                              {"virtual_supervision": "real", "projection": "cpu", "vggt_edge": 672,
                               "trajectory": "linear"})
             prepare.reset_mock()
@@ -444,6 +484,113 @@ class VideoTests(unittest.TestCase):
         launch.assert_called_once_with([sys.executable, "train.py", "--config", self.scene / "train.yaml",
                                         "--start_checkpoint", checkpoint], cwd=run.ROOT, check=True)
 
+    def test_dual_prefit_auto_scale_partial_generation_and_stage_recovery(self):
+        from preprocess import metric_scale, novel_views
+        from utils import checkpoints
+
+        factory = offline_artifixer(self)
+        for i, file in enumerate(sorted(self.videos.iterdir())):
+            record(file, i, size=(96, 64), color_step=6)
+        args = ["run.py", str(self.videos), "--output", str(self.scene), "--caption", "A test scene."]
+        with (patch.object(sys, "argv", args), patch.object(run.subprocess, "run") as process,
+              patch.object(run, "train_scene")):
+            run.main()
+        self.assertEqual([call.args[0][3] for call in process.call_args_list], ["project", "generate"])
+        run.prepare_runtime.assert_called_once_with(training_only=False, artifixer=True)
+        manifest = json.loads((self.scene / "capture.json").read_text())
+        self.assertEqual(manifest["virtual_supervision"], "artifixer")
+        self.assertEqual(manifest["artifixer"]["quantization"]["type"], "nf4")
+        self.assertEqual(run.resume_scene(self.scene, {}), ("project", None))
+
+        def metric(cameras, photos, workers):
+            self.assertEqual(len(list(cameras)), 3)
+            with np.load(checkpoints.rig_depth(self.scene, 1)) as rig:
+                np.testing.assert_array_equal(np.stack(list(photos)), rig["rgb"])
+                return [(z * 2, np.ones_like(z, dtype=bool)) for z in rig["depth"]]
+
+        with patch.object(metric_scale, "predict", side_effect=metric):
+            novel_views.project([self.scene])
+        self.assertEqual(views.predict_geometry.call_count, 3)
+        self.assertEqual(run.resume_scene(self.scene, {}), ("generate", None))
+        controls = json.loads((self.scene / checkpoints.CONTROLS).read_text())
+        np.testing.assert_allclose(controls["baselines_m"], [.2, .2])
+        with self.assertRaisesRegex(ValueError, "caption"):
+            run.resume_scene(self.scene, {}, caption="A different scene.")
+        with self.assertRaisesRegex(ValueError, "baseline"):
+            run.resume_scene(self.scene, {}, baseline_m=.2)
+
+        batch = factory.return_value.batch
+        generate = batch.side_effect
+
+        def interrupt(jobs):
+            if batch.call_count == 2:
+                raise KeyboardInterrupt
+            return generate(jobs)
+
+        batch.side_effect = interrupt
+        with self.assertRaises(KeyboardInterrupt):
+            novel_views.generate([self.scene])
+        self.assertFalse((self.scene / checkpoints.GENERATED).exists())
+        first = self.scene / "generated/cam03_0000.png"
+        original = first.read_bytes()
+        first.write_bytes(b"damaged")
+        with self.assertRaisesRegex(ValueError, "mismatched ArtiFixer"):
+            novel_views.generate([self.scene])
+        first.write_bytes(original)
+        batch.reset_mock()
+        batch.side_effect = generate
+        novel_views.generate([self.scene])
+        self.assertEqual([[job[-1] for job in call.args[0]] for call in batch.call_args_list],
+                         [[44], [42, 43], [44]])
+        self.assertEqual(run.resume_scene(self.scene, {}), ("finish", None))
+        with patch.object(sys, "argv", ["views", "finish", str(self.scene)]):
+            views.main()
+        self.assertEqual(run.resume_scene(self.scene, {}), ("train", None))
+        with (patch.object(sys, "argv", [*args, "--resume"]), patch.object(run.subprocess, "run") as worker,
+              patch.object(run, "train_scene") as train):
+            run.main()
+            worker.assert_not_called()
+            train.assert_called_once_with(self.scene, "train", None)
+        first.with_suffix(".npy").write_bytes(b"damaged")
+        with self.assertRaisesRegex(ValueError, "corrupt scene"):
+            run.resume_scene(self.scene, {})
+
+    def test_mixed_batch_reuses_one_model_and_does_not_train_or_regenerate_a_rejected_gap(self):
+        from preprocess import novel_views
+
+        factory = offline_artifixer(self)
+        root = self.videos.parent / "batch"
+        for take in ("a", "b"):
+            (root / take).mkdir(parents=True)
+            for i in range(3):
+                record(root / take / f"{i}.mp4", i, length=2, size=(96, 64), color_step=6)
+        batch = factory.return_value.batch
+        predict = batch.side_effect
+
+        def reject_last_gap(jobs):
+            if batch.call_count == 4:
+                return [np.broadcast_to(refs[0], rgb.shape) for rgb, _, refs, _ in jobs]
+            return predict(jobs)
+
+        def launch(command, *, cwd, check):
+            with patch.object(sys, "argv", list(map(str, command[2:]))):
+                novel_views.main()
+
+        batch.side_effect = reject_last_gap
+        args = ["run.py", str(root), "--batch", "--output", str(self.scene), "--baseline-m", ".4"]
+        with (patch.object(sys, "argv", args), patch.object(run, "train_scene") as train,
+              patch.object(run, "subprocess", SimpleNamespace(run=launch, CalledProcessError=subprocess.CalledProcessError))):
+            for attempt in range(2):
+                with self.assertRaisesRegex(SystemExit, "gap 1-2.*Refusing real-only"):
+                    run.main()
+                train.assert_not_called()
+                self.assertEqual(run.resume_scene(self.scene / "a", {})[0], "finish")
+                self.assertEqual(run.resume_scene(self.scene / "b", {})[0], "generate")
+                factory.assert_called_once()
+                self.assertEqual(batch.call_count, 4)
+                if not attempt:
+                    args.append("--resume")
+
     def test_interpolate_camera_centers_not_w2c_translation(self):
         poses = np.tile(np.eye(4), (4, 1, 1))
         poses[:, :3, :3] = Rotation.from_euler("y", [0, 60, 70, 80], degrees=True).as_matrix()
@@ -462,6 +609,29 @@ class VideoTests(unittest.TestCase):
 
 
 class ProjectionTests(unittest.TestCase):
+    def test_midpoint_rejects_wrong_views_and_endpoint_copies_but_keeps_sparse_agreement(self):
+        from preprocess import novel_views
+
+        measured = np.full((32, 64, 4), 100, np.uint8)
+        measured[..., 3] = 255
+        depth = np.full((32, 64), 2., np.float32)
+        photos = np.full((2, 32, 64, 3), 102, np.uint8)
+        photos[0, :, :12] = 0
+        photos[1, :, :12] = 255
+        unrelated = np.full_like(photos[0], 240)
+        unrelated[8:16, 8:16] = 100
+        for prediction in (unrelated, *photos):
+            target, z = novel_views.admit(prediction, measured, depth, photos)
+            self.assertFalse(target[..., 3].any() or z.any())
+        measured[..., 3] = 0
+        measured[10, 10, 3] = 255
+        target, z = novel_views.admit(unrelated, measured, depth, photos)
+        self.assertEqual(np.count_nonzero(target[..., 3]), 1)
+        self.assertEqual(z.sum(), 2.)
+        with self.assertRaisesRegex(ValueError, "gap 1-2"):
+            novel_views._check_support([dict(id=3, left=0, pixels=[1, 0]), dict(id=4, left=1, pixels=[0, 0])],
+                                       dict(videos=["a", "b", "c"], frames=2))
+
     @patch.dict(os.environ, SPARSECAM4D_GPU_PROFILE="dual-t4")
     def test_t4_preflight_checks_each_card_and_preserves_single_gpu_guard(self):
         card = SimpleNamespace(name="Tesla T4", major=7, minor=5, total_memory=14911 << 20)

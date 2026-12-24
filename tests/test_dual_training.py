@@ -9,6 +9,7 @@ import unittest
 from unittest.mock import patch
 
 import numpy as np
+from omegaconf import OmegaConf
 from PIL import Image
 import torch
 from torch.utils.cpp_extension import CUDA_HOME
@@ -48,6 +49,138 @@ class PairedTrainingTests(unittest.TestCase):
         torch.random.default_generator.manual_seed(42)
         self.train.training(self.args, self.args, self.args, [], [], checkpoint, True, -1, 4, [0, 1],
                             3, 1, True, False, 2, [], [0, self.args.Ntime - 1], [0], self.args)
+
+    def test_dual_launcher_generates_before_one_mixed_fit_and_resumes_the_actual_updates(self):
+        import run
+        from preprocess import metric_scale, novel_views, views
+        from tests.test_videos import offline_artifixer, record
+
+        videos, scene = self.fixture.root / "videos", self.fixture.root / "mixed"
+        videos.mkdir()
+        for i in range(4):
+            record(videos / f"{i}.mp4", i, size=(96, 64), color_step=6)
+        factory = offline_artifixer(self)
+        self.enterContext(patch.object(metric_scale, "predict", side_effect=AssertionError("measured baseline")))
+        self.enterContext(patch.object(views, "MAX_POINTS", 3))
+        for module in (views, run):
+            self.enterContext(patch.object(module, "TRAIN_ITERATIONS", 13))
+        self.enterContext(patch.object(checkpoints, "MILESTONES", (5, 13)))
+        phases, initial, seen = [], [], [[], []]
+
+        def launch(command, *, cwd, check):
+            if command[1] == "-m":
+                phases.append(command[3])
+                self.assertFalse((scene / "model").exists())
+                with patch.object(sys, "argv", list(map(str, command[2:]))):
+                    {"preprocess.novel_views": novel_views, "preprocess.views": views}[command[2]].main()
+                return
+            self.assertEqual(command[1:3], ["train.py", "--config"])
+            phases.append("train")
+            cfg = OmegaConf.load(command[3])
+            args = self.args
+            args.config = str(command[3])
+            for group in (cfg.ModelParams, cfg.OptimizationParams, cfg.PipelineParams, cfg.ModelHiddenParams):
+                vars(args).update(OmegaConf.to_container(group))
+            checkpoint = command[-1] if "--start_checkpoint" in command else None
+            self.train.training(args, args, args, cfg.test_iterations, [], checkpoint, True, -1, cfg.gaussian_dim,
+                                cfg.time_duration, cfg.num_pts, 1, cfg.rot_4d, False, cfg.batch_size, [],
+                                cfg.target_ts_train, cfg.target_ts_test, args)
+
+        def rasterizer(raster_settings):
+            # Disjoint points make it possible to attribute Adam updates to each source.
+            # Point 1 can receive a position gradient *only* through the native depth loss.
+            def rasterize(means3D, means2D, shs, ts, opacities, **kwargs):
+                i = 0 if raster_settings.rgb_only else 1
+                h, w = raster_settings.image_height, raster_settings.image_width
+                color = .7 + .02 * (shs[i, 0] + shs[i, 1] + ts[i] + opacities[i])
+                if not i:
+                    color = color + means3D[i, 0] + means2D[i, 0]
+                alpha = opacities[i].expand(1, h, w)
+                depth = (means3D[i, 2] + 2) * alpha
+                return color[:, None, None].expand(3, h, w), torch.ones(len(ts)), depth, alpha, None, None
+            return rasterize
+
+        def render(view, camera, model, *inputs, **kwargs):
+            if not initial and kwargs["batch_idx"] == 0:
+                initial.extend(p.detach().clone() for p in (model._xyz, model._features_dc, model._features_rest,
+                                                           model._opacity, model._t))
+            self.assertEqual(kwargs["rgb_only"], view.is_true_image)
+            self.assertFalse(camera.q.requires_grad or camera.T.requires_grad)
+            seen[kwargs["batch_idx"]].append((view.camera_id, round(view.timestamp * .3)))
+            out = self.renderer.differentiable_render_with_hexplane(view, camera, model, *inputs, **kwargs)
+            if not view.is_true_image:
+                self.assertFalse(kwargs["screen_grad"])
+                self.assertEqual(view.resolution, (64, 32))
+                self.assertTrue((view.depth > 0).any() and (view.depth == 0).any())
+                for name in ("render", "depth"):
+                    out[name].register_hook(lambda grad: torch.testing.assert_close(grad.abs().sum(0) > 0,
+                                                                                   view.depth > 0))
+            return out
+
+        self.enterContext(patch.object(self.renderer, "GaussianRasterizer", rasterizer))
+        self.enterContext(patch.object(self.train, "differentiable_render_with_hexplane", render))
+        self.enterContext(patch.object(run, "subprocess", SimpleNamespace(
+            run=launch, CalledProcessError=run.subprocess.CalledProcessError)))
+        argv = ["run.py", str(videos), "--output", str(scene), "--baseline-m", ".4"]
+        self.enterContext(patch.object(sys, "argv", argv))
+        run.main()
+        self.assertEqual(phases, ["project", "generate", "finish", "train"])
+        factory.assert_called_once()
+        self.assertEqual(factory.return_value.set_scene.call_count, 2)
+        self.assertEqual(factory.call_args.kwargs["model"], "14b")
+        self.assertAlmostEqual(factory.call_args.args[1], .4)
+        self.assertEqual(checkpoints.stage_digest(scene, checkpoints.EXTRACTED),
+                         (scene / checkpoints.EXTRACTED).read_text().strip())
+        self.assertCountEqual(seen[0][:12], [(i, t) for i in range(4) for t in range(3)])
+        self.assertCountEqual([(i, t) for i, t in seen[1][:12] if i >= 4],
+                              [(i, t) for i in range(4, 7) for t in range(3)])
+        for (_, t), (_, other) in zip(*seen, strict=True):
+            self.assertEqual(t, other)
+        final = scene / "model/chkpnt13.pth"
+        result = torch.load(final, weights_only=True)[0]
+        state = result[11]["sparsecam4d"]
+        self.assertEqual(state["artifixer"], dict(virtual_steps=9, nonzero_dc=9, nonzero_xyz=9, nonzero_depth_loss=9))
+        for i, x in enumerate((0., .1, .2, .3, .05, .15, .25)):
+            torch.testing.assert_close(state["poses"][i][1], torch.tensor([-x, 0., 0.]))
+        for i in (0, 1):
+            self.assertFalse(torch.equal(initial[0][i], result[1][i]))
+            self.assertFalse(torch.equal(initial[1][i], result[2][i]))
+        for before, index in zip(initial[2:], (3, 6, 13), strict=True):
+            torch.testing.assert_close(before[1], result[index][1], rtol=0, atol=0)
+
+        final.unlink()
+        final.with_suffix(".sha256").unlink()
+        argv.append("--resume")
+        run.main()
+        run.main()
+        self.assertEqual(phases[4:], ["train"])
+        restored = torch.load(final, weights_only=True)[0]
+        torch.testing.assert_close(restored[:11], result[:11], rtol=0, atol=0)
+        self.assertEqual(restored[11]["sparsecam4d"]["artifixer"], state["artifixer"])
+
+    def test_generated_subsets_use_camera_id_not_frame_number_and_preserve_legacy_paths(self):
+        from scene.dataset_readers import readCamerasFromTransforms2
+
+        root = self.fixture.root
+        path = root / self.args.transforms_file
+        template = json.loads(path.read_text())[-1]
+        records = [template]
+        (root / "generated").mkdir()
+        for i, t in ((4, 7), (4, 8), (5, 6)):
+            stem = f"generated/cam{i:02d}_{t:04d}"
+            Image.new("RGBA", (19, 17), (30, 40, 50, 255)).save(root / f"{stem}.png")
+            np.save(root / f"{stem}.npy", np.full((17, 19), t, np.float32))
+            records.append(dict(template, id=i, time=t / 10, file_path=f"{stem}.png",
+                                depth_path=f"{stem}.npy", source="artifixer"))
+        path.write_text(json.dumps(records))
+        cameras = readCamerasFromTransforms2(root, path.name, False, dataloader=True, camera_downsample=2,
+                                             target_cam=["time_0002", "cam04", "cam05"])
+        self.assertEqual([(c.camera_id, c.timestamp) for c in cameras], [(2, 2 / 3), (4, .7), (4, .8)])
+        self.assertEqual(cameras[1].depth[0, 0], 7)
+        self.assertFalse(readCamerasFromTransforms2(root, path.name, False, dataloader=True, target_cam=["cam07"]))
+        (root / "generated/cam04_0007.png").unlink()
+        with self.assertRaisesRegex(FileNotFoundError, "Missing ArtiFixer target"):
+            readCamerasFromTransforms2(root, path.name, False, dataloader=True)
 
     def test_enhanced_and_wan_texture_remain_dc_only_and_replay(self):
         # Exercise the actual masked losses, both backwards, reduction, Adam and resume.

@@ -7,7 +7,7 @@ stop() {
     exit 1
 }
 
-usage="Usage: bash launch.sh VIDEO_DIRECTORY [RESULTS_DIRECTORY] [--resume]"
+usage="Usage: bash launch.sh VIDEO_DIRECTORY [RESULTS_DIRECTORY] [--caption TEXT] [--baseline-m METERS] [--resume]"
 [[ $# -ge 1 ]] || stop "$usage"
 [[ -d $1 ]] || stop "Not a video directory: $1"
 videos=$1
@@ -17,7 +17,16 @@ if [[ $# -gt 0 && $1 != --* ]]; then
     results=$1
     shift
 fi
-[[ $# == 0 || ( $# == 1 && $1 == --resume ) ]] || stop "$usage"
+check_options() {
+    while (( $# )); do
+        case "$1" in
+            --resume) shift ;;
+            --caption|--baseline-m) (( $# >= 2 )) || stop "$usage"; shift 2 ;;
+            *) stop "$usage" ;;
+        esac
+    done
+}
+check_options "$@"
 [[ $(uname -sm) == "Linux x86_64" ]] || stop "Training requires x86-64 Ubuntu with an NVIDIA GPU."
 
 # Prefer distro tools over an activated provider environment. Keep the driver on PATH.
@@ -51,9 +60,8 @@ if (( ${#missing[@]} )); then
 fi
 
 check_workflow() {
-    # Older Wan-only checkouts can start generation when no override is set.
-    [[ -f $1/run.py && -f $1/download_models.py && -f $1/preprocess/video-core.in && -f $1/preprocess/feedback.py ]] ||
-        stop "Missing the reconstruction-first video workflow in $1. Use a compatible checkout."
+    [[ -f $1/run.py && -f $1/download_models.py && -f $1/preprocess/video-core.in && -f $1/preprocess/novel_views.py ]] ||
+        stop "Missing the ArtiFixer-first video workflow in $1. Use a compatible checkout."
 }
 
 # A checked-out launcher must run its own revision, not fetch different code from main.

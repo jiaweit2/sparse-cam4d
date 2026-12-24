@@ -46,6 +46,23 @@ def generated_rgb_losses(image, target, mask, perceptual, weight, cache, view):
     return rgb, weight * distance.sum() / pixels
 
 
+def artifixer_losses(image, target, mask, depth, alpha, reference_z):
+    """Weak generated color and real-reprojected camera Z, on the same verified rays."""
+    if depth is None or alpha is None or depth.shape != mask.shape or alpha.shape != mask.shape:
+        raise ValueError("ArtiFixer supervision requires aligned rasterized depth and opacity")
+    z = reference_z.to(image.device, non_blocking=True).unsqueeze(0)
+    if z.shape != mask.shape or target.shape != image.shape or image.shape[1:] != mask.shape[1:]:
+        raise ValueError("ArtiFixer RGB, support and camera Z must share one pixel grid")
+    # Avoid diluting small masks over the whole frame or giving one pixel a whole view's weight.
+    normalizer = mask.sum().clamp_min(.01 * mask.numel())
+    rgb = .10 * ((image - target).abs() * mask).sum() / (3 * normalizer)
+    # Native depth is sum(weight * Z), not Z. This is the opacity-weighted
+    # relative error without dividing by the (possibly zero) rendered opacity.
+    relative = depth / torch.where(mask > 0, z, 1.) - alpha
+    geometry = .02 * (relative.abs() * mask).sum() / normalizer
+    return rgb, geometry
+
+
 def wan_texture_loss(image, target, mask, perceptual, weight):
     """Mask before feature extraction, so unseen neighbors cannot affect admitted pixels."""
     prediction = torch.where(mask.bool(), image, .5)

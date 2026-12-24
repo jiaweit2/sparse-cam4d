@@ -40,7 +40,7 @@ class LauncherTests(unittest.TestCase):
         }
         self.git("init", "-b", "main")
         (self.source / "preprocess").mkdir()
-        (self.source / "preprocess/feedback.py").touch()
+        (self.source / "preprocess/novel_views.py").touch()
         (self.source / "preprocess/video-core.in").touch()
         (self.source / "download_models.py").touch()
         (self.source / "run.py").write_text("import json, sys\nprint(json.dumps(sys.argv[1:]))\n")
@@ -63,9 +63,10 @@ class LauncherTests(unittest.TestCase):
         result = self.launch(results)
         self.assertEqual(json.loads(result.stdout.splitlines()[-1]),
                          [str(self.videos), "--batch", "--output", results])
-        resumed = self.launch(results, "--resume")
+        options = ["--caption", "A dog by a mat.", "--baseline-m", "1.2", "--resume"]
+        resumed = self.launch(results, *options)
         self.assertEqual(json.loads(resumed.stdout.splitlines()[-1]),
-                         [str(self.videos), "--batch", "--output", results, "--resume"])
+                         [str(self.videos), "--batch", "--output", results, *options])
         self.assertFalse(self.clone.exists())
 
     def test_reject_obsolete_controls_and_incompatible_remote(self):
@@ -76,7 +77,7 @@ class LauncherTests(unittest.TestCase):
         self.git("commit", "-m", "incompatible fork")
         result = self.launch(check=False)
         self.assertNotEqual(result.returncode, 0)
-        self.assertIn("Missing the reconstruction-first video workflow", result.stderr)
+        self.assertIn("Missing the ArtiFixer-first video workflow", result.stderr)
 
     def test_install_only_missing_packages_and_fast_forward_on_reuse(self):
         result = self.launch(missing="python3-venv")

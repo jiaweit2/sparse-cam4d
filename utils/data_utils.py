@@ -441,7 +441,7 @@ def training_batches(loader, sampler, epoch, offset, steps, prefetch, *, peer_ca
                     cache.copy_stream.synchronize()
 
 
-def reliable_area(dataset, view):
+def reliable_area(dataset, view, *, require_depth=False):
     if view.is_true_image:
         return 1.0
     rgba, _ = dataset.decode_image(view, compact=True)
@@ -449,6 +449,13 @@ def reliable_area(dataset, view):
     count = np.count_nonzero(alpha == 255)
     if count != np.count_nonzero(alpha):
         raise ValueError(f"Expected a binary supervision mask: {view.image_path}")
+    if require_depth:
+        if view.depth is None:
+            raise ValueError(f"Missing ArtiFixer depth: {view.image_path}")
+        z = view.depth.numpy()
+        if (z.shape != alpha.shape or not np.isfinite(z).all() or (z < 0).any()
+                or not np.array_equal(z > 0, alpha > 0)):
+            raise ValueError(f"ArtiFixer depth and support disagree: {view.image_path}")
     return count / alpha.size
 
 
@@ -462,8 +469,9 @@ def generate_dataloader(dataset, scene, gaussians, batch_size, train_target_time
     if dataset.weighted_sample:
         viewpoint_stack = training_dataset.viewpoint_stack
         coverage = None
+        mixed = dataset.video_recovery and dataset.artifixer_views
         if dataset.video_recovery and dataset.matched_video:
-            coverage = [reliable_area(training_dataset, view) for view in viewpoint_stack]
+            coverage = [reliable_area(training_dataset, view, require_depth=mixed) for view in viewpoint_stack]
         sampler = EpochAwareStratifiedSampler(
             data_source = training_dataset,
             pseudo_mask = torch.tensor([not cam.is_true_image for cam in viewpoint_stack], dtype=torch.bool),
@@ -472,9 +480,10 @@ def generate_dataloader(dataset, scene, gaussians, batch_size, train_target_time
             time_bin_size = 15*gaussians.min_timestep,
             repeat_real = True,
             coverage=coverage,
+            all_supported=mixed,
         )
         logger.info(f"Virtual sampling: {sampler.virtual_fraction:.1%} of {len(sampler)} draws per epoch "
-                    f"({'reliable area' if coverage is not None else 'legacy quota'})")
+                    f"({'all supported midpoints' if mixed else 'reliable area' if coverage is not None else 'legacy quota'})")
 
     else:
         sampler = None
@@ -491,7 +500,7 @@ def generate_dataloader(dataset, scene, gaussians, batch_size, train_target_time
 
 class EpochAwareStratifiedSampler(torch.utils.data.Sampler):
     def __init__(self, data_source, pseudo_mask, timestamps, view_ids,
-                 time_bin_size=15, repeat_real=True, seed=0, coverage=None):
+                 time_bin_size=15, repeat_real=True, seed=0, coverage=None, all_supported=False):
         self.data_source = data_source
         self.pseudo_mask = torch.as_tensor(pseudo_mask, dtype=torch.bool)
         self.real_mask = ~self.pseudo_mask
@@ -501,6 +510,7 @@ class EpochAwareStratifiedSampler(torch.utils.data.Sampler):
         self.pseudo_per_epoch = len(data_source) // 2
         self.repeat_real = repeat_real
         self.seed = seed
+        self.all_supported = all_supported
 
         self.real_idxs = torch.where(self.real_mask)[0].tolist()
         self.pseudo_idxs = torch.where(self.pseudo_mask)[0].tolist()
@@ -523,6 +533,21 @@ class EpochAwareStratifiedSampler(torch.utils.data.Sampler):
                 self.real_by_time[self.times[i]].append(i)
             if any(self.times[i] not in self.real_by_time for i in self.pseudo_idxs):
                 raise ValueError("Virtual training timestamp has no simultaneous real camera")
+        if all_supported:
+            if coverage is None or not self.pseudo_idxs:
+                raise ValueError("ArtiFixer training requires nonempty virtual support")
+            virtual_ids = set(self.view_ids[self.pseudo_mask].tolist())
+            if virtual_ids.intersection(self.view_ids[self.real_mask].tolist()):
+                raise ValueError("ArtiFixer camera IDs must be distinct from real camera IDs")
+            if virtual_ids != set(self.view_ids[self.pseudo_idxs].tolist()):
+                raise ValueError("ArtiFixer training requires nonempty support in every camera gap")
+            self.virtual_by_time = defaultdict(list)
+            for i in self.pseudo_idxs:
+                self.virtual_by_time[self.times[i]].append(i)
+            if any(len(real) < max(2, len(self.virtual_by_time[t])) for t, real in self.real_by_time.items()):
+                raise ValueError("Not enough simultaneous real cameras for ArtiFixer pairs")
+            self.pseudo_per_epoch = len(self.real_idxs)
+            self.virtual_fraction = len(self.pseudo_idxs) / len(self)
 
         self.pseudo_bins = defaultdict(list)
         for idx in self.pseudo_idxs:
@@ -574,6 +599,21 @@ class EpochAwareStratifiedSampler(torch.utils.data.Sampler):
         return [order[i] for i in np.searchsorted(cumulative, positions, side="right")]
 
     def _matched_pairs(self, rng):
+        if self.all_supported:
+            # Every real photograph anchors once. Coverage scales the loss, never rounds a view away.
+            pairs = []
+            for t, indices in self.real_by_time.items():
+                real = rng.sample(indices, len(indices))
+                partners = self.virtual_by_time[t].copy()
+                rng.shuffle(partners)
+                for i, anchor in enumerate(real):
+                    partner = partners[i] if i < len(partners) else real[i - 1]
+                    pairs.append((anchor, partner))
+            rng.shuffle(pairs)
+            first = next(i for i, (_, partner) in enumerate(pairs) if self.pseudo_mask[partner])
+            pairs[0], pairs[first] = pairs[first], pairs[0]
+            return [i for pair in pairs for i in pair]
+
         # Stochastic rounding gives even very sparse support a chance across epochs.
         virtual = int(len(self) * self.virtual_fraction + rng.random())
         draws = self._sample_by_area(self.pseudo_idxs, virtual, rng)

@@ -38,6 +38,32 @@ class ViewResult(NamedTuple):
     time_grad: torch.Tensor | None
 
 
+class ArtiFixerStats:
+    """Count actual peer contributions before reduction, across checkpoint resumes."""
+    def __init__(self, device, continuation):
+        self.names = ("virtual_steps", "nonzero_dc", "nonzero_xyz", "nonzero_depth_loss")
+        previous = continuation["artifixer"] if continuation is not None else dict.fromkeys(self.names, 0)
+        self.counts = torch.tensor([previous[name] for name in self.names], device=device, dtype=torch.int64)
+
+    @torch.no_grad()
+    def observe(self, model, loss, depth_loss):
+        dc, xyz = model._features_dc.grad, model._xyz.grad
+        if dc is None or xyz is None:
+            raise RuntimeError("Missing ArtiFixer color or position gradient")
+        values = torch.stack((loss, dc.abs().amax(), xyz.abs().amax(), depth_loss))
+        if not torch.isfinite(values).all():
+            raise FloatingPointError("Non-finite ArtiFixer loss or gradient")
+        self.counts[0] += 1
+        self.counts[1:] += values[1:] > 0
+
+    def report(self):
+        counts = dict(zip(self.names, self.counts.tolist(), strict=True))
+        logger.info(f"ArtiFixer peer contributions: {counts}")
+        if not counts["nonzero_dc"] or not counts["nonzero_xyz"]:
+            raise RuntimeError("No effective ArtiFixer color or position gradients; refusing a real-only checkpoint")
+        return counts
+
+
 @torch.no_grad()
 def real_view_stats(results, device):
     real = [r for r in results if r.point_grad is not None]

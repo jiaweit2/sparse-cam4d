@@ -1,7 +1,7 @@
 # Regenerate using the command in video.lock.
 -r video-core.in
 
-# Optional NVIDIA ArtiFixer (Wan2.1) inference
+# Dual-T4 training views and optional NVIDIA ArtiFixer (Wan2.1) repair
 transformers==4.55.4
 diffusers==0.35.1
 sentencepiece==0.2.1

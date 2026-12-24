@@ -13,8 +13,8 @@ from scipy.ndimage import maximum_filter, minimum_filter
 from scipy.spatial.transform import Rotation, Slerp
 
 from download_models import VGGT_DIR
-from utils.checkpoints import CALIBRATION, PREPARED, PROJECTED, finish_stage, stage_digest
-from utils.video_options import VIDEO_POLICY, gpu_profile, real_options
+from utils.checkpoints import CALIBRATION, GENERATED, PREPARED, PROJECTED, finish_stage, stage_digest
+from utils.video_options import ARTIFIXER, VIDEO_POLICY, gpu_profile, production_options
 from .parallel import device_map, devices
 from .runtime import TRAIN_ITERATIONS, check_capture_size
 from .utils.sfm_utils import store_ply_with_time
@@ -442,7 +442,12 @@ def initialize_cloud(scene, cameras, frame, projection):
     save_calibration(scene, cameras, np.concatenate(points), np.concatenate(rgb))
 
 
-def prepare_rig(scene, files, geometry, calibrate):
+def real_files(scene, capture):
+    return {f"cam{i:02d}": [scene / f"images/cam{i:02d}_{t:04d}.png" for t in range(capture["frames"])]
+            for i in range(len(capture["videos"]))}
+
+
+def prepare_rig(scene, files, geometry, calibrate, *, model=None):
     with Image.open(next(iter(files.values()))[0]) as first:
         size = first.size
     edge = geometry["vggt_edge"] // 14
@@ -450,7 +455,7 @@ def prepare_rig(scene, files, geometry, calibrate):
     paths = tuple(clip[0] for clip in files.values())
     # One joint prediction fixes the scale of all cameras. Only the resulting
     # per-camera unprojections are independent.
-    poses, intrinsics, initial = _rig_frame(load_vggt("cuda:0"), paths, size, grid)
+    poses, intrinsics, initial = _rig_frame(load_vggt("cuda:0") if model is None else model, paths, size, grid)
     if calibrate:
         from .calibration import refine_rig
 
@@ -461,6 +466,7 @@ def prepare_rig(scene, files, geometry, calibrate):
               f"fit/held-out tracks: {report.get('pair_counts', {})}", flush=True)
     cameras = camera_path(poses, intrinsics, size if calibrate else grid, size, 0)
     initialize_cloud(scene, cameras, initial, geometry["projection"])
+    return cameras, initial
 
 
 def _read_rgba(path, camera):
@@ -567,8 +573,8 @@ def match_poses(previous, current):
     current.conflict[right] |= ~agree
 
 
-def finish_scene(scene, files, frames):
-    extend_anchor_to_all_timestamps(scene / ANCHOR_FILE, scene / TRANSFORMS_FILE, files)
+def finish_scene(scene, files, frames, *, generated=()):
+    extend_anchor_to_all_timestamps(scene / ANCHOR_FILE, scene / TRANSFORMS_FILE, files, generated=generated)
     config = OmegaConf.create({
         "gaussian_dim": 4, "rot_4d": True, "time_duration": [0.0, 1.0],
         "target_ts_train": [0, frames - 1], "target_ts_test": [0], "test_iterations": [],
@@ -576,7 +582,7 @@ def finish_scene(scene, files, frames):
         "ModelParams": {
             "source_path": str(scene), "model_path": str(scene / "model"),
             "transforms_file": TRANSFORMS_FILE, "ply_file": CLOUD_FILE,
-            "experiment_name": "real",
+            "experiment_name": ARTIFIXER if generated else "real",
             "Ntime": frames, "frame_ratio": 0.1,
             "resolution": 1, "camera_downsample": 1, "eval": True, "dataloader": True,
             "loader_workers": 0, "rgb_cache_mib": 2304, "video_recovery": True,
@@ -589,7 +595,7 @@ def finish_scene(scene, files, frames):
         "OptimizationParams": {
             "iterations": TRAIN_ITERATIONS, "densify_until_num_points": 600_000,
             "lambda_lpips": 0.0, "lambda_depth": 0.0,
-            "lambda_pose": 1.0, "cam_optim_from_iter": 3000,
+            "lambda_pose": 0.0 if generated else 1.0, "cam_optim_from_iter": 3000,
         },
         "ModelHiddenParams": {
             "train_distortion": False, "distortion_optim_from_iter": 3000,
@@ -601,6 +607,8 @@ def finish_scene(scene, files, frames):
             "multires": [1, 2], "defor_depth": 0, "apply_film_modulate": True,
         },
     })
+    if generated:
+        config.ModelParams.artifixer_views = True
     OmegaConf.save(config, scene / "train.yaml")
 
 
@@ -612,18 +620,24 @@ def main():
     scene = args.scene.resolve()
     capture = json.loads((scene / "capture.json").read_text())
     check_capture_size(capture, scene)
-    geometry = real_options(capture)
+    geometry = production_options(capture)
     if capture.get("smoke") or "evaluation" in capture or (scene / "model").exists() or (scene / PREPARED).exists():
         raise ValueError(f"Refusing to replace a prepared, trained or evaluation scene: {scene}")
     frames = capture["frames"]
-    files = {f"cam{i:02d}": [scene / f"images/cam{i:02d}_{t:04d}.png" for t in range(frames)]
-             for i in range(len(capture["videos"]))}
-    if args.stage == "project":
+    files = real_files(scene, capture)
+    generated = ()
+    if geometry["virtual_supervision"] == ARTIFIXER:
+        from .novel_views import training_views
+
+        if args.stage != "finish" or (scene / GENERATED).read_text().strip() != stage_digest(scene, GENERATED):
+            raise ValueError(f"Expected verified ArtiFixer training targets in {scene}")
+        generated = training_views(scene, capture)
+    elif args.stage == "project":
         prepare_rig(scene, files, geometry, capture["video_policy"] == VIDEO_POLICY)
         finish_stage(scene, PROJECTED)
     elif (scene / PROJECTED).read_text().strip() != stage_digest(scene, PROJECTED):
         raise ValueError(f"Changed calibration or extracted images in {scene}")
-    finish_scene(scene, files, frames)
+    finish_scene(scene, files, frames, generated=generated)
     finish_stage(scene, PREPARED)
 
 

@@ -19,7 +19,7 @@ import torch
 from arguments import ModelHiddenParams, ModelParams, OptimizationParams, PipelineParams
 from utils import data_utils
 from utils.data_utils import DeviceImageCache, SharedCameraDataset, storage_bytes, training_batches
-from utils.loss_utils import (PerceptualLoss, enhanced_texture_loss, generated_rgb_losses, l1_loss,
+from utils.loss_utils import (PerceptualLoss, artifixer_losses, enhanced_texture_loss, generated_rgb_losses, l1_loss,
                               queue_second_target, ssim, wan_texture_loss)
 from utils.video_options import appearance_path
 from utils.video_training import (TrainingPhase, adjust_training_memory, pending_adam_bytes, restore_video_optimizer,
@@ -27,6 +27,54 @@ from utils.video_training import (TrainingPhase, adjust_training_memory, pending
 
 
 class TrainingTests(unittest.TestCase):
+    def test_artifixer_pairs_every_supported_instant_even_for_one_pixel(self):
+        times = np.repeat(np.arange(3), 7)
+        ids = np.tile(np.arange(7), 3)
+        pseudo = ids >= 4
+        coverage = np.where(pseudo, 0., 1.)
+        coverage[[4, 12, 20]] = 1 / (512 * 288)
+
+        def sampler():
+            return data_utils.EpochAwareStratifiedSampler(
+                times, pseudo, times, ids, coverage=coverage, all_supported=True)
+
+        paired = sampler()
+        for epoch in (0, 5):
+            paired.set_epoch(epoch)
+            order = np.array(list(paired))
+            self.assertTrue(pseudo[order[1]])
+            np.testing.assert_array_equal(np.sort(order[::2]), np.flatnonzero(~pseudo))
+            np.testing.assert_array_equal(np.sort(order[pseudo[order]]), [4, 12, 20])
+            np.testing.assert_array_equal(times[order[::2]], times[order[1::2]])
+            paired.set_epoch(epoch, 6)
+            self.assertEqual(list(paired), order[6:].tolist())
+        ids[4] = 0
+        with self.assertRaisesRegex(ValueError, "distinct"):
+            sampler()
+        ids[4] = 4
+        coverage[4] = 0
+        with self.assertRaisesRegex(ValueError, "every camera gap"):
+            sampler()
+        coverage[pseudo] = 0
+        with self.assertRaisesRegex(ValueError, "nonempty"):
+            sampler()
+
+    def test_sparse_artifixer_gradients_use_only_supported_rgb_and_opacity_weighted_z(self):
+        mask = torch.zeros(1, 288, 512)
+        mask[0, 8, 9] = 1
+        z = 2 * mask[0]
+        image = torch.zeros(3, *z.shape, requires_grad=True)
+        target = torch.ones_like(image)
+        alpha = torch.full_like(mask, .25)
+        depth = torch.full_like(mask, .5, requires_grad=True)
+        _, aligned = artifixer_losses(image, target, mask, depth, alpha, z)
+        self.assertEqual(aligned.item(), 0.)  # Native depth is premultiplied by opacity.
+        rgb, geometry = artifixer_losses(image, target, mask, depth, alpha, z * 2)
+        (rgb + geometry).backward()
+        for grad in (image.grad, depth.grad):
+            torch.testing.assert_close(grad < 0, mask.bool().expand_as(grad))
+            self.assertTrue((grad[~mask.bool().expand_as(grad)] == 0).all())
+
     def test_coverage_sampler_allocates_by_area_preserves_time_and_replays_offsets(self):
         with TemporaryDirectory() as tmp:
             cameras = []

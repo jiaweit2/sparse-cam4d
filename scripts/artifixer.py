@@ -518,9 +518,6 @@ def main():
     if not any(j.worker for j in jobs):
         runtime.ensure_python(False, module="scripts.artifixer")
         runtime.prepare_runtime(training_only=True, artifixer=args.render_to is None)
-        if args.render_to is None:
-            runtime.command(runtime.UV, "pip", "install", "--python", sys.executable,
-                            "--no-deps", f"bitsandbytes=={BNB_VERSION}")
         runtime.command(sys.executable, "-m", "scripts.artifixer", *sys.argv[1:], "--worker")
         return
 

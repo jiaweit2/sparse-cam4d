@@ -1,4 +1,9 @@
-"""One-command fixed-rig video input for SparseCam4D."""
+"""Train one 4DGS scene from synchronized fixed cameras.
+
+New dual-t4 scenes generate views with ArtiFixer 14B NF4 before training
+(noncommercial R&D only). Set SPARSECAM4D_VIRTUAL_SUPERVISION=real for
+real-only training, the default on a single GPU.
+"""
 import argparse
 from contextlib import ExitStack, contextmanager
 import fcntl
@@ -12,9 +17,9 @@ from tempfile import TemporaryDirectory
 from download_models import VGGT_REVISION, WEIGHTS, artifixer_assets
 from preprocess.runtime import (CAPTURE_SIZE, ROOT, RUNTIME, TRAIN_ITERATIONS, check_capture_size,
                                 ensure_python, prepare_runtime)
-from utils.checkpoints import (EXTRACTED, PREPARED, PROJECTED, checkpoint_path, finish_stage,
-                               latest_checkpoint, sha256, stage_digest)
-from utils.video_options import VIDEO_POLICY, gpu_profile, real_options, training_options
+from utils.checkpoints import (EXTRACTED, GENERATED, PREPARED, PROJECTED, checkpoint_path,
+                               finish_stage, latest_checkpoint, sha256, stage_digest)
+from utils.video_options import ARTIFIXER, VIDEO_POLICY, gpu_profile, production_options, training_options
 
 
 VIDEO_TYPES = {".mp4", ".mov", ".mkv", ".avi", ".m4v", ".webm"}
@@ -122,7 +127,7 @@ def lock_scene(stack, scene):
         raise ValueError(f"Another launcher is using {scene}") from error
 
 
-def resume_scene(output, expected):
+def resume_scene(output, expected, *, caption=None, baseline_m=None):
     """Validate before running any subprocess or changing an existing scene."""
     for path in output.rglob("*"):
         if path.is_symlink() or (path.is_file() and path.stat().st_nlink != 1):
@@ -133,11 +138,16 @@ def resume_scene(output, expected):
         raise ValueError("Smoke outputs cannot be resumed or converted into training; choose a fresh --output")
     if "evaluation" in capture:
         raise ValueError("Evaluation outputs cannot be resumed or converted into training; choose a fresh --output")
-    real_options(capture)
+    production_options(capture, caption=caption, baseline_m=baseline_m)
     if any(capture.get(k) != value for k, value in expected.items()):
         raise ValueError(f"Recordings, paths or settings changed for {output}; use a fresh --output path")
     model = output / "model"
-    stages = [(PREPARED, "train"), (PROJECTED, "finish"), (EXTRACTED, "project")]
+    stages = [(PREPARED, "train")]
+    if capture["virtual_supervision"] == ARTIFIXER:
+        stages.extend([(GENERATED, "finish"), (PROJECTED, "generate")])
+    else:
+        stages.append((PROJECTED, "finish"))
+    stages.append((EXTRACTED, "project"))
     for marker, next_stage in stages:
         if not (output / marker).is_file():
             continue
@@ -207,12 +217,11 @@ def run(args):
         raise ValueError("No scene to resume at this output path; omit --resume to start a fresh run")
     if not args.check_input:
         profile = gpu_profile()
-        geometry = real_options()
+        overrides = dict(caption=args.caption, baseline_m=args.baseline_m)
+        geometry = production_options(**overrides)
         training_options()
-        if args.prefetch_artifixer:
-            if profile != "dual-t4":
-                raise ValueError("--prefetch-artifixer requires SPARSECAM4D_GPU_PROFILE=dual-t4")
-            artifixer_assets()  # Reject invalid cache settings before training.
+        if args.prefetch_artifixer and profile != "dual-t4":
+            raise ValueError("--prefetch-artifixer requires SPARSECAM4D_GPU_PROFILE=dual-t4")
     ensure_python(args.check_input)
     if args.check_input:
         for _, videos in scenes:
@@ -224,14 +233,17 @@ def run(args):
     parent.mkdir(parents=True, exist_ok=True)
     with ExitStack() as stack, TemporaryDirectory(dir=parent, prefix=".extract-") as tmp:
         staged = []
+        mixed = set()
         for i, (output, videos) in enumerate(scenes):
             expected = dict(video_format=1, output=str(output), videos=[str(p) for p in videos],
                             sha256=[sha256(p) for p in videos], frame_limit=args.frames,
                             capture_size=list(CAPTURE_SIZE), vggt_revision=VGGT_REVISION)
             if args.resume and output.exists():
                 lock_scene(stack, output)
-                stage, checkpoint = resume_scene(output, expected)
+                stage, checkpoint = resume_scene(output, expected, **overrides)
                 if stage != "done":
+                    if json.loads((output / "capture.json").read_text())["virtual_supervision"] == ARTIFIXER:
+                        mixed.add(output)
                     staged.append((output, None, stage, checkpoint))
                 continue
             if geometry["trajectory"] == "arc150" and len(videos) != 4:
@@ -243,7 +255,8 @@ def run(args):
             manifest.update(geometry)
             manifest["video_policy"] = VIDEO_POLICY
             manifest["gpu_profile"] = profile
-            manifest["views_per_gap"] = 0
+            if manifest["virtual_supervision"] == ARTIFIXER:
+                mixed.add(output)
             (scene / "capture.json").write_text(json.dumps(manifest, indent=2))
             finish_stage(scene, EXTRACTED)
             lock_scene(stack, scene)
@@ -251,21 +264,37 @@ def run(args):
 
         if not staged:
             return
-        prepare_runtime(training_only=all(stage != "project" for _, _, stage, _ in staged))
+        project = [out for out, _, stage, _ in staged if out in mixed and stage == "project"]
+        generate = [out for out, _, stage, _ in staged if out in mixed and stage in ("project", "generate")]
+        prefetch = args.prefetch_artifixer and not mixed
+        if project or prefetch:
+            artifixer_assets()  # Reject incompatible private caches before GPU work.
+        training_only = all(stage != "project" for _, _, stage, _ in staged)
+        if generate:
+            prepare_runtime(training_only=training_only, artifixer=True)
+        else:
+            prepare_runtime(training_only=training_only)
         # Publish all validated extractions before the first long-running scene.
         for output, scene, _, _ in staged:
             if scene is not None:
                 scene.rename(output)
+        # Share one set of replicas across all pending scenes, never with the optimizer.
+        for phase, pending in (("project", project), ("generate", generate)):
+            if pending:
+                subprocess.run([sys.executable, "-m", "preprocess.novel_views", phase, *pending],
+                               cwd=ROOT, check=True)
         for i, (output, _, stage, checkpoint) in enumerate(staged, 1):
+            if output in mixed and stage != "train":
+                stage = "finish"
             print(f"[{i}/{len(staged)}] {output}: starting {stage}", flush=True)
-            if i == 1 and args.prefetch_artifixer:
+            if i == 1 and prefetch:
                 train_scene(output, stage, checkpoint, prefetch_stack=stack)
             else:
                 train_scene(output, stage, checkpoint)
 
 
 def train_scene(output, start="project", checkpoint=None, *, prefetch_stack=None):
-    # Finish the transforms in the VGGT worker, then release it before training.
+    # Finish transforms in a separate process before starting the optimizer.
     if start != "train":
         subprocess.run([sys.executable, "-m", "preprocess.views", start, output], cwd=ROOT, check=True)
     command = [sys.executable, "train.py", "--config", output / "train.yaml"]
@@ -289,8 +318,11 @@ def main():
     parser.add_argument("--output", type=Path, help="New scene directory, or results parent with --batch "
                         "(default: output/<video directory> per scene)")
     parser.add_argument("--check-input", action="store_true", help="CPU-only decode and timing check; no scene or models")
+    parser.add_argument("--caption", help="Factual ArtiFixer caption for the scene or batch (dual-T4 default: neutral)")
+    parser.add_argument("--baseline-m", type=float,
+                        help="Measured distance in meters between cameras 0 and 1; omit for automatic scale")
     parser.add_argument("--prefetch-artifixer", action="store_true",
-                        help="Download optional 14B repair assets during dual-T4 training (noncommercial R&D only)")
+                        help="Prefetch 14B repair assets during real-only dual-T4 training; unnecessary for mixed runs")
     parser.add_argument("--smoke", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--resume", action="store_true", help="Reuse matching completed stages and resume the latest valid checkpoint")
     parser.add_argument("--frames", type=int, help="Use this many frames from the start (default: all)")

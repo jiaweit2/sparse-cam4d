@@ -19,14 +19,14 @@ from pathlib import Path
 from time import perf_counter
 import torch
 from torch import nn
-from utils.dual_training import (DualTraining, ViewResult, check_smoke_gradients, check_smoke_texture, check_smoke_update,
-                                 real_view_stats, require_dual_t4, smoke_pair, write_smoke_receipt)
-from utils.video_options import DIRECT, ENHANCED, geometry_options, gpu_profile, training_options
+from utils.dual_training import (ArtiFixerStats, DualTraining, ViewResult, check_smoke_gradients, check_smoke_texture,
+                                 check_smoke_update, real_view_stats, require_dual_t4, smoke_pair, write_smoke_receipt)
+from utils.video_options import ARTIFIXER, DIRECT, ENHANCED, geometry_options, gpu_profile, production_options, training_options
 
 # Reject unsupported hardware before the CLI imports and builds the rasterizer.
 _cli_peer = require_dual_t4() if __name__ == "__main__" and gpu_profile() == "dual-t4" else None
 
-from utils.loss_utils import (enhanced_texture_loss, generated_rgb_losses, l1_loss, ssim, PerceptualLoss,
+from utils.loss_utils import (artifixer_losses, enhanced_texture_loss, generated_rgb_losses, l1_loss, ssim, PerceptualLoss,
                               queue_second_target, wan_texture_loss)
 from utils.general_utils import get_expon_lr_func
 from gaussian_renderer import differentiable_render_with_hexplane
@@ -152,9 +152,20 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
     peer_device = None
     smoke = False
     direct = False
+    mixed = dataset.artifixer_views
+    if mixed and not dataset.video_recovery:
+        raise ValueError("ArtiFixer training requires a verified video capture")
     evaluation = None
     if dataset.video_recovery:
         capture = json.loads((Path(dataset.source_path) / "capture.json").read_text())
+        if mixed != (capture.get("virtual_supervision") == ARTIFIXER):
+            raise ValueError("ArtiFixer capture and training configuration disagree")
+        if mixed:
+            production_options(capture)
+            if (dataset.Ntime != capture["frames"] or dataset.resolution != 1 or dataset.camera_downsample != 1
+                    or dataset.scene_scale_ratio != 1 or dataset.wan_appearance or hyper.train_distortion
+                    or opt.lambda_pose or opt.lambda_lpips or target_cam or list(target_ts_train) != [0, dataset.Ntime - 1]):
+                raise ValueError("ArtiFixer requires the complete synchronized fixed rig with native masked targets")
         if "evaluation" in capture:
             from scripts.pp02_real import RealEvaluation
 
@@ -195,6 +206,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         if dataset.wan_enhanced and not dataset.wan_appearance:
             raise ValueError("Enhanced Wan requires graded appearance supervision")
         scene_id = (Path(dataset.source_path) / checkpoints.PREPARED).read_text().strip()
+        if mixed and scene_id != checkpoints.stage_digest(Path(dataset.source_path), checkpoints.PREPARED):
+            raise ValueError("Changed ArtiFixer training inputs")
     tb_writer = prepare_output_and_logger(dataset)
     #! Backup Config File
     cfg_bkp_path = os.path.join(args.model_path, 'configs.yaml')
@@ -282,6 +295,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                   os.path.join(dataset.source_path, dataset.transforms_file))
 
     epoch, offset = 0, 0
+    contributions = ArtiFixerStats(peer_device, continuation) if mixed else None
     if continuation is not None:
         epoch, offset = restore_training_state(continuation, scene_id, saved_step, training_differentiable_cams,
                                                training_dataloader, sampler)
@@ -380,10 +394,11 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
                 #! Render with Distortion Fields
                 collect = grow and viewpoint_cam.is_true_image
+                midpoint = mixed and not viewpoint_cam.is_true_image
                 render_pkg = differentiable_render_with_hexplane(
                     viewpoint_cam, differentiable_cam, gaussians, pipe, background,
                     apply_distortion=(iteration >= hyper.distortion_optim_from_iter), # apply distortion fields after warmup stage
-                    rgb_only=reuse_backward,
+                    rgb_only=reuse_backward and not midpoint,
                     screen_grad=not dataset.video_recovery or collect or (grow and single_stats),
                     time_logger=time_logger, batch_idx=batch_idx
                 )
@@ -393,11 +408,14 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 time_logger.update(f"{batch_idx} - render")
 
                 #* RGB Loss *#
-                Ll1 = Lssim = Llpips = local_zero
+                Ll1 = Lssim = Llpips = Ldepth = local_zero
                 if viewpoint_cam.is_true_image:
                     Ll1 = (1.0 - opt.lambda_dssim) * l1_loss(image, gt_image) # (3, h, w)
                     if opt.lambda_dssim:
                         Lssim = opt.lambda_dssim * (1.0 - ssim(image, gt_image, cache=device_cache, view=viewpoint_cam))
+                elif midpoint:
+                    Ll1, Ldepth = artifixer_losses(image, gt_image, alpha_mask, render_pkg["depth"],
+                                                   render_pkg["alpha"], viewpoint_cam.depth)
                 elif consensus:
                     # Full-frame normalization keeps sparse support weak and empty masks at zero.
                     Ll1 = 0.02 * (1.0 - opt.lambda_dssim) * ((image - gt_image).abs() * alpha_mask[:1]).mean()
@@ -431,7 +449,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                         Ll1 = (1.0 - opt.lambda_dssim) * l1_loss(image, gt_image, mask=alpha_mask) # (3, h, w)
                         if opt.lambda_dssim:
                             Lssim = opt.lambda_dssim * (1.0 - ssim(image, gt_image, mask=alpha_mask))
-                loss = Ll1 + Lssim + Llpips
+                loss = Ll1 + Lssim + Llpips + Ldepth
                 time_logger.update(f"{batch_idx} - rgb loss")
 
                 #* Distortion Field Loss *#
@@ -479,7 +497,6 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 time_logger.update(f"{batch_idx} - pose loss")
 
                 #* depth loss
-                Ldepth = local_zero
                 if iteration > opt.densify_from_iter and opt.lambda_depth > 0 and viewpoint_cam.depth is not None:
                     gt_depth = viewpoint_cam.depth.cuda().squeeze()
                     depth = render_pkg["depth"].squeeze()
@@ -523,7 +540,12 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 #! Draw Grad from Real Image Only (for densification)
                 loss = loss / batch_size
                 point_grad = t_grad = None
-                if collect and (batch_size > 1 or not dataset.video_recovery):
+                if midpoint:
+                    # Never let generated views alter poses, opacity, temporal parameters, higher SH or growth stats.
+                    loss.backward(inputs=(gaussians._features_dc, gaussians._xyz))
+                    if iteration < opt.iterations:
+                        contributions.observe(gaussians, loss, Ldepth)
+                elif collect and (batch_size > 1 or not dataset.video_recovery):
                     if reuse_backward:
                         point_grad, t_grad = backward_with_stats(loss, viewspace_point_tensor, gaussians._t)
                     else:
@@ -658,6 +680,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                     save_pose(os.path.join(pose_path, f'pose_{iteration}_final.json'), training_differentiable_cams,
                               os.path.join(dataset.source_path, dataset.transforms_file))
                 state = training_state(scene_id, iteration, training_differentiable_cams, training_dataloader, sampler)
+                if mixed:
+                    state["artifixer"] = contributions.report()
                 if direct and iteration == opt.iterations:
                     from preprocess.direct import transfer
 

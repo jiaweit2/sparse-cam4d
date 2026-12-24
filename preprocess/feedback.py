@@ -15,14 +15,13 @@ import torch
 from utils.dual_training import POINTS
 from utils.general_utils import inverse_sigmoid
 from utils.sh_utils import C0, RGB2SH
+from utils.video_options import ARTIFIXER_SIZE as SIZE, ARTIFIXER_VIEWS as VIEWS
 from . import views
 from .parallel import device_map, devices
 from .runtime import TRAIN_ITERATIONS
 from .spatial import agreement_margin
 
 
-SIZE = (512, 288)
-VIEWS = 25  # One causal chunk: the first camera, then six groups of four.
 PROBES = range(3, VIEWS - 3, 3)
 KEPT = [0, *PROBES, VIEWS - 1]
 MAX_ADDITIONS = 32  # Per requested instant, not per pose.
@@ -64,16 +63,21 @@ def camera_rig(scene, capture, poses, left):
         k[i, 1] = [0, first["fy"], first["cy"]]
     views.camera_poses(np.linalg.inv(c2w)[:, :3], k)
     real = views.camera_path(c2w, k, size, size, 0)
+    path = sweep_path(c2w, k, size, subject_arc=capture["trajectory"] == "arc150")
+    start = left * (VIEWS - 1)
+    return real, path[start:start + VIEWS]
+
+
+def sweep_path(c2w, k, size, *, subject_arc):
     # Match ImageOps.fit: scale uniformly, then center-crop to the model grid.
     scale = max(SIZE[0] / size[0], SIZE[1] / size[1])
+    k = k.copy()
     k[:, :2] *= scale
     k[:, :2, 2] += (np.array(SIZE) - np.array(size) * scale) / 2
     if (k[:, 0, 2] <= 0).any():
         # DifferentiableCamera would silently use a centered projection in this case.
         raise ValueError("The cropped principal point is outside the native shifted-projection convention")
-    path = views.camera_path(c2w, k, SIZE, SIZE, VIEWS - 2, subject_arc=capture["trajectory"] == "arc150")
-    start = left * (VIEWS - 1)
-    return real, path[start:start + VIEWS]
+    return views.camera_path(c2w, k, SIZE, SIZE, VIEWS - 2, subject_arc=subject_arc)
 
 
 def photograph(scene, camera, frame, *, crop=False):
@@ -222,7 +226,7 @@ class TargetBatch:
     read: Callable[[], Iterable[Target]]
 
 
-def _pixel_camera(camera):
+def pixel_camera(camera):
     # The rasterizer and model use half-integer centers. The projection
     # helpers index pixels from (0, 0) at the center of the top-left pixel.
     return dict(camera, cx=camera["cx"] - .5, cy=camera["cy"] - .5)
@@ -230,7 +234,7 @@ def _pixel_camera(camera):
 
 def _project(camera, sources, clouds, sweep, index, *, surfaces):
     measured, hint, keys, z = views.project_consensus(
-        _pixel_camera(camera), clouds, sources=sources, return_hints=True, return_depth=True,
+        pixel_camera(camera), clouds, sources=sources, return_hints=True, return_depth=True,
         include_measured_keys=True,
     )
     reference = np.where(measured[..., 3:] > 0, measured[..., :3], hint[..., :3])
@@ -249,7 +253,7 @@ def _project(camera, sources, clouds, sweep, index, *, surfaces):
 
 def _geometry(sweeps, cameras, workers, *, surfaces):
     """Unproject each real camera once; each device depth-tests its own subset of probes."""
-    sources = [_pixel_camera(cameras[i]) for i in (0, -1)]
+    sources = [pixel_camera(cameras[i]) for i in (0, -1)]
     rigs = [s.anchors() for s in sweeps]
 
     def source_clouds(device, i):
@@ -396,7 +400,7 @@ def _real_support(points, low, high, frame, real, original):
         return keep
 
     def project(device, sample):
-        camera = _pixel_camera(sample.camera)
+        camera = pixel_camera(sample.camera)
         pose = np.asarray(camera["transform_matrix"])
         x, y, z = ((points - pose[:3, 3]) @ pose[:3, :3]).T
         idx = np.flatnonzero(z > 0)

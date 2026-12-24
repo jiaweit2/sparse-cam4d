@@ -7,14 +7,18 @@ from pathlib import Path
 import sys
 from tempfile import NamedTemporaryFile
 
-from utils.video_options import DIRECT, ENHANCED, VIDEO_POLICY, WAN_REFINEMENTS, appearance_path, direct_path
+from utils.video_options import (ARTIFIXER, DIRECT, ENHANCED, VIDEO_POLICY, WAN_REFINEMENTS,
+                                 appearance_path, direct_path, generated_path)
 
 
 MILESTONES = (7_000, 15_000, 30_000)
 EXTRACTED = "extracted.sha256"
 PROJECTED = "projected.sha256"
+GENERATED = "generated.sha256"
 PREPARED = "prepared.sha256"
 CALIBRATION = "calibration.json"
+CONTROLS = "preprocess/controls.json"
+SUPPORT = "generated/support.json"
 
 
 @contextmanager
@@ -43,18 +47,38 @@ def sha256(path):
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
+def rig_depth(scene, frame):
+    return scene / f"preprocess/depth-{frame:04d}.npz"
+
+
 def stage_digest(scene, stage):
-    """Retain legacy prepared-data hashes for the native trainer, not virtual generation."""
-    if stage not in (EXTRACTED, PROJECTED, PREPARED):
+    """Bind every mixed target to its real inputs without changing older real-scene digests."""
+    if stage not in (EXTRACTED, PROJECTED, GENERATED, PREPARED):
         raise ValueError(f"Unknown video stage: {stage}")
     capture = scene / "capture.json"
     manifest = json.loads(capture.read_text())
+    mixed = manifest.get("virtual_supervision") == ARTIFIXER
+    if stage == GENERATED and not mixed:
+        raise ValueError("Only ArtiFixer captures have a generated stage")
     appearance = manifest.get("wan_refinement") in WAN_REFINEMENTS.values()
     direct = manifest.get("virtual_supervision") == DIRECT
     paths = [capture]
     if stage != EXTRACTED and manifest.get("video_policy") == VIDEO_POLICY:
         paths.append(scene / CALIBRATION)
-    if stage == PREPARED:
+    if mixed and stage != EXTRACTED:
+        count, frames = len(manifest["videos"]), range(manifest["frames"])
+        paths.extend([scene / "vggt.ply", scene / "preprocess/time_0000/sfm_transforms.json", scene / CONTROLS])
+        paths.extend(rig_depth(scene, t) for t in frames)
+        paths.extend(scene / f"images/cam{i:02d}_{t:04d}.png" for i in range(count) for t in frames)
+        if stage in (GENERATED, PREPARED):
+            paths.append(scene / SUPPORT)
+            for i in range(count, 2 * count - 1):
+                for t in frames:
+                    image = scene / generated_path(i, t)
+                    paths.extend([image, image.with_suffix(".npy"), image.with_suffix(".sha256")])
+        if stage == PREPARED:
+            paths.extend([scene / "train.yaml", scene / "sfm_transforms_extend.json"])
+    elif stage == PREPARED:
         transforms = scene / "sfm_transforms_extend.json"
         paths.extend([scene / "train.yaml", scene / "vggt.ply", transforms])
         records = json.loads(transforms.read_text())

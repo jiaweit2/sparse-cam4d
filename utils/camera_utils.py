@@ -55,6 +55,8 @@ def loadCam(args, id, cam_info, resolution_scale):
     if cam_info.depth is not None:
         if isinstance(cam_info.depth, Image.Image):
             depth = PILtoTorch(cam_info.depth, resolution) * 255 / 10000
+        elif torch.is_tensor(cam_info.depth) and cam_info.depth.shape == resolution[::-1]:
+            depth = cam_info.depth
         else:
             depth = torch.nn.functional.interpolate(
                     torch.tensor(cam_info.depth).unsqueeze(0).unsqueeze(0), size=(resolution[1],resolution[0]), mode="bicubic", align_corners=False

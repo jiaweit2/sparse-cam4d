@@ -8,16 +8,15 @@
 > **CVPR 2026**
 
 This fork of [SparseCam4D](https://github.com/inspatio/sparse-cam4d) trains
-**one native 4D Gaussian scene per folder of synchronized recordings**. The
-video launcher uses only real photographs. It initializes geometry with
-VGGT, checks the camera calibration and trains the scene once.
+**one native 4D Gaussian scene per folder of synchronized recordings**.
+On two T4s the default for a new scene is **real videos → ArtiFixer
+(Wan2.1 14B NF4) → one 4DGS fit on real and supported generated views**.
+Four cameras give three additional midpoint angles. No trained scene is
+needed for generation, and playback does not require diffusion.
 
-Optional [ArtiFixer feedback](#artifixer-feedback) uses **Wan2.1 14B in
-four-bit NF4** to repair renders of the trained scene. Only improvements
-supported by real photos, nearby angles and neighboring instants can enter a
-**separate** 4DGS checkpoint. The real model remains available for comparison.
-There is no pre-training video generation, second full training run or
-diffusion dependency at playback.
+Single-GPU runs and the explicit dual-T4 `real` control use only the
+recordings. [Post-training feedback](#artifixer-feedback) remains a
+separate tool for completed real-only scenes, not a step in the mixed fit.
 
 ## Train from videos
 
@@ -25,8 +24,9 @@ Run from the root of a writable checkout containing these changes. The
 checked-out launcher uses that revision; do not substitute a launcher from
 an older `main`. Review the [project license](LICENSE), [Gaussian Splatting
 research license](LICENSE_gaussian_splatting.md), [VGGT terms](https://huggingface.co/facebook/VGGT-1B)
-and [third-party notices](preprocess/NOTICE) before use. ArtiFixer has
-[additional noncommercial terms](#artifixer-feedback).
+and [third-party notices](preprocess/NOTICE) before use. **Before starting
+a mixed run**, review the [ArtiFixer and automatic camera scale terms](#artifixer-feedback).
+These models have additional noncommercial restrictions.
 
 **Recordings.** Put 3–6 overlapping fixed-camera videos in one folder.
 Zero-pad names in physical rig order; sorting is lexicographic. Use distinct
@@ -45,9 +45,10 @@ with pip and exactly two visible Tesla T4s (SM 7.5), **each** with at least
 The first run sets up a private Python 3.11 environment, local CUDA toolkit
 and native extensions under `.sparsecam4d/`. No system toolkit, Conda,
 COLMAP or FFmpeg CLI is required. Allow internet access for setup and at
-least 45 GB free for dependencies, builds and VGGT, **plus** scene data,
-checkpoints and any optional repair assets. Use persistent disk, not a RAM
-filesystem. Peak requirements depend on the scene.
+least 45 GB free for dependencies, builds and VGGT, **plus** scene data and
+checkpoints. A cold mixed run also needs about 90.90 GB for ArtiFixer and
+1.335 GB for automatic scale. [Private NF4 and prompt caches](#reuse-wan-across-clips-and-sessions)
+can reduce these downloads. Use persistent disk, not a RAM filesystem.
 
 ### Single scene on two T4s
 
@@ -61,7 +62,8 @@ mkdir "$HOME/pp02-02-05" &&
 export SPARSECAM4D_GPU_PROFILE=dual-t4
 unset SPARSECAM4D_VIRTUAL_SUPERVISION
 python3 run.py ~/pp02-02-05 --check-input
-SPARSECAM4D_CAMERA_PATH=arc150 python3 run.py ~/pp02-02-05 --output ~/pp02-t4
+SPARSECAM4D_CAMERA_PATH=arc150 python3 run.py ~/pp02-02-05 --output ~/pp02-t4 \
+  --caption "A dog near a mat."
 ```
 
 `--check-input` is a CPU decode/timing check with no model downloads.
@@ -72,6 +74,21 @@ Use a new location outside the recordings, runtime and model cache.
 `--frames N` uses the first N frames of every camera, **not fewer optimizer
 iterations**. For a short reconstruction check use the [PP02 real-only
 baseline](#pp02-real-only-reconstruction-baseline).
+
+`--caption` is optional. Keep it factual; the default is “The same subjects
+and surroundings as in the reference photographs, seen from another camera.”
+If known, supply `--baseline-m METERS` for the **measured distance between
+the first two optical centers in filename order** (02 and 03 here). This
+sets the scale for all gaps and bypasses MoGe. Otherwise the launcher
+estimates scale before generation. An unreliable estimate stops the run;
+use a measured baseline in a fresh output rather than guessing.
+
+For a **real-only control** on the same two T4s, use a separate output:
+
+```bash
+SPARSECAM4D_GPU_PROFILE=dual-t4 SPARSECAM4D_VIRTUAL_SUPERVISION=real \
+SPARSECAM4D_CAMERA_PATH=arc150 python3 run.py ~/pp02-02-05 --output ~/pp02-real-t4
+```
 
 ### Single GPU or multiple scenes
 
@@ -89,19 +106,21 @@ accepts either a single camera folder or a parent with one folder per scene.
 Do not mix layouts. It is equivalent to `python3 run.py ~/recordings --batch
 --output ~/results` after host setup. The shell wrapper can use apt with
 root or sudo for missing Ubuntu prerequisites. It never changes the driver.
-All inputs are checked and extracted before model setup. Scenes then train
-in name order, sharing dependencies and pretrained weights, not learned
-parameters. The launcher stops on the first error.
+All inputs are checked and extracted before model setup. For mixed batches,
+the launcher shares one pair of VGGT models, then one pair of ArtiFixer
+replicas and the prepared prompts across all pending scenes. `--caption`
+and `--baseline-m` apply to the whole batch; use separate commands if they
+differ by scene. Scenes train in name order, each with its own optimizer.
+The launcher stops on the first error.
 
 ### Preparation and training
 
-Frames fit inside 1280×720 without cropping or stretching. For 16:9 sources
-the training resolution is 1280×720. Higher-resolution inputs can help;
-upscaling does not recover missing detail.
+Real frames fit inside 1280×720 without cropping or stretching. Only the
+ArtiFixer inputs and generated targets use a separate 512×288 center crop,
+with matching intrinsics, depth and masks.
 
 1. One joint VGGT-1B prediction on the first synchronized frames establishes
-   a common scale, camera poses, intrinsics and depth. It runs in FP32 on one
-   T4. A separate depth estimator is not used.
+   a common scale, camera poses, intrinsics and depth. It runs in FP32 on T4.
 2. The rig check uses static tracks at 15–20 sampled times with separate
    validation frames and locations. Each adjacent pair needs at least 24
    distributed fitting tracks and 10 validation tracks. The median error must
@@ -109,23 +128,34 @@ upscaling does not recover missing detail.
    above 0.1 pixel overall, per camera or per pair. Short clips and weak fits
    keep the VGGT rig. Inspect `calibration.json` for the decision. Training
    photos are not photometrically corrected.
-3. Independent camera unprojections share the two cards on CUDA. Up to
-   120,000 points initialize the scene. The same worker writes transforms
-   for every real frame and `train.yaml`, then exits before training.
-4. The native trainer runs 30,000 iterations with two real views per batch,
-   pose optimization, density control and a 600,000-point budget. On two T4s
-   each card renders and backpropagates one view. Gradients feed **one Adam
-   optimizer on GPU 0**. Each card budgets its own RGB/SSIM cache and
-   workspace. The log reports per-device counts, peaks and cache use.
+3. Up to 120,000 real-derived points initialize the scene. Mixed runs also
+   align VGGT depth at each instant to the fixed rig. After releasing VGGT,
+   the launcher estimates scale by comparing VGGT and MoGe-2 depth at the
+   middle instant. Only the ArtiFixer camera controls use metric units.
+4. **Mixed only:** at each instant and adjacent pair, real depth and RGB
+   supply a 25-pose projected RGB/opacity sweep. ArtiFixer sees the full
+   sweep, calibrated rays and both real photos from that instant. Only the
+   midpoint is a training candidate. `generated/support.json` counts pixels
+   that agree with both real views. Empty targets are skipped; a gap with
+   no usable targets stops the run. This limits hallucinations but cannot
+   guarantee subject identity or correct motion.
+5. After generation exits, the native trainer runs **once** for 30,000
+   iterations with a 600,000-point budget. In mixed training GPU 0 takes a
+   real photo and GPU 1 a same-time midpoint or another real photo. Each
+   epoch uses every real photo and every supported midpoint. Only real
+   views drive densification; the weaker masked RGB and projected-depth
+   losses update base color and position, not camera poses. The rig stays
+   fixed. The real-only control keeps two real views and pose optimization.
+   Both dual-T4 paths use **one Adam optimizer on GPU 0**.
 
-See [preprocessing](preprocess/README.md) for the data layout. There are no
-virtual training targets, distortion fields or LPIPS/AlexNet loss in this
-path. Training saves checkpoints, not encoded videos.
+See [preprocessing](preprocess/README.md) for target files, masks and
+gradient counts. Training saves checkpoints, not encoded videos.
 
 | Environment variable | Default | Purpose |
 |---|---|---|
 | `SPARSECAM4D_GPU_PROFILE` | `single` | `dual-t4` enables the paired profile. Keep it on resume. |
-| `SPARSECAM4D_CAMERA_PATH` | `linear` | Interpolate camera centers and rotations for feedback. `arc150` checks a subject-centered open arc for exactly four ordered inputs, up to 150°. Neither adds training cameras. |
+| `SPARSECAM4D_VIRTUAL_SUPERVISION` | `artifixer` on dual T4, `real` on single | `real` disables generation. `artifixer` requires two T4s. Unset to resume the saved mode. |
+| `SPARSECAM4D_CAMERA_PATH` | `linear` | Interpolate camera centers and rotations between adjacent cameras. `arc150` checks a subject-centered open arc for exactly four ordered inputs, up to 150°. |
 | `SPARSECAM4D_VGGT_EDGE` | `518` | `672` uses more memory for a denser initialization grid; training size is unchanged. |
 | `SPARSECAM4D_PROJECTION` | `auto` | Use CUDA for unprojection with at least 1 GiB free, otherwise CPU. `cpu` and `cuda` force a path; VGGT still needs CUDA. |
 | `SPARSECAM4D_PREFETCH` | `1` | Stage the next training batch when memory permits. `0` loads on demand. |
@@ -134,19 +164,22 @@ path. Training saves checkpoints, not encoded videos.
 ### Checkpoints and resume
 
 Repeat the original command with `--resume`, keeping the paths, recordings,
-GPU profile, `--frames` limit and scene files. Omit geometry overrides to
-reuse their recorded values. Examples:
+GPU profile, `--frames` limit and scene files. Omit the caption, baseline and
+geometry overrides to reuse their recorded values. Examples:
 
 ```bash
 SPARSECAM4D_GPU_PROFILE=dual-t4 python3 run.py ~/pp02-02-05 --output ~/pp02-t4 --resume
 bash launch.sh ~/recordings ~/results --resume
 ```
 
-`capture.json` binds the input files and configuration. The launcher verifies
-`extracted.sha256`, `projected.sha256` or `prepared.sha256` for the latest
-completed stage. A verified geometry stage can finish transforms and
-configuration without rerunning VGGT. A prepared scene resumes directly into
-training. Completed scenes are skipped.
+`capture.json` binds the inputs, configuration and, for mixed scenes, model
+pins, caption and scale request. The launcher verifies the latest completed
+stage: `extracted.sha256`, `projected.sha256`, `generated.sha256` (mixed
+only) or `prepared.sha256`. Projection includes the fixed rig and, for mixed
+runs, depth and camera controls. Interrupted generation reuses each verified
+midpoint and computes only missing ones. After generation, finishing the
+configuration or resuming training needs no model inference. Completed
+scenes are skipped. A changed target or mismatched receipt is an error.
 
 Keep `model/chkpnt7000.pth`, `chkpnt15000.pth`, `chkpnt30000.pth` and their
 `.sha256` receipts. The newest valid save restores poses, optimizer, sampler
@@ -154,19 +187,21 @@ and random states. Matching older rolling saves are still recognized. With
 no save, training restarts at step one; if saves exist but none validate,
 the launcher stops. No saves are pruned. GPU results need not be bit-identical.
 
-**Compatibility.** `SPARSECAM4D_VIRTUAL_SUPERVISION` must be unset or `real`
-for production. Existing matching real captures keep their hashes, including
-older manifests with unused model pins. `consensus`, `direct`, Wan2.2 5B
+**Compatibility.** Existing matching real captures stay real on resume and
+keep their hashes, including older manifests with unused model pins. Use
+a fresh output for a mixed fit. `consensus`, `direct`, Wan2.2 5B
 and its LoRA, `wan-enhanced`, `--views-per-gap` and the virtual `--smoke`
-pipeline are retired from the launcher. Virtual, unmarked, lower-resolution,
+pipeline are retired from the launcher. Legacy virtual, unmarked, lower-resolution,
 smoke and evaluation captures are not converted. Keep the original checkout
 for those runs or start a fresh scene. Never edit a saved manifest to change
 its mode.
 
 ### Model downloads
 
-By default, training fetches only [VGGT-1B](https://huggingface.co/facebook/VGGT-1B)
-(5.03 GB). To prefetch or inspect the model lists without training:
+The launcher fetches [VGGT-1B](https://huggingface.co/facebook/VGGT-1B)
+(5.03 GB). Mixed runs also fetch ArtiFixer 14B, plus MoGe-2 when no
+baseline was supplied. The standalone downloader defaults to VGGT.
+To inspect the lists or prefetch without training:
 
 ```bash
 python3 download_models.py --list
@@ -183,6 +218,9 @@ to the same absolute persistent directory for all commands. Move a reported
 corrupt file aside before retrying.
 
 ## ArtiFixer feedback
+
+The following model terms and cache options apply to both pre-training
+generation and optional post-training feedback.
 
 **Noncommercial research and development only.** Review
 [NVIDIA's model terms](https://huggingface.co/nvidia/ArtiFixer#licenseterms-of-use)
@@ -201,6 +239,8 @@ checkpoint, [MoGe code](https://github.com/microsoft/MoGe/tree/07444410f1e33f402
 (MIT, DINOv2 Apache 2.0) and [utils3d](https://github.com/EasternJournalist/utils3d/tree/3fab839f0be9931dac7c8488eb0e1600c236e183)
 (MIT). To prefetch just these verified files, use `python3 download_models.py --moge`.
 
+### Optional repair of a real-only fit
+
 Start from a **completed dual-T4 real scene** with the prepared data, fitted
 poses and verified final checkpoint. `--left` is the zero-based index of the
 first of two adjacent cameras in sorted filename order. For the four-input
@@ -211,7 +251,7 @@ factual caption. Omit `--baseline-m` for automatic scale:
 export SPARSECAM4D_GPU_PROFILE=dual-t4
 unset SPARSECAM4D_VIRTUAL_SUPERVISION SPARSECAM4D_CAMERA_PATH
 python3 download_models.py --artifixer 14b
-python3 -m scripts.artifixer ~/pp02-t4 --frame 49 --count 1 \
+python3 -m scripts.artifixer ~/pp02-real-t4 --frame 49 --count 1 \
   --left 0 --caption "A dog near a mat."
 ```
 
@@ -242,12 +282,14 @@ to the chosen feedback command before starting it.
 
 ### Reuse Wan across clips and sessions
 
-**During full training**, optionally add `--prefetch-artifixer` to `run.py`
-on dual T4s, for example:
+Mixed runs automatically load the selected weights once for all pending
+gaps and scenes. They do not need `--prefetch-artifixer` or a separate
+feedback command. **For a real-only batch** intended for later feedback,
+optionally add `--prefetch-artifixer`:
 
 ```bash
 export SPARSECAM4D_GPU_PROFILE=dual-t4
-python3 run.py ~/recordings --batch --output ~/results --prefetch-artifixer
+SPARSECAM4D_VIRTUAL_SUPERVISION=real python3 run.py ~/recordings --batch --output ~/results --prefetch-artifixer
 ```
 
 After the first scene's preparation, one CPU-only downloader starts alongside
@@ -257,7 +299,7 @@ the downloader after training. A failed download reports an error without
 invalidating completed scenes; retry `python3 download_models.py --artifixer`.
 An already finished `--resume` does not start a download.
 
-**Within one process**, use `--next` for each additional, distinct trained
+**For post-training feedback**, use `--next` for each additional, distinct trained
 scene. Repeat the options, including `--resume` where needed, for each scene:
 
 ```bash
@@ -275,7 +317,7 @@ no verified support still reports failure but does not discard another
 scene's results. Use `--render-to` separately.
 
 **Across fresh sessions**, optionally export a private NF4 cache on the first
-eligible repair. Before the download and feedback commands above, set:
+generation or eligible repair. Before download and model setup, set:
 
 ```bash
 export SPARSECAM4D_NF4_CACHE="$HOME/private/wan14b-nf4"
@@ -289,7 +331,7 @@ from those files. Keep the weights and derived caches private and follow
 the model terms above. Nothing is uploaded automatically.
 
 In a later session, mount the complete directory read-only and set these
-variables **before** downloading, prefetching or running repair:
+variables **before** downloading, generating or running repair:
 
 ```bash
 export SPARSECAM4D_NF4_CACHE=/kaggle/input/my-private-cache/wan14b-nf4
@@ -307,9 +349,9 @@ remaining preset is 23.25 GB, or **509 MB** with a matching prompt cache
 model cache. For a new caption, unset `SPARSECAM4D_PROMPT_CACHE` and fetch
 the text assets again. Never take a replacement digest from an untrusted
 mount. Wrong pins, partial files, changed shards or incompatible runtime
-versions stop repair rather than silently switching models.
+versions stop inference rather than silently switching models.
 
-### What runs and what can change
+### What post-training feedback can change
 
 - The fitted scene renders a 25-pose sweep between the real cameras at each
   instant. Native rendering and visibility checks distribute independent
@@ -361,14 +403,14 @@ stop the round rather than substituting a model or publishing a false success.
 
 ### Repair outputs, storage and resume
 
-For automatic runs, keep `~/pp02-t4/artifixer/camera-scale.json`. It records
+For automatic runs, keep `~/pp02-real-t4/artifixer/camera-scale.json`. It records
 the estimator, source versions, original scene and checkpoint hashes,
 sampled frame, per-camera support and fitted meters per scene unit. Later
 rounds can reuse it even for a different pair. A changed or mismatched
 receipt is rejected, not silently recalibrated. Restore the matching receipt
 for resume; move a stale one aside only to start a fresh calibration.
 
-Results go to `~/pp02-t4/artifixer/round-0001/`. Keep the following files:
+Results go to `~/pp02-real-t4/artifixer/round-0001/`. Keep the following files:
 
 - `request.json` binds the base and parent checkpoints, cameras, times, model,
   revision, quantization, seed and options. `sweep-*.npz` and `.sha256`
@@ -395,11 +437,11 @@ options, move the failed round aside first; do not change its manifest.
 
 ```bash
 SPARSECAM4D_GPU_PROFILE=dual-t4 python3 -m scripts.artifixer \
-  ~/pp02-t4/artifixer/round-0001/scene.pth --frame 49 --render-to ~/pp02-frame49-round1
+  ~/pp02-real-t4/artifixer/round-0001/scene.pth --frame 49 --render-to ~/pp02-frame49-round1
 ```
 
 This renders RGB only, writing `00.png` through `24.png` in pose order to a
-new directory. To refine the updated scene, run feedback against `~/pp02-t4`
+new directory. To refine the updated scene, run feedback against `~/pp02-real-t4`
 with `--round 2` instead of `--resume`. Each round requires the previous
 accepted checkpoint and writes a new directory. The original `model/` and
 production recovery state remain unchanged.
@@ -590,7 +632,7 @@ This project builds upon the following excellent works:
 
 - [4d-gaussian-splatting](https://github.com/fudan-zvg/4d-gaussian-splatting) — 4D Gaussian Splatting codebase
 - [4DGaussians](https://github.com/hustvl/4DGaussians) — HexPlane-based dynamic Gaussian representation
-- [NVIDIA ArtiFixer](https://github.com/nv-tlabs/ArtiFixer), [Wan2.1](https://github.com/Wan-Video/Wan2.1) and [Diffusers](https://github.com/huggingface/diffusers) — optional post-training repair
+- [NVIDIA ArtiFixer](https://github.com/nv-tlabs/ArtiFixer), [Wan2.1](https://github.com/Wan-Video/Wan2.1) and [Diffusers](https://github.com/huggingface/diffusers) — dual-T4 training views and optional post-training repair
 - [ViewCrafter](https://github.com/Drexubery/ViewCrafter) — video diffusion model for novel-view synthesis used in pseudo-view generation
 - [VGGT](https://github.com/facebookresearch/vggt) — feed-forward 3D reconstruction for camera pose estimation
 - [Video Depth Anything](https://github.com/DepthAnything/Video-Depth-Anything) — temporally consistent monocular depth estimation

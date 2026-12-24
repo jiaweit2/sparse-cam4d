@@ -16,6 +16,7 @@ from typing import NamedTuple
 from scene.colmap_loader import read_extrinsics_text, read_intrinsics_text, qvec2rotmat, \
     read_extrinsics_binary, read_intrinsics_binary, read_points3D_binary, read_points3D_text
 from utils.graphics_utils import getWorld2View2, focal2fov, fov2focal
+from utils.video_options import ARTIFIXER
 import numpy as np
 import json
 from pathlib import Path
@@ -438,10 +439,11 @@ def readCamerasFromTransforms2(path, transformsfile, white_background, extension
         timestamp = frame.get('time', 0.0) / frame_ratio
         pseudo_timestamp = frame.get('time_pseudo', 0.0) / frame_ratio
         is_true_image = bool(frame.get('is_true_image', True))
+        generated = frame.get("source") == ARTIFIXER
 
         #! Filter Pseudo Camera Poses
         if mode=='train' and not is_true_image:
-            camera_idx = int(frame["file_path"].split('/')[-1].split('.')[0].split('_')[-1]) # time_xxxx/diffusion/frame_xxxxx.png
+            camera_idx = frame["id"] if generated else int(frame["file_path"].split('/')[-1].split('.')[0].split('_')[-1])
             if camera_idx % camera_downsample:
                 return
 
@@ -452,7 +454,7 @@ def readCamerasFromTransforms2(path, transformsfile, white_background, extension
 
         #! Filter Target Camera
         if len(target_cam) > 0:
-            if is_true_image:
+            if is_true_image or generated:
                 cam = frame["file_path"].split('/')[-1].split('.')[0].split('_')[0] # cam01/cam01_0000.png
             else:
                 cam = frame["file_path"].split('/')[-3] # time_xxxx/diffusion/frame_xxxxx.png
@@ -473,6 +475,8 @@ def readCamerasFromTransforms2(path, transformsfile, white_background, extension
             image_name = frame["file_path"]
         image_path = os.path.join(path, image_name) # .replace('hdImgs_unditorted', 'hdImgs_unditorted_rgba').replace('.jpg', '.png')
         if not os.path.exists(image_path):
+            if generated:
+                raise FileNotFoundError(f"Missing ArtiFixer target: {image_path}")
             logger.warning(f"Image path {image_path} does not exist, skipping this frame.")
             return
 
@@ -500,12 +504,17 @@ def readCamerasFromTransforms2(path, transformsfile, white_background, extension
 
         #! Get Depth Data
         depth=None
-        if "depth_path" in frame:
-            depth_path = os.path.join(path, frame["depth_path"].replace(".npy", "_depth.npy"))
+        if generated:
+            depth = torch.from_numpy(np.load(os.path.join(path, frame["depth_path"]), allow_pickle=False))
+            if is_true_image or depth.shape != (height, width) or depth.dtype != torch.float32:
+                raise ValueError(f"Invalid ArtiFixer camera or depth grid: {image_path}")
         else:
-            depth_path = os.path.join(path, "depth", frame["file_path"].replace(".png", "_depth.npy"))
-        if os.path.isfile(depth_path):
-            depth = torch.tensor(np.load(depth_path))
+            if "depth_path" in frame:
+                depth_path = os.path.join(path, frame["depth_path"].replace(".npy", "_depth.npy"))
+            else:
+                depth_path = os.path.join(path, "depth", frame["file_path"].replace(".png", "_depth.npy"))
+            if os.path.isfile(depth_path):
+                depth = torch.tensor(np.load(depth_path))
 
         #! Organize Camera Information
         if 'fl_x' in frame or 'fx' in frame:
